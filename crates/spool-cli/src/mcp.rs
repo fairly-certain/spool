@@ -346,8 +346,23 @@ fn call_queue(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
             let job = ops.queue_retry(job_id).map_err(|e| e.to_string())?;
             serde_json::to_value(job).map_err(|e| e.to_string())
         }
+        "rm" => {
+            let job_id = parse_job_id_arg(args)?;
+            let removed = ops.queue_rm(job_id).map_err(|e| e.to_string())?;
+            Ok(json!({ "job_id": job_id, "removed": removed }))
+        }
+        "clear" => {
+            let state = match opt_str(args, "state") {
+                Some(raw) => {
+                    Some(JobState::parse(raw).ok_or_else(|| format!("invalid job state '{raw}'"))?)
+                }
+                None => None,
+            };
+            let cleared = ops.queue_clear(state).map_err(|e| e.to_string())?;
+            Ok(json!({ "cleared": cleared, "state": state.map(JobState::as_str) }))
+        }
         other => Err(format!(
-            "invalid queue action '{other}' (expected list, cancel, or retry)"
+            "invalid queue action '{other}' (expected list, cancel, retry, rm, or clear)"
         )),
     }
 }
@@ -630,14 +645,14 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "cancel", "retry"],
+                        "enum": ["list", "cancel", "retry", "rm", "clear"],
                         "description": "Queue operation to perform."
                     },
-                    "job_id": { "type": "string", "description": "Job UUID (required for cancel and retry)." },
+                    "job_id": { "type": "string", "description": "Job UUID (required for cancel, retry, and rm)." },
                     "state": {
                         "type": "string",
                         "enum": ["queued", "probing", "downloading", "post_processing", "paused", "completed", "failed", "cancelled"],
-                        "description": "Optional state filter for list."
+                        "description": "Optional state filter for list or clear."
                     },
                     "limit": { "type": "integer", "minimum": 1, "description": "Maximum items to return (default: 20)." }
                 },
@@ -1013,6 +1028,60 @@ mod tests {
         )
         .unwrap();
         assert_eq!(retried["state"], "queued");
+
+        let done_id = JobId::new();
+        ops.store
+            .insert_job(&JobRecord {
+                id: done_id,
+                url: "https://example.com/watch?v=10".to_owned(),
+                preset: Preset::Best,
+                state: JobState::Completed,
+                source_agent: None,
+                media_id: None,
+                output_path: None,
+                error: None,
+                created_at_ms: 1_700_000_000_001,
+                updated_at_ms: 1_700_000_000_001,
+            })
+            .unwrap();
+
+        let rm_and_clear = run_rpc(
+            &mut ops,
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_queue",
+                        "arguments": { "action": "clear", "state": "completed" }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_queue",
+                        "arguments": { "action": "rm", "job_id": job_id.to_string() }
+                    }
+                }),
+            ],
+        );
+        let cleared: Value = serde_json::from_str(
+            rm_and_clear[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cleared["cleared"], 1);
+        let removed: Value = serde_json::from_str(
+            rm_and_clear[1]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(removed["removed"], true);
     }
 
     #[test]

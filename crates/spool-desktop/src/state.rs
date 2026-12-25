@@ -342,6 +342,53 @@ impl AppState {
         }
     }
 
+    /// Removes a single job row from the queue without deleting media files.
+    pub(crate) fn delete_job(&mut self, job_id: JobId) {
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::DeleteJob(job_id));
+        } else {
+            self.jobs.retain(|job| job.id != job_id);
+            self.progress.remove(&job_id);
+            self.ensure_selection();
+            self.notice = Some("Preview mode: removed job from queue.".to_owned());
+        }
+    }
+
+    /// Removes the currently selected job row from the queue.
+    pub(crate) fn delete_selected_job(&mut self) {
+        if let Some(job_id) = self.selected_job_id {
+            self.delete_job(job_id);
+        }
+    }
+
+    /// Clears jobs belonging to the current completed or failed queue section.
+    pub(crate) fn clear_current_queue_section(&mut self) {
+        let states = match self.section {
+            Section::QueueCompleted => vec![JobState::Completed],
+            Section::QueueFailed => vec![JobState::Failed, JobState::Cancelled],
+            _ => return,
+        };
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::ClearJobs(states));
+        } else {
+            let before = self.jobs.len();
+            let removed_ids: Vec<JobId> = self
+                .jobs
+                .iter()
+                .filter(|job| states.contains(&job.state))
+                .map(|job| job.id)
+                .collect();
+            self.jobs.retain(|job| !states.contains(&job.state));
+            for id in removed_ids {
+                self.progress.remove(&id);
+            }
+            let cleared = before.saturating_sub(self.jobs.len());
+            self.ensure_selection();
+            let noun = if cleared == 1 { "job" } else { "jobs" };
+            self.notice = Some(format!("Preview mode: cleared {cleared} {noun}."));
+        }
+    }
+
     /// Deletes a media item from the library store.
     pub(crate) fn delete_media(&mut self, media_id: MediaId) {
         if let Some(backend) = &self.backend {

@@ -706,6 +706,34 @@ impl SpoolOps {
         Ok(job)
     }
 
+    /// Removes a single job row from the queue without deleting media files.
+    pub(crate) fn queue_rm(&self, job_id: JobId) -> Result<bool, OpsError> {
+        self.audit("queue.rm", &job_id.to_string());
+        let removed = self.store.delete_job(job_id)?;
+        if removed {
+            notify_desktop(&self.paths);
+        }
+        Ok(removed)
+    }
+
+    /// Clears jobs matching `state`, or all terminal/inactive states when `state` is `None`.
+    pub(crate) fn queue_clear(&self, state: Option<JobState>) -> Result<usize, OpsError> {
+        let target = state.map_or("terminal", JobState::as_str);
+        self.audit("queue.clear", target);
+        let cleared = match state {
+            Some(single) => self.store.clear_jobs(&[single])?,
+            None => self.store.clear_jobs(&[
+                JobState::Completed,
+                JobState::Failed,
+                JobState::Cancelled,
+            ])?,
+        };
+        if cleared > 0 {
+            notify_desktop(&self.paths);
+        }
+        Ok(cleared)
+    }
+
     /// Lists media items in the local library ordered newest first.
     pub(crate) fn library_list(&self, limit: usize) -> Result<Vec<MediaRecord>, OpsError> {
         Ok(self.store.list_media(limit)?)

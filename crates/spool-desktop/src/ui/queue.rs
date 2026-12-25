@@ -1,6 +1,7 @@
 //! Queue list pane showing jobs, progress bars, speed/ETA, provenance pills, and context menus.
 
 use rune::{El, HasPopup, PopupItem, PopupMenu, Tx, col, el, row, text};
+use rune_kit::{Button, ButtonVariant};
 use spool_protocol::{JobRecord, JobState, ProgressEvent};
 
 use crate::state::{AppState, Section, is_active_job};
@@ -16,7 +17,7 @@ const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
 pub(crate) fn view(state: &AppState, p: Paint) -> El {
     let jobs = state.filtered_jobs();
 
-    let header = row()
+    let mut header = row()
         .w_full()
         .items_center()
         .gap(METRICS.gap_sm)
@@ -34,6 +35,30 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .font(p.k.ty.small)
                 .color(p.muted()),
         );
+
+    if !jobs.is_empty() {
+        match state.section {
+            Section::QueueCompleted => {
+                header = header.child(
+                    Button::new("Clear Completed")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(AppState::clear_current_queue_section)
+                        .build(p.k)
+                        .key("queue-clear-completed"),
+                );
+            }
+            Section::QueueFailed => {
+                header = header.child(
+                    Button::new("Clear Failed")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(AppState::clear_current_queue_section)
+                        .build(p.k)
+                        .key("queue-clear-failed"),
+                );
+            }
+            _ => {}
+        }
+    }
 
     let mut rows = col().w_full().px(METRICS.pad_outer).gap(METRICS.gap_sm);
 
@@ -143,8 +168,12 @@ fn job_row(job: &JobRecord, progress: Option<&ProgressEvent>, selected: bool, p:
             }
             if is_active_job(job_state) {
                 menu = menu.separator().item(PopupItem::new("cancel", "Cancel"));
-            } else if matches!(job_state, JobState::Failed | JobState::Cancelled) {
-                menu = menu.separator().item(PopupItem::new("retry", "Retry"));
+            } else if job_state.is_terminal() {
+                menu = menu.separator();
+                if matches!(job_state, JobState::Failed | JobState::Cancelled) {
+                    menu = menu.item(PopupItem::new("retry", "Retry"));
+                }
+                menu = menu.item(PopupItem::new("remove", "Remove from Queue"));
             }
 
             let url_pick = url_for_menu.clone();
@@ -175,6 +204,7 @@ fn job_row(job: &JobRecord, progress: Option<&ProgressEvent>, selected: bool, p:
                     }
                     Some("cancel") => st.cancel_job(job_id),
                     Some("retry") => st.retry_job(job_id),
+                    Some("remove") => st.delete_job(job_id),
                     _ => {}
                 },
             );

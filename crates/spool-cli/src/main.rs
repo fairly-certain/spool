@@ -272,6 +272,14 @@ enum QueueCommand {
     Cancel { job_id: String },
     /// Retry a failed or cancelled job by ID.
     Retry { job_id: String },
+    /// Remove a job row from the queue without deleting media files.
+    Rm { job_id: String },
+    /// Clear completed, failed, or cancelled jobs from the queue.
+    Clear {
+        /// Optional single state to clear (completed, failed, cancelled).
+        #[arg(long)]
+        state: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -562,6 +570,44 @@ fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
                     write_json_output(&job)?;
                 } else {
                     write_line(&format!("job {} -> {}", job.id, job.state.as_str()))?;
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            QueueCommand::Rm { job_id } => {
+                let id = parse_job_id(job_id)?;
+                let removed = ops.queue_rm(id)?;
+                if cli.json {
+                    write_json_output(&serde_json::json!({
+                        "job_id": id,
+                        "removed": removed,
+                    }))?;
+                } else if removed {
+                    write_line(&format!("removed {id}"))?;
+                } else {
+                    write_line(&format!("not found: {id}"))?;
+                }
+                Ok(if removed {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                })
+            }
+            QueueCommand::Clear { state } => {
+                let state_filter = match state {
+                    Some(raw) => Some(JobState::parse(raw).ok_or_else(|| {
+                        OpsError::InvalidArgument(format!("invalid job state '{raw}'"))
+                    })?),
+                    None => None,
+                };
+                let cleared = ops.queue_clear(state_filter)?;
+                if cli.json {
+                    write_json_output(&serde_json::json!({
+                        "cleared": cleared,
+                        "state": state_filter.map(JobState::as_str),
+                    }))?;
+                } else {
+                    let noun = if cleared == 1 { "job" } else { "jobs" };
+                    write_line(&format!("cleared {cleared} {noun}"))?;
                 }
                 Ok(ExitCode::SUCCESS)
             }

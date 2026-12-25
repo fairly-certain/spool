@@ -146,13 +146,22 @@ fn job_inspector(
                 .build(p.k)
                 .key("inspector-cancel-job"),
         );
-    } else if matches!(job.state, JobState::Failed | JobState::Cancelled) {
+    } else if job.state.is_terminal() {
+        if matches!(job.state, JobState::Failed | JobState::Cancelled) {
+            actions = actions.child(
+                Button::new("Retry")
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(AppState::retry_selected_job)
+                    .build(p.k)
+                    .key("inspector-retry-job"),
+            );
+        }
         actions = actions.child(
-            Button::new("Retry")
+            Button::new("Remove")
                 .variant(ButtonVariant::Neutral)
-                .on_press(AppState::retry_selected_job)
+                .on_press(AppState::delete_selected_job)
                 .build(p.k)
-                .key("inspector-retry-job"),
+                .key("inspector-remove-job"),
         );
     }
 

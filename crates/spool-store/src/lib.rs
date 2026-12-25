@@ -335,6 +335,35 @@ impl SpoolStore {
         Ok(updated)
     }
 
+    /// Deletes a single job row by ID without deleting any media files on disk.
+    ///
+    /// Returns `true` when a row was deleted.
+    pub fn delete_job(&self, id: JobId) -> Result<bool, StoreError> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM jobs WHERE id = ?1", [id.to_string()])?;
+        Ok(affected > 0)
+    }
+
+    /// Deletes all jobs whose `state` matches any entry in `states`.
+    ///
+    /// Never deletes media files on disk. Returns `0` when `states` is empty.
+    pub fn clear_jobs(&self, states: &[JobState]) -> Result<usize, StoreError> {
+        if states.is_empty() {
+            return Ok(0);
+        }
+        let placeholders = (1..=states.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("DELETE FROM jobs WHERE state IN ({placeholders})");
+        let affected = self.conn.execute(
+            &sql,
+            rusqlite::params_from_iter(states.iter().map(|s| s.as_str())),
+        )?;
+        Ok(affected)
+    }
+
     /// Inserts a new media item into the library.
     pub fn insert_media(&self, media: &MediaRecord) -> Result<(), StoreError> {
         self.conn.execute(
@@ -1250,5 +1279,43 @@ mod tests {
         cancelled_url.clone_into(&mut cancelled.url);
         store.insert_job(&cancelled).unwrap();
         assert!(!store.has_media_url(cancelled_url).unwrap());
+    }
+
+    #[test]
+    fn delete_job_and_clear_jobs_preserve_active_jobs() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let queued = sample_job(JobState::Queued, 100);
+        let downloading = sample_job(JobState::Downloading, 110);
+        let completed_a = sample_job(JobState::Completed, 120);
+        let completed_b = sample_job(JobState::Completed, 130);
+        let failed = sample_job(JobState::Failed, 140);
+        let cancelled = sample_job(JobState::Cancelled, 150);
+
+        for job in [
+            &queued,
+            &downloading,
+            &completed_a,
+            &completed_b,
+            &failed,
+            &cancelled,
+        ] {
+            store.insert_job(job).unwrap();
+        }
+
+        assert!(store.delete_job(completed_a.id).unwrap());
+        assert!(!store.delete_job(completed_a.id).unwrap());
+        assert_eq!(store.get_job(completed_a.id).unwrap(), None);
+
+        assert_eq!(store.clear_jobs(&[]).unwrap(), 0);
+
+        let cleared = store
+            .clear_jobs(&[JobState::Completed, JobState::Failed, JobState::Cancelled])
+            .unwrap();
+        assert_eq!(cleared, 3);
+
+        let remaining = store.list_jobs(None, 20).unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().any(|j| j.id == queued.id));
+        assert!(remaining.iter().any(|j| j.id == downloading.id));
     }
 }

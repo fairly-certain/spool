@@ -73,6 +73,8 @@ pub(crate) enum BackendCommand {
     },
     CancelJob(JobId),
     RetryJob(JobId),
+    DeleteJob(JobId),
+    ClearJobs(Vec<JobState>),
     DeleteMedia(MediaId),
     OpenPath(String),
     RevealPath(String),
@@ -301,6 +303,34 @@ fn run_worker(
                     }
                 }
             }
+            BackendCommand::DeleteJob(job_id) => match store.delete_job(job_id) {
+                Ok(deleted) => {
+                    if let Ok(snapshot) = load_snapshot(&store) {
+                        drop(evt_tx.send(BackendEvent::Loaded(snapshot)));
+                    }
+                    let msg = if deleted {
+                        "Removed job from queue."
+                    } else {
+                        "Job was not found."
+                    };
+                    drop(evt_tx.send(BackendEvent::Notice(msg.to_owned())));
+                }
+                Err(err) => {
+                    drop(evt_tx.send(BackendEvent::Error(format!("Could not remove job: {err}"))));
+                }
+            },
+            BackendCommand::ClearJobs(states) => match store.clear_jobs(&states) {
+                Ok(cleared) => {
+                    if let Ok(snapshot) = load_snapshot(&store) {
+                        drop(evt_tx.send(BackendEvent::Loaded(snapshot)));
+                    }
+                    let msg = format_cleared_notice(cleared, &states);
+                    drop(evt_tx.send(BackendEvent::Notice(msg)));
+                }
+                Err(err) => {
+                    drop(evt_tx.send(BackendEvent::Error(format!("Could not clear jobs: {err}"))));
+                }
+            },
             BackendCommand::DeleteMedia(media_id) => match store.delete_media(media_id) {
                 Ok(deleted) => {
                     if let Ok(snapshot) = load_snapshot(&store) {
@@ -328,6 +358,24 @@ fn run_worker(
             BackendCommand::Shutdown => break,
         }
     }
+}
+
+fn format_cleared_notice(cleared: usize, states: &[JobState]) -> String {
+    if cleared == 0 {
+        return "No matching jobs to clear.".to_owned();
+    }
+    let noun = if cleared == 1 { "job" } else { "jobs" };
+    let label = if states == [JobState::Completed] {
+        "completed "
+    } else if states
+        .iter()
+        .any(|s| matches!(s, JobState::Failed | JobState::Cancelled))
+    {
+        "failed "
+    } else {
+        ""
+    };
+    format!("Cleared {cleared} {label}{noun}.")
 }
 
 struct GrabRequest<'a> {
