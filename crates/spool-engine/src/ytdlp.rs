@@ -1,7 +1,7 @@
 //! `yt-dlp` argument builders, JSON probe parser, progress parser, and runners.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
@@ -18,6 +18,22 @@ use crate::process::{
 };
 
 const PROGRESS_PREFIX: &str = "spool-progress:";
+const SUBTITLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Subtitle payload returned by [`fetch_subtitles`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedSubtitles {
+    pub language: String,
+    pub raw: String,
+    pub path: PathBuf,
+}
+
+/// Download result returned by [`grab_url_with_output`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrabResult {
+    pub output: CommandOutput,
+    pub file_path: Option<PathBuf>,
+}
 
 /// Deterministic `yt-dlp --progress-template` format parsed by [`parse_progress_line`].
 pub const PROGRESS_TEMPLATE: &str = "spool-progress:%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s";
@@ -82,6 +98,38 @@ pub fn build_grab_args(
         args.push(format!("*{start_sec}-{end_sec}"));
     }
 
+    args.push("--".to_owned());
+    args.push(url.as_str().to_owned());
+    args
+}
+
+/// Builds arguments for fetching subtitles with `yt-dlp --skip-download`.
+#[must_use]
+pub fn build_subtitle_args(
+    url: &Url,
+    language: &str,
+    output_template: &Path,
+    deno_path: Option<&Path>,
+) -> Vec<String> {
+    let mut args = vec![
+        "--skip-download".to_owned(),
+        "--write-sub".to_owned(),
+        "--write-auto-sub".to_owned(),
+        "--sub-langs".to_owned(),
+        language.to_owned(),
+        "--sub-format".to_owned(),
+        "vtt/srt/best".to_owned(),
+        "--no-playlist".to_owned(),
+        "--no-warnings".to_owned(),
+    ];
+
+    if let Some(deno) = deno_path {
+        args.push("--js-runtimes".to_owned());
+        args.push(format!("deno:{}", deno.display()));
+    }
+
+    args.push("-o".to_owned());
+    args.push(output_template.display().to_string());
     args.push("--".to_owned());
     args.push(url.as_str().to_owned());
     args
@@ -284,6 +332,153 @@ where
     })
 }
 
+/// Runs `yt-dlp` to download `url`, prints the final filepath after post-processing,
+/// and emits parsed [`ProgressEvent`] updates.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit inputs keep the runner stateless and easy to test without a builder"
+)]
+pub fn grab_url_with_output<F>(
+    yt_dlp: &Path,
+    job_id: JobId,
+    url: &Url,
+    preset: Preset,
+    output_dir: &Path,
+    clip: Option<(u64, u64)>,
+    deno_path: Option<&Path>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    mut on_progress: F,
+) -> Result<GrabResult, EngineError>
+where
+    F: FnMut(ProgressEvent),
+{
+    let mut args = build_grab_args(url, preset, output_dir, clip, deno_path);
+    let insert_at = args.len().saturating_sub(2);
+    args.insert(insert_at, "--no-simulate".to_owned());
+    args.insert(insert_at + 1, "--print".to_owned());
+    args.insert(insert_at + 2, "after_move:filepath".to_owned());
+
+    let spec = CommandSpec {
+        program: yt_dlp.to_path_buf(),
+        args,
+        cwd: None,
+        timeout,
+        max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
+        max_stderr_bytes: DEFAULT_MAX_STDERR_BYTES,
+    };
+
+    let output = run_command_streaming(&spec, cancel, |line| {
+        if let Some(event) = parse_progress_line(job_id, line) {
+            on_progress(event);
+        }
+    })?;
+    let file_path = parse_filepath_from_stdout(&output.stdout);
+    Ok(GrabResult { output, file_path })
+}
+
+/// Extracts the final downloaded filepath from `yt-dlp --print after_move:filepath` stdout.
+#[must_use]
+pub fn parse_filepath_from_stdout(stdout: &str) -> Option<PathBuf> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .rfind(|line| {
+            !line.is_empty() && !line.starts_with(PROGRESS_PREFIX) && !line.starts_with('[')
+        })
+        .map(PathBuf::from)
+}
+
+/// Runs `yt-dlp` to download subtitles for `url` into `work_dir` and returns the subtitle text.
+pub fn fetch_subtitles(
+    yt_dlp_path: &Path,
+    url: &Url,
+    language: &str,
+    work_dir: &Path,
+    deno_path: Option<&Path>,
+    cancel: Option<&AtomicBool>,
+) -> Result<FetchedSubtitles, EngineError> {
+    let output_template = work_dir.join("%(id)s.%(ext)s");
+    let spec = CommandSpec {
+        program: yt_dlp_path.to_path_buf(),
+        args: build_subtitle_args(url, language, &output_template, deno_path),
+        cwd: None,
+        timeout: SUBTITLE_TIMEOUT,
+        max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
+        max_stderr_bytes: DEFAULT_MAX_STDERR_BYTES,
+    };
+
+    run_command(&spec, cancel)?;
+
+    let path = find_subtitle_file(work_dir)?.ok_or_else(|| EngineError::ParseError {
+        context: "subtitles".to_owned(),
+        detail: "no subtitles available for requested language".to_owned(),
+    })?;
+
+    let raw = std::fs::read_to_string(&path).map_err(|err| EngineError::Io {
+        context: format!("reading subtitle file '{}'", path.display()),
+        detail: err.to_string(),
+    })?;
+
+    let detected_lang = extract_subtitle_language(&path).unwrap_or_else(|| language.to_owned());
+
+    Ok(FetchedSubtitles {
+        language: detected_lang,
+        raw,
+        path,
+    })
+}
+
+fn find_subtitle_file(work_dir: &Path) -> Result<Option<PathBuf>, EngineError> {
+    let entries = std::fs::read_dir(work_dir).map_err(|err| EngineError::Io {
+        context: format!("reading subtitle directory '{}'", work_dir.display()),
+        detail: err.to_string(),
+    })?;
+
+    let mut vtt_files = Vec::new();
+    let mut srt_files = Vec::new();
+
+    for entry in entries {
+        let entry = entry.map_err(|err| EngineError::Io {
+            context: format!("iterating subtitle directory '{}'", work_dir.display()),
+            detail: err.to_string(),
+        })?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        match path
+            .extension()
+            .and_then(std::ffi::OsStr::to_str)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("vtt") => vtt_files.push(path),
+            Some("srt") => srt_files.push(path),
+            _ => {}
+        }
+    }
+
+    vtt_files.sort();
+    srt_files.sort();
+
+    Ok(vtt_files
+        .into_iter()
+        .next()
+        .or_else(|| srt_files.into_iter().next()))
+}
+
+fn extract_subtitle_language(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    let (_, lang) = stem.rsplit_once('.')?;
+    let trimmed = lang.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
 fn str_field(value: &Value, key: &str) -> Option<String> {
     value
         .get(key)
@@ -417,4 +612,116 @@ mod tests {
         assert_eq!(grab_args[grab_len - 2], "--");
         assert_eq!(grab_args[grab_len - 1], url.as_str());
     }
+
+    #[test]
+    fn build_subtitle_args_sets_expected_flags_and_double_dash() {
+        let url = Url::parse("https://example.com/watch?v=sub1").unwrap();
+        let template = Path::new("/tmp/work/%(id)s.%(ext)s");
+        let deno = Path::new("/opt/homebrew/bin/deno");
+
+        let args = build_subtitle_args(&url, "en", template, Some(deno));
+        assert_eq!(
+            args,
+            vec![
+                "--skip-download",
+                "--write-sub",
+                "--write-auto-sub",
+                "--sub-langs",
+                "en",
+                "--sub-format",
+                "vtt/srt/best",
+                "--no-playlist",
+                "--no-warnings",
+                "--js-runtimes",
+                "deno:/opt/homebrew/bin/deno",
+                "-o",
+                "/tmp/work/%(id)s.%(ext)s",
+                "--",
+                "https://example.com/watch?v=sub1",
+            ]
+        );
+
+        let args_no_deno = build_subtitle_args(&url, "fr", template, None);
+        assert!(!args_no_deno.contains(&"--js-runtimes".to_owned()));
+    }
+
+    #[test]
+    fn parse_filepath_from_stdout_skips_progress_and_status_lines() {
+        let stdout = "\
+[youtube] Extracting URL: https://example.com/watch?v=1
+spool-progress:downloading|512|1024|NA|100|5
+spool-progress:finished|1024|1024|NA|NA|NA
+/tmp/out/Sample Video.mp4
+";
+        assert_eq!(
+            parse_filepath_from_stdout(stdout),
+            Some(PathBuf::from("/tmp/out/Sample Video.mp4"))
+        );
+        assert_eq!(parse_filepath_from_stdout("[download] done\n"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture creates a fake yt-dlp script inside a TempDir"
+    )]
+    fn fetch_subtitles_reads_vtt_and_extracts_language() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let script_path = dir.path().join("fake-yt-dlp.sh");
+        let work_dir = dir.path().join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let sub_path = work_dir.join("abc123.en.vtt");
+        let body = format!(
+            "#!/bin/sh\ncat <<'EOF' > '{}'\nWEBVTT\n\n00:00:00.000 --> 00:00:02.000\nHello world\nEOF\n",
+            sub_path.display()
+        );
+        std::fs::write(&script_path, body).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let url = Url::parse("https://example.com/watch?v=abc123").unwrap();
+        let fetched = fetch_subtitles(&script_path, &url, "en", &work_dir, None, None)
+            .expect("should fetch subtitles");
+
+        assert_eq!(fetched.language, "en");
+        assert_eq!(fetched.path, sub_path);
+        assert!(fetched.raw.contains("Hello world"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture creates a fake yt-dlp script inside a TempDir"
+    )]
+    fn fetch_subtitles_errors_when_no_file_written() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let script_path = dir.path().join("fake-yt-dlp-empty.sh");
+        let work_dir = dir.path().join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        std::fs::write(&script_path, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let url = Url::parse("https://example.com/watch?v=missing").unwrap();
+        let err = fetch_subtitles(&script_path, &url, "en", &work_dir, None, None)
+            .expect_err("should fail when no subtitle file is produced");
+        assert!(matches!(
+            err,
+            EngineError::ParseError { detail, .. }
+            if detail == "no subtitles available for requested language"
+        ));
+    }
+
+    #[cfg(unix)]
+    use tempfile::TempDir;
 }

@@ -1,0 +1,734 @@
+//! Shared application operations backing both the `spool` CLI and stdio MCP server.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use spool_core::{
+    CoreError, clean_subtitles, parse_timestamp_seconds, sanitize_filename, validate_clip_range,
+    validate_media_url,
+};
+use spool_engine::{EngineError, FrameExtractOptions, ToolDoctor};
+use spool_protocol::{
+    ClipId, ClipRecord, JobId, JobRecord, JobState, MediaId, MediaProbe, MediaRecord, Preset,
+    ToolKind, ToolStatus, TranscriptSegment,
+};
+use spool_store::{SpoolStore, StoreError};
+use uuid::Uuid;
+
+use crate::paths::SpoolPaths;
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+const GRAB_TIMEOUT: Duration = Duration::from_secs(3_600);
+const FFMPEG_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Wall-clock timestamp helper isolated to satisfy `clippy::disallowed_methods`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(cli-clock): wall clock timestamp for CLI/MCP operations"
+)]
+pub(crate) fn now_ms() -> i64 {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    i64::try_from(millis).unwrap_or(i64::MAX)
+}
+
+/// Errors produced by CLI/MCP operations.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum OpsError {
+    #[error("{0}")]
+    Core(#[from] CoreError),
+    #[error("{0}")]
+    Store(#[from] StoreError),
+    #[error("{0}")]
+    Engine(#[from] EngineError),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+}
+
+/// Output format for transcript queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum TranscriptFormat {
+    Text,
+    Timestamped,
+    Json,
+}
+
+impl TranscriptFormat {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "text" | "plain" => Some(Self::Text),
+            "timestamped" | "ts" => Some(Self::Timestamped),
+            "json" => Some(Self::Json),
+            _ => None,
+        }
+    }
+}
+
+/// Result returned by [`SpoolOps::grab`].
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct GrabOutcome {
+    pub job: JobRecord,
+    pub media: Option<MediaRecord>,
+    pub file_path: Option<String>,
+    pub probe: Option<MediaProbe>,
+}
+
+/// Result returned by [`SpoolOps::transcript`].
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct TranscriptOutcome {
+    pub source: String,
+    pub media_id: Option<MediaId>,
+    pub language: String,
+    pub format: TranscriptFormat,
+    pub plain_text: String,
+    pub formatted: String,
+    pub segments: Vec<TranscriptSegment>,
+    pub truncated: bool,
+    pub total_chars: usize,
+}
+
+/// Result returned by [`SpoolOps::frames`].
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct FramesOutcome {
+    pub source: String,
+    pub output_dir: String,
+    pub frames: Vec<String>,
+}
+
+/// Result returned by [`SpoolOps::library_show`].
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct LibraryShowOutcome {
+    pub media: MediaRecord,
+    pub clips: Vec<ClipRecord>,
+    pub has_transcript: bool,
+    pub transcript_language: Option<String>,
+}
+
+/// Update result sub-payload for [`DoctorOutcome`].
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct DoctorUpdateOutcome {
+    pub ok: bool,
+    pub output: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Result returned by [`SpoolOps::doctor`].
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct DoctorOutcome {
+    pub ok: bool,
+    pub tools: Vec<ToolStatus>,
+    pub update: Option<DoctorUpdateOutcome>,
+}
+
+/// Stateful coordinator owning the SQLite store, tool doctor, resolved paths, and optional agent name.
+#[derive(Debug)]
+pub(crate) struct SpoolOps {
+    pub(crate) store: SpoolStore,
+    pub(crate) doctor: ToolDoctor,
+    pub(crate) paths: SpoolPaths,
+    pub(crate) agent: Option<String>,
+}
+
+impl SpoolOps {
+    pub(crate) fn new(
+        store: SpoolStore,
+        doctor: ToolDoctor,
+        paths: SpoolPaths,
+        agent: Option<String>,
+    ) -> Self {
+        Self {
+            store,
+            doctor,
+            paths,
+            agent: agent.and_then(|a| {
+                let trimmed = a.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            }),
+        }
+    }
+
+    fn audit(&self, action: &str, target: &str) {
+        if let Some(agent_name) = &self.agent
+            && let Err(err) = self
+                .store
+                .record_agent_audit(agent_name, action, target, now_ms())
+        {
+            eprintln!("spool: failed to record agent audit: {err}");
+        }
+    }
+
+    fn require_tool(&self, tool: ToolKind) -> Result<PathBuf, OpsError> {
+        self.doctor.resolve_binary(tool).ok_or_else(|| {
+            OpsError::Engine(EngineError::ToolUnavailable {
+                tool,
+                detail: format!(
+                    "{} not found in search paths; run `spool doctor`",
+                    tool.binary_name()
+                ),
+            })
+        })
+    }
+
+    /// Probes metadata for a URL without downloading media.
+    pub(crate) fn probe(&self, raw_url: &str) -> Result<MediaProbe, OpsError> {
+        let url = validate_media_url(raw_url)?;
+        self.audit("probe", url.as_str());
+        let yt_dlp = self.require_tool(ToolKind::YtDlp)?;
+        Ok(spool_engine::probe_url(&yt_dlp, &url, PROBE_TIMEOUT, None)?)
+    }
+
+    /// Queues, probes, downloads, and records a media item in SQLite.
+    pub(crate) fn grab(
+        &self,
+        raw_url: &str,
+        preset: Preset,
+        clip: Option<(&str, &str)>,
+        output_dir: Option<&Path>,
+    ) -> Result<GrabOutcome, OpsError> {
+        let url = validate_media_url(raw_url)?;
+        let clip_range = match clip {
+            Some((from_raw, to_raw)) => {
+                let start = parse_timestamp_seconds(from_raw)?;
+                let end = parse_timestamp_seconds(to_raw)?;
+                validate_clip_range(start, end, None)?;
+                Some((start, end))
+            }
+            None => None,
+        };
+        self.audit("grab", url.as_str());
+
+        let created_at = now_ms();
+        let job_id = JobId::new();
+        let initial_job = JobRecord {
+            id: job_id,
+            url: url.as_str().to_owned(),
+            preset,
+            state: JobState::Queued,
+            source_agent: self.agent.clone(),
+            media_id: None,
+            output_path: None,
+            error: None,
+            created_at_ms: created_at,
+            updated_at_ms: created_at,
+        };
+        self.store.insert_job(&initial_job)?;
+
+        let fail_job = |err_msg: &str| {
+            if let Err(err) = self.store.transition_job(
+                job_id,
+                JobState::Failed,
+                None,
+                None,
+                Some(err_msg),
+                now_ms(),
+            ) {
+                eprintln!("spool: failed to mark job {job_id} as failed: {err}");
+            }
+        };
+
+        let yt_dlp = match self.require_tool(ToolKind::YtDlp) {
+            Ok(path) => path,
+            Err(err) => {
+                fail_job(&err.to_string());
+                return Err(err);
+            }
+        };
+        let deno = self.doctor.resolve_binary(ToolKind::Deno);
+
+        let target_dir = output_dir.unwrap_or(&self.paths.library_dir);
+        if let Err(err) = fs::create_dir_all(target_dir) {
+            let msg = format!(
+                "failed to create output directory '{}': {err}",
+                target_dir.display()
+            );
+            fail_job(&msg);
+            return Err(OpsError::Io(err));
+        }
+
+        let _ = self
+            .store
+            .transition_job(job_id, JobState::Probing, None, None, None, now_ms())?;
+
+        let probe = match spool_engine::probe_url(&yt_dlp, &url, PROBE_TIMEOUT, None) {
+            Ok(p) => p,
+            Err(err) => {
+                let msg = err.to_string();
+                fail_job(&msg);
+                return Err(OpsError::Engine(err));
+            }
+        };
+
+        let _ =
+            self.store
+                .transition_job(job_id, JobState::Downloading, None, None, None, now_ms())?;
+
+        let grab_result = match spool_engine::grab_url_with_output(
+            &yt_dlp,
+            job_id,
+            &url,
+            preset,
+            target_dir,
+            clip_range,
+            deno.as_deref(),
+            GRAB_TIMEOUT,
+            None,
+            |_event| {},
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                let msg = err.to_string();
+                fail_job(&msg);
+                return Err(OpsError::Engine(err));
+            }
+        };
+
+        let file_path_str = grab_result.file_path.map(|p| p.display().to_string());
+        let media = if preset == Preset::SubsOnly {
+            None
+        } else if let Some(ref path_str) = file_path_str {
+            let size_bytes = fs::metadata(path_str).map(|m| m.len()).unwrap_or(0);
+            let media_record = MediaRecord {
+                id: MediaId::new(),
+                url: url.as_str().to_owned(),
+                title: probe.title.clone(),
+                uploader: probe.uploader.clone(),
+                duration_seconds: probe.duration_seconds,
+                file_path: path_str.clone(),
+                codec: None,
+                size_bytes,
+                created_at_ms: now_ms(),
+            };
+            self.store.insert_media(&media_record)?;
+            Some(media_record)
+        } else {
+            None
+        };
+
+        let job = self.store.transition_job(
+            job_id,
+            JobState::Completed,
+            file_path_str.as_deref(),
+            media.as_ref().map(|m| m.id),
+            None,
+            now_ms(),
+        )?;
+
+        Ok(GrabOutcome {
+            job,
+            media,
+            file_path: file_path_str,
+            probe: Some(probe),
+        })
+    }
+
+    /// Loads a cached transcript by [`MediaId`] or fetches and cleans subtitles from a URL.
+    pub(crate) fn transcript(
+        &self,
+        target: &str,
+        language: &str,
+        format: TranscriptFormat,
+        max_chars: Option<usize>,
+        range: Option<(&str, &str)>,
+    ) -> Result<TranscriptOutcome, OpsError> {
+        let trimmed = target.trim();
+        let range_ms = match range {
+            Some((from_raw, to_raw)) => {
+                let start_s = parse_timestamp_seconds(from_raw)?;
+                let end_s = parse_timestamp_seconds(to_raw)?;
+                validate_clip_range(start_s, end_s, None)?;
+                Some((start_s.saturating_mul(1000), end_s.saturating_mul(1000)))
+            }
+            None => None,
+        };
+
+        self.audit("transcript", trimmed);
+
+        let (media_id, resolved_lang, all_segments) = if let Ok(uuid) = Uuid::parse_str(trimmed) {
+            let id = MediaId(uuid);
+            let record = self
+                .store
+                .get_transcript(id, Some(language))?
+                .or(self.store.get_transcript(id, None)?)
+                .ok_or_else(|| OpsError::NotFound(format!("no cached transcript for {id}")))?;
+            (Some(id), record.language, record.segments)
+        } else {
+            let url = validate_media_url(trimmed)?;
+            let yt_dlp = self.require_tool(ToolKind::YtDlp)?;
+            let deno = self.doctor.resolve_binary(ToolKind::Deno);
+            let temp_dir = tempfile::tempdir()?;
+            let fetched = spool_engine::fetch_subtitles(
+                &yt_dlp,
+                &url,
+                language,
+                temp_dir.path(),
+                deno.as_deref(),
+                None,
+            )?;
+            let (segments, _plain) = clean_subtitles(&fetched.raw);
+            (None, fetched.language, segments)
+        };
+
+        let segments: Vec<TranscriptSegment> = match range_ms {
+            Some((start_ms, end_ms)) => all_segments
+                .into_iter()
+                .filter(|seg| seg.end_ms > start_ms && seg.start_ms < end_ms)
+                .collect(),
+            None => all_segments,
+        };
+
+        let plain_text = segments
+            .iter()
+            .map(|seg| seg.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let rendered = match format {
+            TranscriptFormat::Text => plain_text.clone(),
+            TranscriptFormat::Timestamped => segments
+                .iter()
+                .map(|seg| format!("[{}] {}", format_timestamp_ms(seg.start_ms), seg.text))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            TranscriptFormat::Json => {
+                serde_json::to_string_pretty(&segments).unwrap_or_else(|_| "[]".to_owned())
+            }
+        };
+
+        let (formatted, truncated, total_chars) = truncate_chars(&rendered, max_chars);
+
+        Ok(TranscriptOutcome {
+            source: trimmed.to_owned(),
+            media_id,
+            language: resolved_lang,
+            format,
+            plain_text,
+            formatted,
+            segments,
+            truncated,
+            total_chars,
+        })
+    }
+
+    /// Cuts a `[from, to]` segment from a library item or local media file.
+    pub(crate) fn clip(
+        &self,
+        target: &str,
+        from: &str,
+        to: &str,
+        output: Option<&Path>,
+    ) -> Result<ClipRecord, OpsError> {
+        let start_sec = parse_timestamp_seconds(from)?;
+        let end_sec = parse_timestamp_seconds(to)?;
+        let (media_id, input_path, duration) = self.resolve_media_target(target)?;
+        validate_clip_range(start_sec, end_sec, duration)?;
+        self.audit("clip", target.trim());
+
+        let ffmpeg = self.require_tool(ToolKind::Ffmpeg)?;
+        let output_path = match output {
+            Some(path) => path.to_path_buf(),
+            None => default_clip_output_path(&input_path, start_sec, end_sec),
+        };
+        if let Some(parent) = output_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+
+        let _ = spool_engine::clip_media(
+            &ffmpeg,
+            &input_path,
+            &output_path,
+            start_sec,
+            end_sec,
+            FFMPEG_TIMEOUT,
+            None,
+        )?;
+
+        let clip = ClipRecord {
+            id: ClipId::new(),
+            media_id: media_id.unwrap_or_default(),
+            start_seconds: start_sec,
+            end_seconds: end_sec,
+            file_path: output_path.display().to_string(),
+            created_at_ms: now_ms(),
+        };
+
+        if media_id.is_some() {
+            self.store.insert_clip(&clip)?;
+        }
+
+        Ok(clip)
+    }
+
+    /// Extracts bounded JPEG keyframes from a library item or local media file.
+    pub(crate) fn frames(
+        &self,
+        target: &str,
+        every_seconds: Option<u64>,
+        timestamps: &[String],
+        max_frames: usize,
+        width: u32,
+        output_dir: Option<&Path>,
+    ) -> Result<FramesOutcome, OpsError> {
+        let (media_id, input_path, _duration) = self.resolve_media_target(target)?;
+        self.audit("frames", target.trim());
+
+        let mut timestamps_seconds = Vec::with_capacity(timestamps.len());
+        for raw in timestamps {
+            timestamps_seconds.push(parse_timestamp_seconds(raw)?);
+        }
+
+        let ffmpeg = self.require_tool(ToolKind::Ffmpeg)?;
+        let out_dir = match output_dir {
+            Some(dir) => dir.to_path_buf(),
+            None => {
+                let stem = input_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(sanitize_filename)
+                    .unwrap_or_else(|| "media".to_owned());
+                let suffix = media_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| now_ms().to_string());
+                self.paths
+                    .library_dir
+                    .join("frames")
+                    .join(format!("{stem}-{suffix}"))
+            }
+        };
+        fs::create_dir_all(&out_dir)?;
+
+        let pattern = out_dir.join("frame-%03d.jpg");
+        let opts = FrameExtractOptions {
+            every_seconds,
+            timestamps_seconds,
+            max_frames,
+            width,
+        };
+        let _ = spool_engine::extract_frames(
+            &ffmpeg,
+            &input_path,
+            &pattern,
+            &opts,
+            FFMPEG_TIMEOUT,
+            None,
+        )?;
+
+        let mut frames = Vec::new();
+        for entry in fs::read_dir(&out_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let is_jpg = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
+            if path.is_file() && is_jpg {
+                frames.push(path.display().to_string());
+            }
+        }
+        frames.sort();
+
+        Ok(FramesOutcome {
+            source: input_path.display().to_string(),
+            output_dir: out_dir.display().to_string(),
+            frames,
+        })
+    }
+
+    /// Lists queued/historical jobs ordered newest first.
+    pub(crate) fn queue_list(
+        &self,
+        state: Option<JobState>,
+        limit: usize,
+    ) -> Result<Vec<JobRecord>, OpsError> {
+        Ok(self.store.list_jobs(state, limit)?)
+    }
+
+    /// Transitions a job to `cancelled`.
+    pub(crate) fn queue_cancel(&self, job_id: JobId) -> Result<JobRecord, OpsError> {
+        self.audit("queue.cancel", &job_id.to_string());
+        Ok(self
+            .store
+            .transition_job(job_id, JobState::Cancelled, None, None, None, now_ms())?)
+    }
+
+    /// Transitions a failed or cancelled job back to `queued`.
+    pub(crate) fn queue_retry(&self, job_id: JobId) -> Result<JobRecord, OpsError> {
+        self.audit("queue.retry", &job_id.to_string());
+        Ok(self
+            .store
+            .transition_job(job_id, JobState::Queued, None, None, None, now_ms())?)
+    }
+
+    /// Lists media items in the local library ordered newest first.
+    pub(crate) fn library_list(&self, limit: usize) -> Result<Vec<MediaRecord>, OpsError> {
+        Ok(self.store.list_media(limit)?)
+    }
+
+    /// Runs a safe FTS5 full-text search across cached transcripts.
+    pub(crate) fn library_search(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<spool_protocol::TranscriptSearchHit>, OpsError> {
+        if query.trim().is_empty() {
+            return Err(OpsError::InvalidArgument(
+                "search query must not be empty".to_owned(),
+            ));
+        }
+        Ok(self.store.search_transcripts(query, limit)?)
+    }
+
+    /// Shows a media item together with its clips and transcript availability.
+    pub(crate) fn library_show(&self, media_id: MediaId) -> Result<LibraryShowOutcome, OpsError> {
+        let media = self
+            .store
+            .get_media(media_id)?
+            .ok_or_else(|| OpsError::NotFound(format!("media item not found: {media_id}")))?;
+        let clips = self.store.list_clips(media_id)?;
+        let transcript = self.store.get_transcript(media_id, None)?;
+        Ok(LibraryShowOutcome {
+            media,
+            clips,
+            has_transcript: transcript.is_some(),
+            transcript_language: transcript.map(|t| t.language),
+        })
+    }
+
+    /// Removes a media item and cascades to its transcripts and clips.
+    pub(crate) fn library_rm(&self, media_id: MediaId) -> Result<bool, OpsError> {
+        self.audit("library.rm", &media_id.to_string());
+        Ok(self.store.delete_media(media_id)?)
+    }
+
+    /// Runs tool health checks (and optional `yt-dlp` update/install) and persists results.
+    pub(crate) fn doctor(&self, update: bool) -> Result<DoctorOutcome, OpsError> {
+        self.audit("doctor", if update { "update" } else { "check" });
+        let update_outcome = if update {
+            Some(match self.doctor.update_yt_dlp() {
+                Ok(msg) => DoctorUpdateOutcome {
+                    ok: true,
+                    output: Some(msg),
+                    error: None,
+                },
+                Err(err) => DoctorUpdateOutcome {
+                    ok: false,
+                    output: None,
+                    error: Some(err.to_string()),
+                },
+            })
+        } else {
+            None
+        };
+
+        let report = self.doctor.probe_all();
+        let checked_at = now_ms();
+        for status in &report.tools {
+            self.store.record_tool_status(status, checked_at)?;
+        }
+
+        let update_failed = matches!(&update_outcome, Some(u) if !u.ok);
+        Ok(DoctorOutcome {
+            ok: report.all_available() && !update_failed,
+            tools: report.tools,
+            update: update_outcome,
+        })
+    }
+
+    fn resolve_media_target(
+        &self,
+        target: &str,
+    ) -> Result<(Option<MediaId>, PathBuf, Option<u64>), OpsError> {
+        let trimmed = target.trim();
+        if let Ok(uuid) = Uuid::parse_str(trimmed) {
+            let id = MediaId(uuid);
+            let media = self
+                .store
+                .get_media(id)?
+                .ok_or_else(|| OpsError::NotFound(format!("media item not found: {id}")))?;
+            let path = PathBuf::from(&media.file_path);
+            if !path.is_file() {
+                return Err(OpsError::NotFound(format!(
+                    "media file missing on disk: {}",
+                    path.display()
+                )));
+            }
+            return Ok((Some(id), path, media.duration_seconds));
+        }
+
+        let path = PathBuf::from(trimmed);
+        if !path.is_file() {
+            return Err(OpsError::NotFound(format!(
+                "file not found: {}",
+                path.display()
+            )));
+        }
+        Ok((None, path, None))
+    }
+}
+
+/// Parses a `START-END` range specification (e.g. `01:00-02:30`).
+pub(crate) fn parse_range(raw: &str) -> Result<(&str, &str), OpsError> {
+    let trimmed = raw.trim();
+    let (start, end) = trimmed.split_once('-').ok_or_else(|| {
+        OpsError::InvalidArgument(format!("invalid range '{raw}' (expected START-END)"))
+    })?;
+    let start = start.trim();
+    let end = end.trim();
+    if start.is_empty() || end.is_empty() {
+        return Err(OpsError::InvalidArgument(format!(
+            "invalid range '{raw}' (expected START-END)"
+        )));
+    }
+    Ok((start, end))
+}
+
+fn default_clip_output_path(input: &Path, start_sec: u64, end_sec: u64) -> PathBuf {
+    let stem = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("media");
+    let ext = input.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+    let filename = format!("{stem}-clip-{start_sec}-{end_sec}.{ext}");
+    match input.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(filename),
+        _ => PathBuf::from(filename),
+    }
+}
+
+fn format_timestamp_ms(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours:02}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    }
+}
+
+fn truncate_chars(input: &str, max_chars: Option<usize>) -> (String, bool, usize) {
+    let total = input.chars().count();
+    let Some(limit) = max_chars else {
+        return (input.to_owned(), false, total);
+    };
+    if total <= limit {
+        return (input.to_owned(), false, total);
+    }
+    let truncated: String = input.chars().take(limit).collect();
+    (truncated, true, total)
+}

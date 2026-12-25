@@ -1,8 +1,22 @@
 //! Spool CLI and stdio MCP server entry point.
 
-use std::io::{self, Write};
+mod mcp;
+mod ops;
+mod paths;
 
-use clap::{Parser, Subcommand};
+use std::fs;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use spool_engine::ToolDoctor;
+use spool_protocol::{JobId, JobState, MediaId, Preset};
+use spool_store::SpoolStore;
+use uuid::Uuid;
+
+use crate::ops::{OpsError, SpoolOps, TranscriptFormat, parse_range};
+use crate::paths::SpoolPaths;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -14,6 +28,18 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
+    /// Override the Spool data directory (default: OS app data dir or SPOOL_DATA_DIR).
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
+
+    /// Override the media library directory (default: Movies/Spool or SPOOL_LIBRARY_DIR).
+    #[arg(long, global = true)]
+    library_dir: Option<PathBuf>,
+
+    /// Optional caller agent name recorded in the audit log.
+    #[arg(long, global = true)]
+    agent: Option<String>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -22,21 +48,80 @@ struct Cli {
 enum Command {
     /// Fetch metadata for a URL without downloading media.
     Probe { url: String },
-    /// Queue or run a media download.
-    Grab { url: String },
+    /// Queue and run a media download.
+    Grab {
+        url: String,
+        #[arg(long, value_enum, default_value_t = PresetArg::Best)]
+        preset: PresetArg,
+        /// Optional timestamp range to download (START-END).
+        #[arg(long)]
+        clip: Option<String>,
+        /// Optional output directory override.
+        #[arg(long)]
+        output_dir: Option<PathBuf>,
+    },
     /// Fetch or display a cleaned transcript.
-    Transcript { target: String },
+    Transcript {
+        /// MediaId UUID or HTTP(S) URL.
+        target: String,
+        #[arg(long, default_value = "en")]
+        lang: String,
+        #[arg(long, value_enum, default_value_t = TranscriptFormatArg::Text)]
+        format: TranscriptFormatArg,
+        /// Maximum number of characters to emit.
+        #[arg(long)]
+        max_chars: Option<usize>,
+        /// Optional timestamp range filter (START-END).
+        #[arg(long)]
+        range: Option<String>,
+    },
     /// Cut a timestamp range into a standalone clip.
-    Clip { target: String },
+    Clip {
+        /// MediaId UUID or local media file path.
+        target: String,
+        /// Start timestamp (SS, MM:SS, or HH:MM:SS).
+        #[arg(long)]
+        from: String,
+        /// End timestamp (SS, MM:SS, or HH:MM:SS).
+        #[arg(long)]
+        to: String,
+        /// Optional output clip file path.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     /// Extract bounded JPEG keyframes for vision agents.
-    Frames { target: String },
+    Frames {
+        /// MediaId UUID or local media file path.
+        target: String,
+        /// Extract one frame every N seconds.
+        #[arg(long)]
+        every: Option<u64>,
+        /// Comma-separated timestamps (SS, MM:SS, or HH:MM:SS).
+        #[arg(long, value_delimiter = ',')]
+        at: Vec<String>,
+        /// Maximum number of extracted frames.
+        #[arg(long, default_value_t = 12)]
+        max_frames: usize,
+        /// Maximum frame width in pixels.
+        #[arg(long, default_value_t = 1280)]
+        width: u32,
+        /// Optional output directory for extracted JPEGs.
+        #[arg(long)]
+        output_dir: Option<PathBuf>,
+    },
     /// Inspect and manage the download queue.
-    Queue,
+    Queue {
+        #[command(subcommand)]
+        command: QueueCommand,
+    },
     /// Search and manage the local media and transcript library.
-    Library,
+    Library {
+        #[command(subcommand)]
+        command: LibraryCommand,
+    },
     /// Verify yt-dlp, deno/node, ffmpeg, and ffprobe health.
     Doctor {
-        /// Update yt-dlp to the latest nightly build.
+        /// Update or install yt-dlp nightly before probing.
         #[arg(long)]
         update: bool,
     },
@@ -47,28 +132,83 @@ enum Command {
     },
 }
 
-#[derive(Debug, Subcommand)]
-enum McpCommand {
-    /// Run the stdio MCP server.
-    Serve,
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum PresetArg {
+    Best,
+    Video1080p,
+    Audio,
+    SubsOnly,
+    Clip,
 }
 
-impl Command {
-    fn label(&self) -> &'static str {
-        match self {
-            Self::Probe { .. } => "probe",
-            Self::Grab { .. } => "grab",
-            Self::Transcript { .. } => "transcript",
-            Self::Clip { .. } => "clip",
-            Self::Frames { .. } => "frames",
-            Self::Queue => "queue",
-            Self::Library => "library",
-            Self::Doctor { .. } => "doctor",
-            Self::Mcp {
-                command: McpCommand::Serve,
-            } => "mcp serve",
+impl From<PresetArg> for Preset {
+    fn from(value: PresetArg) -> Self {
+        match value {
+            PresetArg::Best => Self::Best,
+            PresetArg::Video1080p => Self::Video1080p,
+            PresetArg::Audio => Self::Audio,
+            PresetArg::SubsOnly => Self::SubsOnly,
+            PresetArg::Clip => Self::Clip,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum TranscriptFormatArg {
+    Text,
+    Timestamped,
+    Json,
+}
+
+impl From<TranscriptFormatArg> for TranscriptFormat {
+    fn from(value: TranscriptFormatArg) -> Self {
+        match value {
+            TranscriptFormatArg::Text => Self::Text,
+            TranscriptFormatArg::Timestamped => Self::Timestamped,
+            TranscriptFormatArg::Json => Self::Json,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum QueueCommand {
+    /// List queued and historical jobs.
+    List {
+        /// Filter by job state (queued, probing, downloading, post_processing, paused, completed, failed, cancelled).
+        #[arg(long)]
+        state: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Cancel a job by ID.
+    Cancel { job_id: String },
+    /// Retry a failed or cancelled job by ID.
+    Retry { job_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum LibraryCommand {
+    /// List saved media items.
+    List {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Full-text search across cached transcripts.
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Show metadata, clips, and transcript status for a media item.
+    Show { media_id: String },
+    /// Remove a media item and its transcripts/clips from the store.
+    Rm { media_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum McpCommand {
+    /// Run the stdio JSON-RPC 2.0 MCP server.
+    Serve,
 }
 
 fn write_line(line: &str) -> io::Result<()> {
@@ -79,96 +219,348 @@ fn write_line(line: &str) -> io::Result<()> {
     handle.flush()
 }
 
-fn run_doctor(json: bool, update: bool) -> std::process::ExitCode {
-    let doctor = spool_engine::ToolDoctor::standard();
-    let update_result = if update {
-        match doctor.update_yt_dlp() {
-            Ok(msg) => Some(Ok(msg)),
-            Err(err) => Some(Err(err.to_string())),
-        }
-    } else {
-        None
-    };
+fn write_json_output<T: serde::Serialize>(value: &T) -> Result<(), OpsError> {
+    let encoded = serde_json::to_string_pretty(value)
+        .map_err(|err| OpsError::InvalidArgument(err.to_string()))?;
+    write_line(&encoded)?;
+    Ok(())
+}
 
-    let report = doctor.probe_all();
-    let update_failed = matches!(update_result, Some(Err(_)));
+fn open_ops(cli: &Cli) -> Result<SpoolOps, OpsError> {
+    let paths = SpoolPaths::resolve(cli.data_dir.as_deref(), cli.library_dir.as_deref());
+    fs::create_dir_all(&paths.data_dir)?;
+    let store = SpoolStore::open(&paths.db_path)?;
+    let doctor = ToolDoctor::standard();
+    Ok(SpoolOps::new(store, doctor, paths, cli.agent.clone()))
+}
 
-    let output = if json {
-        serde_json::json!({
-            "ok": report.all_available() && !update_failed,
-            "tools": report.tools,
-            "update": match &update_result {
-                None => serde_json::Value::Null,
-                Some(Ok(msg)) => serde_json::json!({ "ok": true, "output": msg }),
-                Some(Err(err)) => serde_json::json!({ "ok": false, "error": err }),
-            },
-        })
-        .to_string()
-    } else {
-        let mut lines = Vec::new();
-        for status in &report.tools {
-            let state = if status.available {
-                "ok"
+fn parse_job_id(raw: &str) -> Result<JobId, OpsError> {
+    let uuid = Uuid::parse_str(raw.trim())
+        .map_err(|_| OpsError::InvalidArgument(format!("invalid job_id UUID '{raw}'")))?;
+    Ok(JobId(uuid))
+}
+
+fn parse_media_id(raw: &str) -> Result<MediaId, OpsError> {
+    let uuid = Uuid::parse_str(raw.trim())
+        .map_err(|_| OpsError::InvalidArgument(format!("invalid media_id UUID '{raw}'")))?;
+    Ok(MediaId(uuid))
+}
+
+fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
+    match &cli.command {
+        Command::Probe { url } => {
+            let probe = ops.probe(url)?;
+            if cli.json {
+                write_json_output(&probe)?;
             } else {
-                "MISSING/BROKEN"
-            };
-            let detail = status
-                .version
-                .as_deref()
-                .or(status.error.as_deref())
-                .unwrap_or("unknown");
-            let path = status.path.as_deref().unwrap_or("-");
-            lines.push(format!(
-                "{:<8} {:<14} {} ({})",
-                status.tool.binary_name(),
-                state,
-                detail,
-                path
-            ));
-        }
-        if let Some(res) = &update_result {
-            match res {
-                Ok(msg) => lines.push(format!("update: ok ({})", msg.trim())),
-                Err(err) => lines.push(format!("update: failed ({err})")),
+                let mut lines = vec![format!("title: {}", probe.title)];
+                if let Some(uploader) = &probe.uploader {
+                    lines.push(format!("uploader: {uploader}"));
+                }
+                if let Some(dur) = probe.duration_seconds {
+                    lines.push(format!("duration: {dur}s"));
+                }
+                lines.push(format!("formats: {}", probe.formats.len()));
+                if !probe.subtitle_languages.is_empty() {
+                    lines.push(format!(
+                        "subtitles: {}",
+                        probe.subtitle_languages.join(", ")
+                    ));
+                }
+                write_line(&lines.join("\n"))?;
             }
+            Ok(ExitCode::SUCCESS)
         }
-        lines.join("\n")
-    };
-
-    if let Err(err) = write_line(&output) {
-        eprintln!("spool: failed to write stdout: {err}");
-        return std::process::ExitCode::FAILURE;
-    }
-
-    if update_failed {
-        std::process::ExitCode::FAILURE
-    } else {
-        std::process::ExitCode::SUCCESS
+        Command::Grab {
+            url,
+            preset,
+            clip,
+            output_dir,
+        } => {
+            let clip_pair = clip.as_deref().map(parse_range).transpose()?;
+            let outcome = ops.grab(url, (*preset).into(), clip_pair, output_dir.as_deref())?;
+            if cli.json {
+                write_json_output(&outcome)?;
+            } else {
+                let path = outcome.file_path.as_deref().unwrap_or("-");
+                write_line(&format!("job {} completed -> {path}", outcome.job.id))?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Transcript {
+            target,
+            lang,
+            format,
+            max_chars,
+            range,
+        } => {
+            let range_pair = range.as_deref().map(parse_range).transpose()?;
+            let outcome = ops.transcript(target, lang, (*format).into(), *max_chars, range_pair)?;
+            if cli.json {
+                write_json_output(&outcome)?;
+            } else {
+                write_line(&outcome.formatted)?;
+                if outcome.truncated {
+                    eprintln!(
+                        "spool: transcript truncated ({} total chars)",
+                        outcome.total_chars
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Clip {
+            target,
+            from,
+            to,
+            output,
+        } => {
+            let clip = ops.clip(target, from, to, output.as_deref())?;
+            if cli.json {
+                write_json_output(&clip)?;
+            } else {
+                write_line(&format!(
+                    "clip {} ({}s-{}s) -> {}",
+                    clip.id, clip.start_seconds, clip.end_seconds, clip.file_path
+                ))?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Frames {
+            target,
+            every,
+            at,
+            max_frames,
+            width,
+            output_dir,
+        } => {
+            let outcome = ops.frames(
+                target,
+                *every,
+                at,
+                *max_frames,
+                *width,
+                output_dir.as_deref(),
+            )?;
+            if cli.json {
+                write_json_output(&outcome)?;
+            } else {
+                write_line(&outcome.frames.join("\n"))?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Queue { command } => match command {
+            QueueCommand::List { state, limit } => {
+                let state_filter = match state {
+                    Some(raw) => Some(JobState::parse(raw).ok_or_else(|| {
+                        OpsError::InvalidArgument(format!("invalid job state '{raw}'"))
+                    })?),
+                    None => None,
+                };
+                let jobs = ops.queue_list(state_filter, *limit)?;
+                if cli.json {
+                    write_json_output(&jobs)?;
+                } else if jobs.is_empty() {
+                    write_line("no jobs")?;
+                } else {
+                    let lines: Vec<String> = jobs
+                        .iter()
+                        .map(|j| {
+                            format!(
+                                "{} {:<15} {:<10} {}",
+                                j.id,
+                                j.state.as_str(),
+                                j.preset.as_str(),
+                                j.url
+                            )
+                        })
+                        .collect();
+                    write_line(&lines.join("\n"))?;
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            QueueCommand::Cancel { job_id } => {
+                let job = ops.queue_cancel(parse_job_id(job_id)?)?;
+                if cli.json {
+                    write_json_output(&job)?;
+                } else {
+                    write_line(&format!("job {} -> {}", job.id, job.state.as_str()))?;
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            QueueCommand::Retry { job_id } => {
+                let job = ops.queue_retry(parse_job_id(job_id)?)?;
+                if cli.json {
+                    write_json_output(&job)?;
+                } else {
+                    write_line(&format!("job {} -> {}", job.id, job.state.as_str()))?;
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+        Command::Library { command } => match command {
+            LibraryCommand::List { limit } => {
+                let items = ops.library_list(*limit)?;
+                if cli.json {
+                    write_json_output(&items)?;
+                } else if items.is_empty() {
+                    write_line("library is empty")?;
+                } else {
+                    let lines: Vec<String> = items
+                        .iter()
+                        .map(|m| format!("{} {} ({})", m.id, m.title, m.file_path))
+                        .collect();
+                    write_line(&lines.join("\n"))?;
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            LibraryCommand::Search { query, limit } => {
+                let hits = ops.library_search(query, *limit)?;
+                if cli.json {
+                    write_json_output(&hits)?;
+                } else if hits.is_empty() {
+                    write_line("no matches")?;
+                } else {
+                    let lines: Vec<String> = hits
+                        .iter()
+                        .map(|h| {
+                            format!(
+                                "{} [{}] {} — {}",
+                                h.media_id, h.language, h.title, h.snippet
+                            )
+                        })
+                        .collect();
+                    write_line(&lines.join("\n"))?;
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            LibraryCommand::Show { media_id } => {
+                let outcome = ops.library_show(parse_media_id(media_id)?)?;
+                if cli.json {
+                    write_json_output(&outcome)?;
+                } else {
+                    let mut lines = vec![
+                        format!("id: {}", outcome.media.id),
+                        format!("title: {}", outcome.media.title),
+                        format!("url: {}", outcome.media.url),
+                        format!("file: {}", outcome.media.file_path),
+                        format!(
+                            "transcript: {}",
+                            outcome.transcript_language.as_deref().unwrap_or("none")
+                        ),
+                        format!("clips: {}", outcome.clips.len()),
+                    ];
+                    for clip in &outcome.clips {
+                        lines.push(format!(
+                            "  {} ({}s-{}s) {}",
+                            clip.id, clip.start_seconds, clip.end_seconds, clip.file_path
+                        ));
+                    }
+                    write_line(&lines.join("\n"))?;
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            LibraryCommand::Rm { media_id } => {
+                let id = parse_media_id(media_id)?;
+                let removed = ops.library_rm(id)?;
+                if cli.json {
+                    write_json_output(&serde_json::json!({
+                        "media_id": id,
+                        "removed": removed,
+                    }))?;
+                } else if removed {
+                    write_line(&format!("removed {id}"))?;
+                } else {
+                    write_line(&format!("not found: {id}"))?;
+                }
+                Ok(if removed {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                })
+            }
+        },
+        Command::Doctor { update } => {
+            let outcome = ops.doctor(*update)?;
+            let update_failed = matches!(&outcome.update, Some(u) if !u.ok);
+            if cli.json {
+                write_json_output(&outcome)?;
+            } else {
+                let mut lines = Vec::new();
+                for status in &outcome.tools {
+                    let state = if status.available {
+                        "ok"
+                    } else {
+                        "MISSING/BROKEN"
+                    };
+                    let detail = status
+                        .version
+                        .as_deref()
+                        .or(status.error.as_deref())
+                        .unwrap_or("unknown");
+                    let path = status.path.as_deref().unwrap_or("-");
+                    lines.push(format!(
+                        "{:<8} {:<14} {} ({})",
+                        status.tool.binary_name(),
+                        state,
+                        detail,
+                        path
+                    ));
+                }
+                if let Some(u) = &outcome.update {
+                    if u.ok {
+                        lines.push(format!(
+                            "update: ok ({})",
+                            u.output.as_deref().unwrap_or("").trim()
+                        ));
+                    } else {
+                        lines.push(format!(
+                            "update: failed ({})",
+                            u.error.as_deref().unwrap_or("unknown error")
+                        ));
+                    }
+                }
+                write_line(&lines.join("\n"))?;
+            }
+            Ok(if update_failed {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            })
+        }
+        Command::Mcp {
+            command: McpCommand::Serve,
+        } => {
+            let stdin = io::stdin();
+            let stdout = io::stdout();
+            mcp::serve_stdio(ops, stdin.lock(), stdout.lock())?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
-fn main() -> std::process::ExitCode {
+fn main() -> ExitCode {
     let cli = Cli::parse();
-    if let Command::Doctor { update } = cli.command {
-        return run_doctor(cli.json, update);
-    }
-
-    let name = cli.command.label();
-    let output = if cli.json {
-        serde_json::json!({
-            "status": "stub",
-            "command": name,
-            "message": "Phase 1: command will be wired in Phase 2",
-        })
-        .to_string()
-    } else {
-        format!("spool {name}: not yet wired (Phase 2)")
+    let mut ops = match open_ops(&cli) {
+        Ok(ops) => ops,
+        Err(err) => {
+            eprintln!("spool: {err}");
+            return ExitCode::FAILURE;
+        }
     };
 
-    if let Err(err) = write_line(&output) {
-        eprintln!("spool: failed to write stdout: {err}");
-        return std::process::ExitCode::FAILURE;
+    match dispatch(&cli, &mut ops) {
+        Ok(code) => code,
+        Err(err) => {
+            if cli.json {
+                let payload = serde_json::json!({ "ok": false, "error": err.to_string() });
+                if let Err(io_err) = write_line(&payload.to_string()) {
+                    eprintln!("spool: failed to write error JSON to stdout: {io_err}");
+                }
+            } else {
+                eprintln!("spool: {err}");
+            }
+            ExitCode::FAILURE
+        }
     }
-
-    std::process::ExitCode::SUCCESS
 }

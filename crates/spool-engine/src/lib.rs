@@ -10,10 +10,14 @@ pub mod ffmpeg;
 pub mod process;
 pub mod ytdlp;
 
-pub use doctor::{ToolDoctor, ToolProbeReport};
+pub use doctor::{ToolDoctor, ToolProbeReport, default_spool_bin_dir};
 pub use ffmpeg::{FrameExtractOptions, clip_media, extract_frames};
 pub use process::{CommandOutput, CommandSpec, run_command, run_command_streaming};
-pub use ytdlp::{PROGRESS_TEMPLATE, grab_url, parse_probe_json, parse_progress_line, probe_url};
+pub use ytdlp::{
+    FetchedSubtitles, GrabResult, PROGRESS_TEMPLATE, build_subtitle_args, fetch_subtitles,
+    grab_url, grab_url_with_output, parse_filepath_from_stdout, parse_probe_json,
+    parse_progress_line, probe_url,
+};
 
 /// Engine errors returned by `spool-engine`.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

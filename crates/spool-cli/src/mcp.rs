@@ -1,0 +1,868 @@
+//! Stdio JSON-RPC 2.0 Model Context Protocol (MCP) server for Spool.
+
+use std::io::{self, BufRead, Read, Write};
+use std::path::Path;
+
+use serde_json::{Value, json};
+use spool_protocol::{JobId, JobState, MediaId, Preset};
+use uuid::Uuid;
+
+use crate::ops::{SpoolOps, TranscriptFormat};
+
+const MAX_LINE_BYTES: u64 = 16 * 1024 * 1024;
+const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2024-11-05"];
+const DEFAULT_PROTOCOL_VERSION: &str = "2025-11-25";
+
+const ERR_PARSE: i32 = -32700;
+const ERR_INVALID_REQUEST: i32 = -32600;
+const ERR_METHOD_NOT_FOUND: i32 = -32601;
+const ERR_INVALID_PARAMS: i32 = -32602;
+
+/// Runs the newline-delimited JSON-RPC 2.0 MCP loop until EOF.
+pub(crate) fn serve_stdio<R: BufRead, W: Write>(
+    ops: &mut SpoolOps,
+    mut reader: R,
+    mut writer: W,
+) -> io::Result<()> {
+    loop {
+        let mut buf = Vec::new();
+        let bytes_read = reader
+            .by_ref()
+            .take(MAX_LINE_BYTES + 1)
+            .read_until(b'\n', &mut buf)?;
+        if bytes_read == 0 {
+            break;
+        }
+        if (bytes_read as u64) > MAX_LINE_BYTES {
+            // Drain the remainder of the oversized line so subsequent messages stay aligned.
+            if !buf.ends_with(b"\n") {
+                drain_until_newline(&mut reader)?;
+            }
+            write_json(
+                &mut writer,
+                &jsonrpc_error(
+                    Value::Null,
+                    ERR_INVALID_REQUEST,
+                    "message exceeds 16 MiB limit",
+                ),
+            )?;
+            continue;
+        }
+
+        let line = match std::str::from_utf8(&buf) {
+            Ok(s) => s.trim(),
+            Err(err) => {
+                write_json(
+                    &mut writer,
+                    &jsonrpc_error(Value::Null, ERR_PARSE, &format!("invalid UTF-8: {err}")),
+                )?;
+                continue;
+            }
+        };
+        if line.is_empty() {
+            continue;
+        }
+
+        let request: Value = match serde_json::from_str(line) {
+            Ok(val) => val,
+            Err(err) => {
+                write_json(
+                    &mut writer,
+                    &jsonrpc_error(Value::Null, ERR_PARSE, &format!("invalid JSON: {err}")),
+                )?;
+                continue;
+            }
+        };
+
+        if let Some(response) = handle_request(ops, &request) {
+            write_json(&mut writer, &response)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn drain_until_newline<R: BufRead>(reader: &mut R) -> io::Result<()> {
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(());
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            reader.consume(pos + 1);
+            return Ok(());
+        }
+        let len = available.len();
+        reader.consume(len);
+    }
+}
+
+fn write_json<W: Write>(writer: &mut W, value: &Value) -> io::Result<()> {
+    let encoded = serde_json::to_string(value)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    writer.write_all(encoded.as_bytes())?;
+    writer.write_all(b"\n")?;
+    writer.flush()
+}
+
+fn handle_request(ops: &mut SpoolOps, request: &Value) -> Option<Value> {
+    let Some(obj) = request.as_object() else {
+        return Some(jsonrpc_error(
+            Value::Null,
+            ERR_INVALID_REQUEST,
+            "request must be a JSON object",
+        ));
+    };
+
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        let id = obj.get("id").cloned().unwrap_or(Value::Null);
+        return Some(jsonrpc_error(
+            id,
+            ERR_INVALID_REQUEST,
+            "jsonrpc field must be \"2.0\"",
+        ));
+    }
+
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        let id = obj.get("id").cloned().unwrap_or(Value::Null);
+        return Some(jsonrpc_error(
+            id,
+            ERR_INVALID_REQUEST,
+            "missing method field",
+        ));
+    };
+
+    // Notifications omit `id` and expect no reply.
+    let id = obj.get("id").cloned()?;
+    let params = obj.get("params").unwrap_or(&Value::Null);
+
+    let response = match method {
+        "initialize" => handle_initialize(id, params),
+        "notifications/initialized" => return None,
+        "ping" => jsonrpc_ok(id, json!({})),
+        "tools/list" => jsonrpc_ok(id, json!({ "tools": tool_definitions() })),
+        "tools/call" => handle_tools_call(ops, id, params),
+        other => jsonrpc_error(
+            id,
+            ERR_METHOD_NOT_FOUND,
+            &format!("method not found: {other}"),
+        ),
+    };
+    Some(response)
+}
+
+fn handle_initialize(id: Value, params: &Value) -> Value {
+    let requested = params
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+    let negotiated = if SUPPORTED_VERSIONS.contains(&requested) {
+        requested
+    } else {
+        DEFAULT_PROTOCOL_VERSION
+    };
+
+    jsonrpc_ok(
+        id,
+        json!({
+            "protocolVersion": negotiated,
+            "capabilities": {
+                "tools": {}
+            },
+            "serverInfo": {
+                "name": "spool",
+                "version": env!("CARGO_PKG_VERSION")
+            },
+            "instructions": "Local-first media grabber, transcript store, and clip engine. Use spool_probe to inspect URLs before grabbing, spool_transcript for cleaned subtitles, spool_clip/spool_frames for ffmpeg extraction, spool_queue to inspect jobs, spool_library to search cached transcripts, and spool_doctor to verify tools."
+        }),
+    )
+}
+
+fn handle_tools_call(ops: &mut SpoolOps, id: Value, params: &Value) -> Value {
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return jsonrpc_error(id, ERR_INVALID_PARAMS, "tools/call requires a tool name");
+    };
+    let args = params.get("arguments").unwrap_or(&Value::Null);
+
+    let result = match name {
+        "spool_probe" => call_probe(ops, args),
+        "spool_grab" => call_grab(ops, args),
+        "spool_transcript" => call_transcript(ops, args),
+        "spool_clip" => call_clip(ops, args),
+        "spool_frames" => call_frames(ops, args),
+        "spool_queue" => call_queue(ops, args),
+        "spool_library" => call_library(ops, args),
+        "spool_doctor" => call_doctor(ops, args),
+        other => {
+            return jsonrpc_error(id, ERR_INVALID_PARAMS, &format!("unknown tool: {other}"));
+        }
+    };
+
+    match result {
+        Ok(payload) => tool_ok(id, &payload),
+        Err(message) => tool_err(id, &message),
+    }
+}
+
+fn call_probe(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
+    let url = req_str(args, "url")?;
+    let probe = ops.probe(url).map_err(|e| e.to_string())?;
+    serde_json::to_value(probe).map_err(|e| e.to_string())
+}
+
+fn call_grab(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
+    let url = req_str(args, "url")?;
+    let preset = match opt_str(args, "preset") {
+        Some(raw) => Preset::parse(raw).ok_or_else(|| format!("invalid preset '{raw}'"))?,
+        None => Preset::Best,
+    };
+    let clip = match (opt_str(args, "clip_from"), opt_str(args, "clip_to")) {
+        (Some(from), Some(to)) => Some((from, to)),
+        (None, None) => None,
+        _ => {
+            return Err("both clip_from and clip_to must be provided together".to_owned());
+        }
+    };
+    let output_dir = opt_str(args, "output_dir").map(Path::new);
+    let outcome = ops
+        .grab(url, preset, clip, output_dir)
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(outcome).map_err(|e| e.to_string())
+}
+
+fn call_transcript(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
+    let target = req_str(args, "target")?;
+    let language = opt_str(args, "language").unwrap_or("en");
+    let format = match opt_str(args, "format") {
+        Some(raw) => {
+            TranscriptFormat::parse(raw).ok_or_else(|| format!("invalid format '{raw}'"))?
+        }
+        None => TranscriptFormat::Text,
+    };
+    let max_chars = opt_usize(args, "max_chars")?;
+    let range = match (opt_str(args, "range_from"), opt_str(args, "range_to")) {
+        (Some(from), Some(to)) => Some((from, to)),
+        (None, None) => None,
+        _ => {
+            return Err("both range_from and range_to must be provided together".to_owned());
+        }
+    };
+    let outcome = ops
+        .transcript(target, language, format, max_chars, range)
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(outcome).map_err(|e| e.to_string())
+}
+
+fn call_clip(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
+    let target = req_str(args, "target")?;
+    let from = req_str(args, "from")?;
+    let to = req_str(args, "to")?;
+    let output = opt_str(args, "output_path").map(Path::new);
+    let clip = ops
+        .clip(target, from, to, output)
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(clip).map_err(|e| e.to_string())
+}
+
+fn call_frames(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
+    let target = req_str(args, "target")?;
+    let every_seconds = opt_u64(args, "every_seconds")?;
+    let timestamps = match args.get("timestamps") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "timestamps entries must be strings".to_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err("timestamps must be an array of strings".to_owned()),
+    };
+    let max_frames = opt_usize(args, "max_frames")?.unwrap_or(12);
+    let width_u64 = opt_u64(args, "width")?.unwrap_or(1280);
+    let width = u32::try_from(width_u64).map_err(|_| "width exceeds u32 range".to_owned())?;
+    let output_dir = opt_str(args, "output_dir").map(Path::new);
+
+    let outcome = ops
+        .frames(
+            target,
+            every_seconds,
+            &timestamps,
+            max_frames,
+            width,
+            output_dir,
+        )
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(outcome).map_err(|e| e.to_string())
+}
+
+fn call_queue(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
+    let action = req_str(args, "action")?;
+    match action {
+        "list" => {
+            let state = match opt_str(args, "state") {
+                Some(raw) => {
+                    Some(JobState::parse(raw).ok_or_else(|| format!("invalid job state '{raw}'"))?)
+                }
+                None => None,
+            };
+            let limit = opt_usize(args, "limit")?.unwrap_or(20);
+            let jobs = ops.queue_list(state, limit).map_err(|e| e.to_string())?;
+            serde_json::to_value(jobs).map_err(|e| e.to_string())
+        }
+        "cancel" => {
+            let job_id = parse_job_id_arg(args)?;
+            let job = ops.queue_cancel(job_id).map_err(|e| e.to_string())?;
+            serde_json::to_value(job).map_err(|e| e.to_string())
+        }
+        "retry" => {
+            let job_id = parse_job_id_arg(args)?;
+            let job = ops.queue_retry(job_id).map_err(|e| e.to_string())?;
+            serde_json::to_value(job).map_err(|e| e.to_string())
+        }
+        other => Err(format!(
+            "invalid queue action '{other}' (expected list, cancel, or retry)"
+        )),
+    }
+}
+
+fn call_library(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
+    let action = req_str(args, "action")?;
+    match action {
+        "list" => {
+            let limit = opt_usize(args, "limit")?.unwrap_or(20);
+            let items = ops.library_list(limit).map_err(|e| e.to_string())?;
+            serde_json::to_value(items).map_err(|e| e.to_string())
+        }
+        "search" => {
+            let query = req_str(args, "query")?;
+            let limit = opt_usize(args, "limit")?.unwrap_or(20);
+            let hits = ops
+                .library_search(query, limit)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(hits).map_err(|e| e.to_string())
+        }
+        "show" => {
+            let media_id = parse_media_id_arg(args)?;
+            let outcome = ops.library_show(media_id).map_err(|e| e.to_string())?;
+            serde_json::to_value(outcome).map_err(|e| e.to_string())
+        }
+        "rm" => {
+            let media_id = parse_media_id_arg(args)?;
+            let removed = ops.library_rm(media_id).map_err(|e| e.to_string())?;
+            Ok(json!({ "media_id": media_id, "removed": removed }))
+        }
+        other => Err(format!(
+            "invalid library action '{other}' (expected list, search, show, or rm)"
+        )),
+    }
+}
+
+fn call_doctor(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
+    let update = args.get("update").and_then(Value::as_bool).unwrap_or(false);
+    let outcome = ops.doctor(update).map_err(|e| e.to_string())?;
+    serde_json::to_value(outcome).map_err(|e| e.to_string())
+}
+
+fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("missing required string parameter '{key}'"))
+}
+
+fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => val
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("parameter '{key}' must be a non-negative integer")),
+    }
+}
+
+fn opt_usize(args: &Value, key: &str) -> Result<Option<usize>, String> {
+    let Some(val) = opt_u64(args, key)? else {
+        return Ok(None);
+    };
+    usize::try_from(val)
+        .map(Some)
+        .map_err(|_| format!("parameter '{key}' exceeds usize range"))
+}
+
+fn parse_job_id_arg(args: &Value) -> Result<JobId, String> {
+    let raw = req_str(args, "job_id")?;
+    let uuid = Uuid::parse_str(raw).map_err(|_| format!("invalid job_id UUID '{raw}'"))?;
+    Ok(JobId(uuid))
+}
+
+fn parse_media_id_arg(args: &Value) -> Result<MediaId, String> {
+    let raw = req_str(args, "media_id")?;
+    let uuid = Uuid::parse_str(raw).map_err(|_| format!("invalid media_id UUID '{raw}'"))?;
+    Ok(MediaId(uuid))
+}
+
+fn jsonrpc_ok(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+fn jsonrpc_error(id: Value, code: i32, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message,
+        }
+    })
+}
+
+fn tool_ok(id: Value, payload: &Value) -> Value {
+    let text = serde_json::to_string_pretty(payload).unwrap_or_else(|_| payload.to_string());
+    jsonrpc_ok(
+        id,
+        json!({
+            "content": [{ "type": "text", "text": text }],
+            "isError": false,
+        }),
+    )
+}
+
+fn tool_err(id: Value, message: &str) -> Value {
+    jsonrpc_ok(
+        id,
+        json!({
+            "content": [{ "type": "text", "text": message }],
+            "isError": true,
+        }),
+    )
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "spool_probe",
+            "description": "Fetch metadata, chapters, formats, and available subtitle languages for a media URL without downloading it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "HTTP(S) media URL to probe." }
+                },
+                "required": ["url"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "spool_grab",
+            "description": "Queue, probe, download, and persist a media item to the local Spool library.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "HTTP(S) media URL to download." },
+                    "preset": {
+                        "type": "string",
+                        "enum": ["best", "video1080p", "audio", "subs-only", "clip"],
+                        "description": "Download preset (default: best)."
+                    },
+                    "clip_from": { "type": "string", "description": "Optional start timestamp (SS, MM:SS, or HH:MM:SS)." },
+                    "clip_to": { "type": "string", "description": "Optional end timestamp (SS, MM:SS, or HH:MM:SS)." },
+                    "output_dir": { "type": "string", "description": "Optional output directory override." }
+                },
+                "required": ["url"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "spool_transcript",
+            "description": "Load a cleaned transcript from the local store by media_id UUID or fetch subtitles from an HTTP(S) URL.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "MediaId UUID or HTTP(S) URL." },
+                    "language": { "type": "string", "description": "Preferred subtitle language code (default: en)." },
+                    "format": {
+                        "type": "string",
+                        "enum": ["text", "timestamped", "json"],
+                        "description": "Output format (default: text)."
+                    },
+                    "max_chars": { "type": "integer", "minimum": 1, "description": "Optional maximum character budget." },
+                    "range_from": { "type": "string", "description": "Optional range start timestamp." },
+                    "range_to": { "type": "string", "description": "Optional range end timestamp." }
+                },
+                "required": ["target"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "spool_clip",
+            "description": "Cut a validated timestamp range from a saved media item (UUID) or local file path using ffmpeg.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "MediaId UUID or local media file path." },
+                    "from": { "type": "string", "description": "Start timestamp (SS, MM:SS, or HH:MM:SS)." },
+                    "to": { "type": "string", "description": "End timestamp (SS, MM:SS, or HH:MM:SS)." },
+                    "output_path": { "type": "string", "description": "Optional output file path." }
+                },
+                "required": ["target", "from", "to"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "spool_frames",
+            "description": "Extract bounded JPEG keyframes from a saved media item (UUID) or local file path using ffmpeg.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "MediaId UUID or local media file path." },
+                    "every_seconds": { "type": "integer", "minimum": 1, "description": "Extract one frame every N seconds." },
+                    "timestamps": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Explicit timestamps (SS, MM:SS, or HH:MM:SS)."
+                    },
+                    "max_frames": { "type": "integer", "minimum": 1, "description": "Maximum number of frames (default: 12)." },
+                    "width": { "type": "integer", "minimum": 1, "description": "Maximum frame width in pixels (default: 1280)." },
+                    "output_dir": { "type": "string", "description": "Optional output directory for extracted JPEGs." }
+                },
+                "required": ["target"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "spool_queue",
+            "description": "Inspect and manage the persistent Spool download queue.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "cancel", "retry"],
+                        "description": "Queue operation to perform."
+                    },
+                    "job_id": { "type": "string", "description": "Job UUID (required for cancel and retry)." },
+                    "state": {
+                        "type": "string",
+                        "enum": ["queued", "probing", "downloading", "post_processing", "paused", "completed", "failed", "cancelled"],
+                        "description": "Optional state filter for list."
+                    },
+                    "limit": { "type": "integer", "minimum": 1, "description": "Maximum items to return (default: 20)." }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "spool_library",
+            "description": "List, FTS5-search, inspect, or remove saved media items and cached transcripts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "search", "show", "rm"],
+                        "description": "Library operation to perform."
+                    },
+                    "query": { "type": "string", "description": "Search query (required for search)." },
+                    "media_id": { "type": "string", "description": "Media UUID (required for show and rm)." },
+                    "limit": { "type": "integer", "minimum": 1, "description": "Maximum items to return (default: 20)." }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "spool_doctor",
+            "description": "Check yt-dlp, deno, node, ffmpeg, and ffprobe health and optionally update yt-dlp nightly.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "update": { "type": "boolean", "description": "Update or install yt-dlp nightly before probing." }
+                },
+                "additionalProperties": false
+            }
+        }
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use spool_engine::ToolDoctor;
+    use spool_protocol::{
+        JobId, JobRecord, JobState, MediaId, MediaRecord, Preset, ToolKind, TranscriptRecord,
+        TranscriptSegment,
+    };
+    use spool_store::SpoolStore;
+
+    use super::*;
+    use crate::paths::SpoolPaths;
+
+    fn make_test_ops() -> SpoolOps {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let doctor =
+            ToolDoctor::with_search_dirs(vec![ToolKind::YtDlp, ToolKind::Ffmpeg], Vec::new());
+        let paths = SpoolPaths::resolve(
+            Some(Path::new("/tmp/spool-test-data")),
+            Some(Path::new("/tmp/spool-test-lib")),
+        );
+        SpoolOps::new(store, doctor, paths, Some("test-agent".to_owned()))
+    }
+
+    fn run_rpc(ops: &mut SpoolOps, lines: &[Value]) -> Vec<Value> {
+        let input = lines.iter().map(|v| format!("{v}\n")).collect::<String>();
+        let mut out = Vec::new();
+        serve_stdio(ops, Cursor::new(input.as_bytes()), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        text.lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn mcp_initialize_ping_and_tools_list() {
+        let mut ops = make_test_ops();
+        let responses = run_rpc(
+            &mut ops,
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": { "protocolVersion": "2025-06-18" }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/initialized"
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "ping"
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/list"
+                }),
+            ],
+        );
+
+        assert_eq!(responses.len(), 3);
+        assert_eq!(responses[0]["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(responses[0]["result"]["serverInfo"]["name"], "spool");
+        assert_eq!(responses[1]["id"], 2);
+        assert_eq!(responses[1]["result"], json!({}));
+
+        let tools = responses[2]["result"]["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "spool_probe",
+                "spool_grab",
+                "spool_transcript",
+                "spool_clip",
+                "spool_frames",
+                "spool_queue",
+                "spool_library",
+                "spool_doctor",
+            ]
+        );
+    }
+
+    #[test]
+    fn mcp_library_search_uses_fts5() {
+        let mut ops = make_test_ops();
+        let media_id = MediaId::new();
+        ops.store
+            .insert_media(&MediaRecord {
+                id: media_id,
+                url: "https://example.com/watch?v=42".to_owned(),
+                title: "Rust Async Deep Dive".to_owned(),
+                uploader: Some("Spool Channel".to_owned()),
+                duration_seconds: Some(600),
+                file_path: "/tmp/rust.mp4".to_owned(),
+                codec: Some("h264".to_owned()),
+                size_bytes: 1024,
+                created_at_ms: 1_700_000_000_000,
+            })
+            .unwrap();
+        ops.store
+            .upsert_transcript(&TranscriptRecord {
+                media_id,
+                language: "en".to_owned(),
+                plain_text: "Structured concurrency makes yt-dlp pipelines reliable.".to_owned(),
+                segments: vec![TranscriptSegment {
+                    start_ms: 0,
+                    end_ms: 4_000,
+                    text: "Structured concurrency makes yt-dlp pipelines reliable.".to_owned(),
+                }],
+                created_at_ms: 1_700_000_000_000,
+            })
+            .unwrap();
+
+        let responses = run_rpc(
+            &mut ops,
+            &[json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "spool_library",
+                    "arguments": {
+                        "action": "search",
+                        "query": "yt-dlp"
+                    }
+                }
+            })],
+        );
+
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0]["result"]["isError"], false);
+        let text = responses[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        let hits: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        assert_eq!(hits[0]["title"], "Rust Async Deep Dive");
+    }
+
+    #[test]
+    fn mcp_queue_list_cancel_and_retry() {
+        let mut ops = make_test_ops();
+        let job_id = JobId::new();
+        ops.store
+            .insert_job(&JobRecord {
+                id: job_id,
+                url: "https://example.com/watch?v=9".to_owned(),
+                preset: Preset::Best,
+                state: JobState::Queued,
+                source_agent: Some("claude".to_owned()),
+                media_id: None,
+                output_path: None,
+                error: None,
+                created_at_ms: 1_700_000_000_000,
+                updated_at_ms: 1_700_000_000_000,
+            })
+            .unwrap();
+
+        let responses = run_rpc(
+            &mut ops,
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_queue",
+                        "arguments": { "action": "list" }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_queue",
+                        "arguments": { "action": "cancel", "job_id": job_id.to_string() }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_queue",
+                        "arguments": { "action": "retry", "job_id": job_id.to_string() }
+                    }
+                }),
+            ],
+        );
+
+        assert_eq!(responses.len(), 3);
+        let list: Value = serde_json::from_str(
+            responses[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1);
+
+        let cancelled: Value = serde_json::from_str(
+            responses[1]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cancelled["state"], "cancelled");
+
+        let retried: Value = serde_json::from_str(
+            responses[2]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(retried["state"], "queued");
+    }
+
+    #[test]
+    fn mcp_doctor_records_tool_statuses() {
+        let mut ops = make_test_ops();
+        let responses = run_rpc(
+            &mut ops,
+            &[json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "spool_doctor",
+                    "arguments": { "update": false }
+                }
+            })],
+        );
+
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0]["result"]["isError"], false);
+        let body: Value = serde_json::from_str(
+            responses[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 2);
+
+        let stored = ops.store.list_tool_statuses().unwrap();
+        assert_eq!(stored.len(), 2);
+    }
+
+    #[test]
+    fn mcp_reports_parse_and_method_errors() {
+        let mut ops = make_test_ops();
+        let mut out = Vec::new();
+        let input = b"{not json\n{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"nope\"}\n";
+        serve_stdio(&mut ops, Cursor::new(&input[..]), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines[0]["error"]["code"], ERR_PARSE);
+        assert_eq!(lines[1]["error"]["code"], ERR_METHOD_NOT_FOUND);
+    }
+}

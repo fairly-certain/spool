@@ -14,6 +14,13 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+spool-protocol.workspace = true
+spool-core.workspace = true
+spool-store.workspace = true
 spool-engine.workspace = true
 clap.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

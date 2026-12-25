@@ -49,6 +49,7 @@ codegen-units = 16
 [workspace.dependencies]
 spool-protocol = { path = "crates/spool-protocol" }
 spool-core = { path = "crates/spool-core" }
+spool-store = { path = "crates/spool-store" }
 spool-engine = { path = "crates/spool-engine" }
 
 # Exact Rune rev shared with `somewhere-desktop` so Ohm's shared build cache

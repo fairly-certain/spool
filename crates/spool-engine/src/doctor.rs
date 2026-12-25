@@ -8,7 +8,7 @@ use spool_protocol::{ToolKind, ToolStatus};
 use crate::EngineError;
 use crate::process::{CommandSpec, run_command};
 
-const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(120);
 const PROBE_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const UPDATE_MAX_OUTPUT_BYTES: usize = 512 * 1024;
@@ -180,13 +180,17 @@ impl ToolDoctor {
     }
 
     /// Runs `yt-dlp --update-to nightly` via the bounded subprocess supervisor.
+    /// If `yt-dlp` is not yet installed, falls back to [`Self::install_yt_dlp`] into
+    /// [`default_spool_bin_dir`].
     pub fn update_yt_dlp(&self) -> Result<String, EngineError> {
-        let path =
-            self.resolve_binary(ToolKind::YtDlp)
-                .ok_or_else(|| EngineError::ToolUnavailable {
-                    tool: ToolKind::YtDlp,
-                    detail: "yt-dlp not found in search paths".to_owned(),
-                })?;
+        let Some(path) = self.resolve_binary(ToolKind::YtDlp) else {
+            let bin_dir = default_spool_bin_dir().ok_or_else(|| EngineError::ToolUnavailable {
+                tool: ToolKind::YtDlp,
+                detail: "yt-dlp not found and HOME is unset for default install dir".to_owned(),
+            })?;
+            let installed = self.install_yt_dlp(&bin_dir)?;
+            return Ok(format!("Installed yt-dlp to {}", installed.display()));
+        };
 
         let spec = CommandSpec {
             program: path,
@@ -205,6 +209,105 @@ impl ToolDoctor {
             Ok(message.to_owned())
         }
     }
+
+    /// Downloads the latest `yt-dlp` nightly standalone binary for the current OS into
+    /// `dest_dir`, marks it executable, atomically renames it into place, and verifies it
+    /// with `--version`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(doctor-install): atomic binary install"
+    )]
+    pub fn install_yt_dlp(&self, dest_dir: &Path) -> Result<PathBuf, EngineError> {
+        let asset = yt_dlp_release_asset()?;
+        let url = format!(
+            "https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/{asset}"
+        );
+
+        std::fs::create_dir_all(dest_dir).map_err(|err| EngineError::Io {
+            context: format!("creating install directory '{}'", dest_dir.display()),
+            detail: err.to_string(),
+        })?;
+
+        let tmp_path = dest_dir.join(format!(".yt-dlp.tmp.{}", std::process::id()));
+        let final_path = dest_dir.join("yt-dlp");
+
+        let download_spec = CommandSpec {
+            program: PathBuf::from("curl"),
+            args: vec![
+                "-fsSL".to_owned(),
+                "--max-time".to_owned(),
+                "120".to_owned(),
+                "-o".to_owned(),
+                tmp_path.display().to_string(),
+                url,
+            ],
+            cwd: None,
+            timeout: UPDATE_TIMEOUT,
+            max_stdout_bytes: UPDATE_MAX_OUTPUT_BYTES,
+            max_stderr_bytes: UPDATE_MAX_OUTPUT_BYTES,
+        };
+
+        if let Err(err) = run_command(&download_spec, None) {
+            drop(std::fs::remove_file(&tmp_path));
+            return Err(err);
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&tmp_path)
+                .map_err(|err| EngineError::Io {
+                    context: format!("reading permissions on '{}'", tmp_path.display()),
+                    detail: err.to_string(),
+                })?
+                .permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&tmp_path, perms).map_err(|err| EngineError::Io {
+                context: format!("setting executable mode on '{}'", tmp_path.display()),
+                detail: err.to_string(),
+            })?;
+        }
+
+        std::fs::rename(&tmp_path, &final_path).map_err(|err| EngineError::Io {
+            context: format!(
+                "renaming '{}' to '{}'",
+                tmp_path.display(),
+                final_path.display()
+            ),
+            detail: err.to_string(),
+        })?;
+
+        let verify_spec = CommandSpec {
+            program: final_path.clone(),
+            args: vec!["--version".to_owned()],
+            cwd: None,
+            timeout: self.probe_timeout,
+            max_stdout_bytes: PROBE_MAX_OUTPUT_BYTES,
+            max_stderr_bytes: PROBE_MAX_OUTPUT_BYTES,
+        };
+        run_command(&verify_spec, None)?;
+
+        Ok(final_path)
+    }
+}
+
+/// Returns the default per-user bin directory managed by Spool (`$HOME/.local/share/spool/bin`).
+#[must_use]
+pub fn default_spool_bin_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share/spool/bin"))
+}
+
+fn yt_dlp_release_asset() -> Result<&'static str, EngineError> {
+    if cfg!(target_os = "macos") {
+        Ok("yt-dlp_macos")
+    } else if cfg!(target_os = "linux") {
+        Ok("yt-dlp_linux")
+    } else {
+        Err(EngineError::ToolUnavailable {
+            tool: ToolKind::YtDlp,
+            detail: "automatic yt-dlp installation is only supported on macOS and Linux".to_owned(),
+        })
+    }
 }
 
 fn version_flag(tool: ToolKind) -> &'static str {
@@ -217,11 +320,8 @@ fn version_flag(tool: ToolKind) -> &'static str {
 fn default_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
 
-    if let Some(home) = std::env::var_os("HOME") {
-        push_unique(
-            &mut dirs,
-            PathBuf::from(home).join(".local/share/spool/bin"),
-        );
+    if let Some(bin_dir) = default_spool_bin_dir() {
+        push_unique(&mut dirs, bin_dir);
     }
 
     if let Some(path_var) = std::env::var_os("PATH") {
@@ -390,5 +490,12 @@ mod tests {
         let doctor = ToolDoctor::standard();
         assert_eq!(doctor.tools().len(), 5);
         assert!(!doctor.unprobed_report().all_available());
+    }
+
+    #[test]
+    fn default_spool_bin_dir_ends_with_spool_bin() {
+        if let Some(dir) = default_spool_bin_dir() {
+            assert!(dir.ends_with(".local/share/spool/bin"));
+        }
     }
 }

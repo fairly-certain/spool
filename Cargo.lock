@@ -1384,8 +1384,15 @@ name = "spool-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "serde",
  "serde_json",
+ "spool-core",
  "spool-engine",
+ "spool-protocol",
+ "spool-store",
+ "tempfile",
+ "thiserror",
+ "uuid",
 ]
 
 [[package]]
