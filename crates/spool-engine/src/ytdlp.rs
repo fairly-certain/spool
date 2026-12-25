@@ -1,0 +1,420 @@
+//! `yt-dlp` argument builders, JSON probe parser, progress parser, and runners.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use serde_json::Value;
+use spool_protocol::{
+    Chapter, FormatDescriptor, JobId, JobState, MediaProbe, Preset, ProgressEvent,
+};
+use url::Url;
+
+use crate::EngineError;
+use crate::process::{
+    CommandOutput, CommandSpec, DEFAULT_MAX_STDERR_BYTES, DEFAULT_MAX_STDOUT_BYTES, run_command,
+    run_command_streaming,
+};
+
+const PROGRESS_PREFIX: &str = "spool-progress:";
+
+/// Deterministic `yt-dlp --progress-template` format parsed by [`parse_progress_line`].
+pub const PROGRESS_TEMPLATE: &str = "spool-progress:%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s";
+
+/// Builds arguments for probing a URL with `yt-dlp --dump-json`.
+#[must_use]
+pub fn build_probe_args(url: &Url) -> Vec<String> {
+    vec![
+        "--dump-json".to_owned(),
+        "--no-playlist".to_owned(),
+        "--no-warnings".to_owned(),
+        "--".to_owned(),
+        url.as_str().to_owned(),
+    ]
+}
+
+/// Builds arguments for downloading a URL with `yt-dlp`.
+#[must_use]
+pub fn build_grab_args(
+    url: &Url,
+    preset: Preset,
+    output_dir: &Path,
+    clip: Option<(u64, u64)>,
+    deno_path: Option<&Path>,
+) -> Vec<String> {
+    let mut args = vec![
+        "--no-playlist".to_owned(),
+        "--newline".to_owned(),
+        "--progress-template".to_owned(),
+        PROGRESS_TEMPLATE.to_owned(),
+        "-P".to_owned(),
+        output_dir.display().to_string(),
+    ];
+
+    if let Some(deno) = deno_path {
+        args.push("--js-runtimes".to_owned());
+        args.push(format!("deno:{}", deno.display()));
+    }
+
+    match preset {
+        Preset::Best | Preset::Clip => {}
+        Preset::Video1080p => {
+            args.push("-f".to_owned());
+            args.push("bv*[height<=1080]+ba/b[height<=1080]/b".to_owned());
+        }
+        Preset::Audio => {
+            args.push("-x".to_owned());
+            args.push("--audio-format".to_owned());
+            args.push("mp3".to_owned());
+        }
+        Preset::SubsOnly => {
+            args.push("--skip-download".to_owned());
+            args.push("--write-subs".to_owned());
+            args.push("--write-auto-subs".to_owned());
+            args.push("--sub-format".to_owned());
+            args.push("vtt/srt/best".to_owned());
+        }
+    }
+
+    if let Some((start_sec, end_sec)) = clip {
+        args.push("--download-sections".to_owned());
+        args.push(format!("*{start_sec}-{end_sec}"));
+    }
+
+    args.push("--".to_owned());
+    args.push(url.as_str().to_owned());
+    args
+}
+
+/// Parses a `yt-dlp --dump-json` payload into a [`MediaProbe`].
+pub fn parse_probe_json(raw: &str) -> Result<MediaProbe, EngineError> {
+    let value: Value = serde_json::from_str(raw).map_err(|err| EngineError::ParseError {
+        context: "yt-dlp --dump-json output".to_owned(),
+        detail: err.to_string(),
+    })?;
+
+    let url = str_field(&value, "webpage_url")
+        .or_else(|| str_field(&value, "original_url"))
+        .or_else(|| str_field(&value, "url"))
+        .unwrap_or_default();
+    let id = str_field(&value, "id");
+    let title = str_field(&value, "title").unwrap_or_else(|| "Untitled".to_owned());
+    let uploader = str_field(&value, "uploader").or_else(|| str_field(&value, "channel"));
+    let duration_seconds = value.get("duration").and_then(json_u64);
+    let thumbnail_url = str_field(&value, "thumbnail");
+
+    let chapters = value
+        .get("chapters")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let start_seconds = item.get("start_time").and_then(json_u64)?;
+                    let end_seconds = item.get("end_time").and_then(json_u64);
+                    let title = str_field(item, "title").unwrap_or_default();
+                    Some(Chapter {
+                        title,
+                        start_seconds,
+                        end_seconds,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let formats = value
+        .get("formats")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let format_id = str_field(item, "format_id")?;
+                    let ext = str_field(item, "ext").unwrap_or_default();
+                    let resolution = str_field(item, "resolution").or_else(|| {
+                        let w = item.get("width").and_then(json_u64)?;
+                        let h = item.get("height").and_then(json_u64)?;
+                        Some(format!("{w}x{h}"))
+                    });
+                    let vcodec = str_field(item, "vcodec");
+                    let acodec = str_field(item, "acodec");
+                    let filesize_bytes = item
+                        .get("filesize")
+                        .and_then(json_u64)
+                        .or_else(|| item.get("filesize_approx").and_then(json_u64));
+                    Some(FormatDescriptor {
+                        format_id,
+                        ext,
+                        resolution,
+                        vcodec,
+                        acodec,
+                        filesize_bytes,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut sub_langs = BTreeSet::new();
+    for key in ["subtitles", "automatic_captions"] {
+        if let Some(map) = value.get(key).and_then(Value::as_object) {
+            for lang in map.keys() {
+                let trimmed = lang.trim();
+                if !trimmed.is_empty() {
+                    sub_langs.insert(trimmed.to_owned());
+                }
+            }
+        }
+    }
+
+    Ok(MediaProbe {
+        url,
+        id,
+        title,
+        uploader,
+        duration_seconds,
+        thumbnail_url,
+        chapters,
+        formats,
+        subtitle_languages: sub_langs.into_iter().collect(),
+    })
+}
+
+/// Parses a single line emitted by `yt-dlp` using [`PROGRESS_TEMPLATE`].
+#[must_use]
+pub fn parse_progress_line(job_id: JobId, line: &str) -> Option<ProgressEvent> {
+    let payload = line.trim().strip_prefix(PROGRESS_PREFIX)?;
+    let mut parts = payload.split('|');
+
+    let status = parts.next()?.trim();
+    let downloaded_raw = parts.next()?.trim();
+    let total_raw = parts.next()?.trim();
+    let estimate_raw = parts.next()?.trim();
+    let speed_raw = parts.next()?.trim();
+    let eta_raw = parts.next()?.trim();
+
+    let state = match status {
+        "finished" => JobState::PostProcessing,
+        "error" => JobState::Failed,
+        _ => JobState::Downloading,
+    };
+
+    let bytes_downloaded = parse_optional_u64(downloaded_raw).unwrap_or(0);
+    let total_bytes = parse_optional_u64(total_raw).or_else(|| parse_optional_u64(estimate_raw));
+    let speed_bytes_per_sec = parse_optional_u64(speed_raw);
+    let eta_seconds = parse_optional_u64(eta_raw);
+
+    let percent = if status == "finished" {
+        Some(100)
+    } else if let Some(total) = total_bytes
+        && total > 0
+    {
+        let raw_pct = bytes_downloaded.saturating_mul(100) / total;
+        u8::try_from(raw_pct.min(100)).ok()
+    } else {
+        None
+    };
+
+    Some(ProgressEvent {
+        job_id,
+        state,
+        percent,
+        bytes_downloaded,
+        total_bytes,
+        speed_bytes_per_sec,
+        eta_seconds,
+        message: None,
+    })
+}
+
+/// Runs `yt-dlp --dump-json` for `url` and parses the resulting [`MediaProbe`].
+pub fn probe_url(
+    yt_dlp: &Path,
+    url: &Url,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<MediaProbe, EngineError> {
+    let spec = CommandSpec {
+        program: yt_dlp.to_path_buf(),
+        args: build_probe_args(url),
+        cwd: None,
+        timeout,
+        max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
+        max_stderr_bytes: DEFAULT_MAX_STDERR_BYTES,
+    };
+    let output = run_command(&spec, cancel)?;
+    parse_probe_json(&output.stdout)
+}
+
+/// Runs `yt-dlp` to download `url` while emitting parsed [`ProgressEvent`] updates.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit inputs keep the runner stateless and easy to test without a builder"
+)]
+pub fn grab_url<F>(
+    yt_dlp: &Path,
+    job_id: JobId,
+    url: &Url,
+    preset: Preset,
+    output_dir: &Path,
+    clip: Option<(u64, u64)>,
+    deno_path: Option<&Path>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    mut on_progress: F,
+) -> Result<CommandOutput, EngineError>
+where
+    F: FnMut(ProgressEvent),
+{
+    let spec = CommandSpec {
+        program: yt_dlp.to_path_buf(),
+        args: build_grab_args(url, preset, output_dir, clip, deno_path),
+        cwd: None,
+        timeout,
+        max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
+        max_stderr_bytes: DEFAULT_MAX_STDERR_BYTES,
+    };
+
+    run_command_streaming(&spec, cancel, |line| {
+        if let Some(event) = parse_progress_line(job_id, line) {
+            on_progress(event);
+        }
+    })
+}
+
+fn str_field(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn json_u64(value: &Value) -> Option<u64> {
+    if let Some(v) = value.as_u64() {
+        return Some(v);
+    }
+    let f = value.as_f64()?;
+    f64_to_u64(f)
+}
+
+fn parse_optional_u64(raw: &str) -> Option<u64> {
+    if raw.is_empty() || raw.eq_ignore_ascii_case("na") || raw.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    if let Ok(v) = raw.parse::<u64>() {
+        return Some(v);
+    }
+    let f = raw.parse::<f64>().ok()?;
+    f64_to_u64(f)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "guarded by is_finite() and >= 0.0 and < u64::MAX as f64"
+)]
+fn f64_to_u64(value: f64) -> Option<u64> {
+    if !value.is_finite() || value < 0.0 || value > 1.844_674_407_370_955e19 {
+        return None;
+    }
+    Some(value as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_probe_json_with_chapters_formats_and_sorted_subtitles() {
+        let raw = r#"{
+            "id": "abc123",
+            "webpage_url": "https://example.com/watch?v=abc123",
+            "title": "Sample Talk",
+            "uploader": "Jane Doe",
+            "duration": 185.7,
+            "thumbnail": "https://example.com/thumb.jpg",
+            "chapters": [
+                { "title": "Intro", "start_time": 0, "end_time": 30 },
+                { "title": "Demo", "start_time": 30.2, "end_time": 185.0 }
+            ],
+            "formats": [
+                { "format_id": "22", "ext": "mp4", "width": 1280, "height": 720, "vcodec": "avc1", "acodec": "mp4a", "filesize": 1024 },
+                { "format_id": "140", "ext": "m4a", "resolution": "audio only", "vcodec": "none", "acodec": "mp4a", "filesize_approx": 512 }
+            ],
+            "subtitles": { "es": [], "en": [] },
+            "automatic_captions": { "en": [], "fr": [] }
+        }"#;
+
+        let probe = parse_probe_json(raw).expect("valid probe json");
+        assert_eq!(probe.id.as_deref(), Some("abc123"));
+        assert_eq!(probe.url, "https://example.com/watch?v=abc123");
+        assert_eq!(probe.title, "Sample Talk");
+        assert_eq!(probe.uploader.as_deref(), Some("Jane Doe"));
+        assert_eq!(probe.duration_seconds, Some(185));
+        assert_eq!(probe.chapters.len(), 2);
+        assert_eq!(probe.chapters[1].start_seconds, 30);
+        assert_eq!(probe.formats.len(), 2);
+        assert_eq!(probe.formats[0].resolution.as_deref(), Some("1280x720"));
+        assert_eq!(probe.formats[1].filesize_bytes, Some(512));
+        assert_eq!(probe.subtitle_languages, vec!["en", "es", "fr"]);
+    }
+
+    #[test]
+    fn parses_progress_lines_with_numbers_estimates_and_na() {
+        let job_id = JobId::new();
+
+        let exact = parse_progress_line(job_id, "spool-progress:downloading|512|1024|NA|256.5|2.0")
+            .expect("should parse exact progress");
+        assert_eq!(exact.state, JobState::Downloading);
+        assert_eq!(exact.bytes_downloaded, 512);
+        assert_eq!(exact.total_bytes, Some(1024));
+        assert_eq!(exact.percent, Some(50));
+        assert_eq!(exact.speed_bytes_per_sec, Some(256));
+        assert_eq!(exact.eta_seconds, Some(2));
+
+        let estimate = parse_progress_line(job_id, "spool-progress:downloading|250|NA|1000|NA|NA")
+            .expect("should parse estimate progress");
+        assert_eq!(estimate.total_bytes, Some(1000));
+        assert_eq!(estimate.percent, Some(25));
+        assert_eq!(estimate.speed_bytes_per_sec, None);
+        assert_eq!(estimate.eta_seconds, None);
+
+        let finished = parse_progress_line(job_id, "spool-progress:finished|1024|1024|NA|NA|NA")
+            .expect("should parse finished progress");
+        assert_eq!(finished.state, JobState::PostProcessing);
+        assert_eq!(finished.percent, Some(100));
+
+        assert!(parse_progress_line(job_id, "[download] unrelated log line").is_none());
+    }
+
+    #[test]
+    fn build_args_always_place_double_dash_before_url() {
+        let url = Url::parse("https://example.com/watch?v=1").unwrap();
+
+        let probe_args = build_probe_args(&url);
+        assert!(probe_args.contains(&"--no-playlist".to_owned()));
+        let probe_len = probe_args.len();
+        assert_eq!(probe_args[probe_len - 2], "--");
+        assert_eq!(probe_args[probe_len - 1], url.as_str());
+
+        let grab_args = build_grab_args(
+            &url,
+            Preset::Video1080p,
+            Path::new("/tmp/out"),
+            Some((10, 30)),
+            Some(Path::new("/opt/homebrew/bin/deno")),
+        );
+        assert!(grab_args.contains(&"--no-playlist".to_owned()));
+        assert!(grab_args.contains(&"--newline".to_owned()));
+        assert!(grab_args.contains(&"--download-sections".to_owned()));
+        assert!(grab_args.contains(&"*10-30".to_owned()));
+        assert!(grab_args.contains(&"deno:/opt/homebrew/bin/deno".to_owned()));
+        let grab_len = grab_args.len();
+        assert_eq!(grab_args[grab_len - 2], "--");
+        assert_eq!(grab_args[grab_len - 1], url.as_str());
+    }
+}

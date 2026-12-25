@@ -35,7 +35,11 @@ enum Command {
     /// Search and manage the local media and transcript library.
     Library,
     /// Verify yt-dlp, deno/node, ffmpeg, and ffprobe health.
-    Doctor,
+    Doctor {
+        /// Update yt-dlp to the latest nightly build.
+        #[arg(long)]
+        update: bool,
+    },
     /// Model Context Protocol (MCP) server commands.
     Mcp {
         #[command(subcommand)]
@@ -59,7 +63,7 @@ impl Command {
             Self::Frames { .. } => "frames",
             Self::Queue => "queue",
             Self::Library => "library",
-            Self::Doctor => "doctor",
+            Self::Doctor { .. } => "doctor",
             Self::Mcp {
                 command: McpCommand::Serve,
             } => "mcp serve",
@@ -75,18 +79,90 @@ fn write_line(line: &str) -> io::Result<()> {
     handle.flush()
 }
 
+fn run_doctor(json: bool, update: bool) -> std::process::ExitCode {
+    let doctor = spool_engine::ToolDoctor::standard();
+    let update_result = if update {
+        match doctor.update_yt_dlp() {
+            Ok(msg) => Some(Ok(msg)),
+            Err(err) => Some(Err(err.to_string())),
+        }
+    } else {
+        None
+    };
+
+    let report = doctor.probe_all();
+    let update_failed = matches!(update_result, Some(Err(_)));
+
+    let output = if json {
+        serde_json::json!({
+            "ok": report.all_available() && !update_failed,
+            "tools": report.tools,
+            "update": match &update_result {
+                None => serde_json::Value::Null,
+                Some(Ok(msg)) => serde_json::json!({ "ok": true, "output": msg }),
+                Some(Err(err)) => serde_json::json!({ "ok": false, "error": err }),
+            },
+        })
+        .to_string()
+    } else {
+        let mut lines = Vec::new();
+        for status in &report.tools {
+            let state = if status.available {
+                "ok"
+            } else {
+                "MISSING/BROKEN"
+            };
+            let detail = status
+                .version
+                .as_deref()
+                .or(status.error.as_deref())
+                .unwrap_or("unknown");
+            let path = status.path.as_deref().unwrap_or("-");
+            lines.push(format!(
+                "{:<8} {:<14} {} ({})",
+                status.tool.binary_name(),
+                state,
+                detail,
+                path
+            ));
+        }
+        if let Some(res) = &update_result {
+            match res {
+                Ok(msg) => lines.push(format!("update: ok ({})", msg.trim())),
+                Err(err) => lines.push(format!("update: failed ({err})")),
+            }
+        }
+        lines.join("\n")
+    };
+
+    if let Err(err) = write_line(&output) {
+        eprintln!("spool: failed to write stdout: {err}");
+        return std::process::ExitCode::FAILURE;
+    }
+
+    if update_failed {
+        std::process::ExitCode::FAILURE
+    } else {
+        std::process::ExitCode::SUCCESS
+    }
+}
+
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
+    if let Command::Doctor { update } = cli.command {
+        return run_doctor(cli.json, update);
+    }
+
     let name = cli.command.label();
     let output = if cli.json {
         serde_json::json!({
             "status": "stub",
             "command": name,
-            "message": "Phase 0 scaffold: command not yet implemented",
+            "message": "Phase 1: command will be wired in Phase 2",
         })
         .to_string()
     } else {
-        format!("spool {name}: Phase 0 stub (not yet implemented)")
+        format!("spool {name}: not yet wired (Phase 2)")
     };
 
     if let Err(err) = write_line(&output) {

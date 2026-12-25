@@ -11,7 +11,10 @@ workspace = true
 
 [dependencies]
 rusqlite.workspace = true
+serde_json.workspace = true
+spool-protocol.workspace = true
 thiserror.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

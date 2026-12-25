@@ -49,6 +49,7 @@ codegen-units = 16
 [workspace.dependencies]
 spool-protocol = { path = "crates/spool-protocol" }
 spool-core = { path = "crates/spool-core" }
+spool-engine = { path = "crates/spool-engine" }
 
 # Exact Rune rev shared with `somewhere-desktop` so Ohm's shared build cache
 # (`~/.cache/ohm-build-dir`) reuses compiled Rune artefacts directly.
@@ -58,6 +59,7 @@ rune-theme-opencode = { git = "https://github.com/fairly-certain/rune.git", rev 
 
 clap = { version = "4", features = ["derive"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
+rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"

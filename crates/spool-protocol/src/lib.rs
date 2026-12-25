@@ -55,6 +55,54 @@ impl fmt::Display for MediaId {
     }
 }
 
+/// Strongly typed identifier for a clipped media segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ClipId(pub Uuid);
+
+impl ClipId {
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Uuid::now_v7())
+    }
+}
+
+impl Default for ClipId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Display for ClipId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Strongly typed identifier for a channel or playlist subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SubscriptionId(pub Uuid);
+
+impl SubscriptionId {
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Uuid::now_v7())
+    }
+}
+
+impl Default for SubscriptionId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Display for SubscriptionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// Explicit lifecycle state for a Spool job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,6 +118,37 @@ pub enum JobState {
 }
 
 impl JobState {
+    /// Returns the stable `snake_case` wire/storage string for this state.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Probing => "probing",
+            Self::Downloading => "downloading",
+            Self::PostProcessing => "post_processing",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Parses a stable `snake_case` wire/storage string into a [`JobState`].
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "queued" => Some(Self::Queued),
+            "probing" => Some(Self::Probing),
+            "downloading" => Some(Self::Downloading),
+            "post_processing" => Some(Self::PostProcessing),
+            "paused" => Some(Self::Paused),
+            "completed" => Some(Self::Completed),
+            "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
     /// Returns `true` when transitioning from `self` to `next` is permitted.
     #[must_use]
     pub fn can_transition_to(self, next: Self) -> bool {
@@ -114,6 +193,33 @@ pub enum Preset {
     Clip,
 }
 
+impl Preset {
+    /// Returns the stable wire/storage string for this preset.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Best => "best",
+            Self::Video1080p => "video1080p",
+            Self::Audio => "audio",
+            Self::SubsOnly => "subs-only",
+            Self::Clip => "clip",
+        }
+    }
+
+    /// Parses a stable wire/storage string into a [`Preset`].
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "best" => Some(Self::Best),
+            "video1080p" => Some(Self::Video1080p),
+            "audio" => Some(Self::Audio),
+            "subs-only" => Some(Self::SubsOnly),
+            "clip" => Some(Self::Clip),
+            _ => None,
+        }
+    }
+}
+
 /// External CLI tools supervised by `spool-engine`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -123,6 +229,39 @@ pub enum ToolKind {
     Node,
     Ffmpeg,
     Ffprobe,
+}
+
+impl ToolKind {
+    /// Returns the stable wire/storage string for this tool.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        self.binary_name()
+    }
+
+    /// Returns the expected executable name for this tool.
+    #[must_use]
+    pub const fn binary_name(self) -> &'static str {
+        match self {
+            Self::YtDlp => "yt-dlp",
+            Self::Deno => "deno",
+            Self::Node => "node",
+            Self::Ffmpeg => "ffmpeg",
+            Self::Ffprobe => "ffprobe",
+        }
+    }
+
+    /// Parses a stable wire/storage string into a [`ToolKind`].
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "yt-dlp" => Some(Self::YtDlp),
+            "deno" => Some(Self::Deno),
+            "node" => Some(Self::Node),
+            "ffmpeg" => Some(Self::Ffmpeg),
+            "ffprobe" => Some(Self::Ffprobe),
+            _ => None,
+        }
+    }
 }
 
 /// Health snapshot for a single supervised external tool.
@@ -146,6 +285,116 @@ pub struct ProgressEvent {
     pub speed_bytes_per_sec: Option<u64>,
     pub eta_seconds: Option<u64>,
     pub message: Option<String>,
+}
+
+/// Chapter marker parsed from media metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chapter {
+    pub title: String,
+    pub start_seconds: u64,
+    pub end_seconds: Option<u64>,
+}
+
+/// Stream format entry returned by `yt-dlp` probing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormatDescriptor {
+    pub format_id: String,
+    pub ext: String,
+    pub resolution: Option<String>,
+    pub vcodec: Option<String>,
+    pub acodec: Option<String>,
+    pub filesize_bytes: Option<u64>,
+}
+
+/// Metadata snapshot returned by probing a media URL without downloading it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaProbe {
+    pub url: String,
+    pub id: Option<String>,
+    pub title: String,
+    pub uploader: Option<String>,
+    pub duration_seconds: Option<u64>,
+    pub thumbnail_url: Option<String>,
+    pub chapters: Vec<Chapter>,
+    pub formats: Vec<FormatDescriptor>,
+    pub subtitle_languages: Vec<String>,
+}
+
+/// Single cleaned, timestamped subtitle/transcript segment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptSegment {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+/// Persistent job row stored in SQLite and returned across CLI, MCP, and UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobRecord {
+    pub id: JobId,
+    pub url: String,
+    pub preset: Preset,
+    pub state: JobState,
+    pub source_agent: Option<String>,
+    pub media_id: Option<MediaId>,
+    pub output_path: Option<String>,
+    pub error: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Persistent library media item stored in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaRecord {
+    pub id: MediaId,
+    pub url: String,
+    pub title: String,
+    pub uploader: Option<String>,
+    pub duration_seconds: Option<u64>,
+    pub file_path: String,
+    pub codec: Option<String>,
+    pub size_bytes: u64,
+    pub created_at_ms: i64,
+}
+
+/// Cached cleaned transcript for a media item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptRecord {
+    pub media_id: MediaId,
+    pub language: String,
+    pub plain_text: String,
+    pub segments: Vec<TranscriptSegment>,
+    pub created_at_ms: i64,
+}
+
+/// Ranked FTS5 search hit across cached transcripts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptSearchHit {
+    pub media_id: MediaId,
+    pub title: String,
+    pub language: String,
+    pub snippet: String,
+}
+
+/// Persistent clipped segment derived from a saved media item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipRecord {
+    pub id: ClipId,
+    pub media_id: MediaId,
+    pub start_seconds: u64,
+    pub end_seconds: u64,
+    pub file_path: String,
+    pub created_at_ms: i64,
+}
+
+/// Audit log row recording an agent-initiated Spool action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAuditEntry {
+    pub id: i64,
+    pub agent_name: String,
+    pub action: String,
+    pub target: String,
+    pub created_at_ms: i64,
 }
 
 #[cfg(test)]
@@ -172,6 +421,77 @@ mod tests {
         assert!(!JobState::Completed.can_transition_to(JobState::Failed));
         assert!(!JobState::PostProcessing.can_transition_to(JobState::Paused));
         assert!(!JobState::Paused.can_transition_to(JobState::Downloading));
+    }
+
+    #[test]
+    fn job_state_as_str_parse_and_serde_round_trip() {
+        let all = [
+            JobState::Queued,
+            JobState::Probing,
+            JobState::Downloading,
+            JobState::PostProcessing,
+            JobState::Paused,
+            JobState::Completed,
+            JobState::Failed,
+            JobState::Cancelled,
+        ];
+        for state in all {
+            assert_eq!(JobState::parse(state.as_str()), Some(state));
+            let json = serde_json::to_string(&state).ok();
+            assert_eq!(json, Some(format!("\"{}\"", state.as_str())));
+        }
+        assert_eq!(JobState::parse("unknown"), None);
+        assert_eq!(JobState::parse("Queued"), None);
+    }
+
+    #[test]
+    fn preset_as_str_parse_and_serde_round_trip() {
+        let all = [
+            Preset::Best,
+            Preset::Video1080p,
+            Preset::Audio,
+            Preset::SubsOnly,
+            Preset::Clip,
+        ];
+        for preset in all {
+            assert_eq!(Preset::parse(preset.as_str()), Some(preset));
+            let json = serde_json::to_string(&preset).ok();
+            assert_eq!(json, Some(format!("\"{}\"", preset.as_str())));
+        }
+        assert_eq!(Preset::parse("4k"), None);
+    }
+
+    #[test]
+    fn tool_kind_as_str_binary_name_parse_and_serde_round_trip() {
+        let all = [
+            (ToolKind::YtDlp, "yt-dlp"),
+            (ToolKind::Deno, "deno"),
+            (ToolKind::Node, "node"),
+            (ToolKind::Ffmpeg, "ffmpeg"),
+            (ToolKind::Ffprobe, "ffprobe"),
+        ];
+        for (tool, expected) in all {
+            assert_eq!(tool.as_str(), expected);
+            assert_eq!(tool.binary_name(), expected);
+            assert_eq!(ToolKind::parse(expected), Some(tool));
+            let json = serde_json::to_string(&tool).ok();
+            assert_eq!(json, Some(format!("\"{expected}\"")));
+        }
+        assert_eq!(ToolKind::parse("aria2c"), None);
+    }
+
+    #[test]
+    fn id_newtypes_serialize_transparently() {
+        let clip_id = ClipId::new();
+        let sub_id = SubscriptionId::new();
+        assert_eq!(
+            serde_json::to_string(&clip_id).ok(),
+            Some(format!("\"{clip_id}\""))
+        );
+        assert_eq!(
+            serde_json::to_string(&sub_id).ok(),
+            Some(format!("\"{sub_id}\""))
+        );
     }
 
     #[test]
@@ -211,5 +531,138 @@ mod tests {
             let decoded: Result<ToolStatus, _> = serde_json::from_str(&json);
             assert_eq!(decoded.ok(), Some(status));
         }
+    }
+
+    #[test]
+    fn phase_one_records_round_trip_json() {
+        let media_id = MediaId::new();
+        let job_id = JobId::new();
+        let clip_id = ClipId::new();
+
+        let probe = MediaProbe {
+            url: "https://example.com/watch?v=1".to_owned(),
+            id: Some("1".to_owned()),
+            title: "Example Video".to_owned(),
+            uploader: Some("Channel".to_owned()),
+            duration_seconds: Some(180),
+            thumbnail_url: Some("https://example.com/thumb.jpg".to_owned()),
+            chapters: vec![Chapter {
+                title: "Intro".to_owned(),
+                start_seconds: 0,
+                end_seconds: Some(30),
+            }],
+            formats: vec![FormatDescriptor {
+                format_id: "22".to_owned(),
+                ext: "mp4".to_owned(),
+                resolution: Some("1280x720".to_owned()),
+                vcodec: Some("avc1".to_owned()),
+                acodec: Some("mp4a".to_owned()),
+                filesize_bytes: Some(1_048_576),
+            }],
+            subtitle_languages: vec!["en".to_owned()],
+        };
+        assert_eq!(
+            serde_json::to_string(&probe)
+                .ok()
+                .and_then(|j| serde_json::from_str::<MediaProbe>(&j).ok()),
+            Some(probe)
+        );
+
+        let job = JobRecord {
+            id: job_id,
+            url: "https://example.com/watch?v=1".to_owned(),
+            preset: Preset::Video1080p,
+            state: JobState::Completed,
+            source_agent: Some("claude".to_owned()),
+            media_id: Some(media_id),
+            output_path: Some("/tmp/example.mp4".to_owned()),
+            error: None,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_010_000,
+        };
+        assert_eq!(
+            serde_json::to_string(&job)
+                .ok()
+                .and_then(|j| serde_json::from_str::<JobRecord>(&j).ok()),
+            Some(job)
+        );
+
+        let media = MediaRecord {
+            id: media_id,
+            url: "https://example.com/watch?v=1".to_owned(),
+            title: "Example Video".to_owned(),
+            uploader: Some("Channel".to_owned()),
+            duration_seconds: Some(180),
+            file_path: "/tmp/example.mp4".to_owned(),
+            codec: Some("h264".to_owned()),
+            size_bytes: 2_048,
+            created_at_ms: 1_700_000_010_000,
+        };
+        assert_eq!(
+            serde_json::to_string(&media)
+                .ok()
+                .and_then(|j| serde_json::from_str::<MediaRecord>(&j).ok()),
+            Some(media)
+        );
+
+        let transcript = TranscriptRecord {
+            media_id,
+            language: "en".to_owned(),
+            plain_text: "Hello world".to_owned(),
+            segments: vec![TranscriptSegment {
+                start_ms: 0,
+                end_ms: 1_500,
+                text: "Hello world".to_owned(),
+            }],
+            created_at_ms: 1_700_000_010_000,
+        };
+        assert_eq!(
+            serde_json::to_string(&transcript)
+                .ok()
+                .and_then(|j| serde_json::from_str::<TranscriptRecord>(&j).ok()),
+            Some(transcript)
+        );
+
+        let hit = TranscriptSearchHit {
+            media_id,
+            title: "Example Video".to_owned(),
+            language: "en".to_owned(),
+            snippet: "...Hello world...".to_owned(),
+        };
+        assert_eq!(
+            serde_json::to_string(&hit)
+                .ok()
+                .and_then(|j| serde_json::from_str::<TranscriptSearchHit>(&j).ok()),
+            Some(hit)
+        );
+
+        let clip = ClipRecord {
+            id: clip_id,
+            media_id,
+            start_seconds: 10,
+            end_seconds: 25,
+            file_path: "/tmp/example-clip.mp4".to_owned(),
+            created_at_ms: 1_700_000_020_000,
+        };
+        assert_eq!(
+            serde_json::to_string(&clip)
+                .ok()
+                .and_then(|j| serde_json::from_str::<ClipRecord>(&j).ok()),
+            Some(clip)
+        );
+
+        let audit = AgentAuditEntry {
+            id: 7,
+            agent_name: "claude".to_owned(),
+            action: "grab".to_owned(),
+            target: "https://example.com/watch?v=1".to_owned(),
+            created_at_ms: 1_700_000_000_000,
+        };
+        assert_eq!(
+            serde_json::to_string(&audit)
+                .ok()
+                .and_then(|j| serde_json::from_str::<AgentAuditEntry>(&j).ok()),
+            Some(audit)
+        );
     }
 }

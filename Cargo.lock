@@ -1385,12 +1385,14 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "serde_json",
+ "spool-engine",
 ]
 
 [[package]]
 name = "spool-core"
 version = "0.1.0"
 dependencies = [
+ "spool-protocol",
  "thiserror",
  "url",
 ]
@@ -1408,9 +1410,13 @@ dependencies = [
 name = "spool-engine"
 version = "0.1.0"
 dependencies = [
+ "rustix",
+ "serde_json",
  "spool-core",
  "spool-protocol",
+ "tempfile",
  "thiserror",
+ "url",
 ]
 
 [[package]]
@@ -1427,8 +1433,11 @@ name = "spool-store"
 version = "0.1.0"
 dependencies = [
  "rusqlite",
+ "serde_json",
+ "spool-protocol",
  "tempfile",
  "thiserror",
+ "uuid",
 ]
 
 [[package]]

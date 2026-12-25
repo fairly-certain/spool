@@ -1,0 +1,446 @@
+//! Bounded subprocess supervisor with concurrent pipe draining and process-group termination.
+
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crate::EngineError;
+
+const POLL_INTERVAL: Duration = Duration::from_millis(15);
+const KILL_GRACE_PERIOD: Duration = Duration::from_millis(250);
+const READ_CHUNK_BYTES: usize = 8 * 1024;
+const MAX_PENDING_LINE_BYTES: usize = 64 * 1024;
+
+/// Default maximum stdout captured per command (16 MiB).
+pub const DEFAULT_MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+/// Default maximum stderr captured per command (2 MiB).
+pub const DEFAULT_MAX_STDERR_BYTES: usize = 2 * 1024 * 1024;
+
+/// Specification for running a bounded external command.
+#[derive(Debug, Clone)]
+pub struct CommandSpec {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub timeout: Duration,
+    pub max_stdout_bytes: usize,
+    pub max_stderr_bytes: usize,
+}
+
+impl CommandSpec {
+    /// Creates a specification with default timeout (30s) and capture limits.
+    #[must_use]
+    pub fn new(program: impl Into<PathBuf>, args: Vec<String>) -> Self {
+        Self {
+            program: program.into(),
+            args,
+            cwd: None,
+            timeout: Duration::from_secs(30),
+            max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
+            max_stderr_bytes: DEFAULT_MAX_STDERR_BYTES,
+        }
+    }
+}
+
+/// Captured result of a completed command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+}
+
+struct StreamCapture {
+    data: String,
+    truncated: bool,
+}
+
+/// Runs a command to completion, enforcing timeout, cancellation, and output bounds.
+pub fn run_command(
+    spec: &CommandSpec,
+    cancel: Option<&AtomicBool>,
+) -> Result<CommandOutput, EngineError> {
+    run_command_streaming(spec, cancel, |_| {})
+}
+
+/// Runs a command to completion while forwarding each stdout line to `on_stdout_line`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(process): spool_engine::process is the single owner for subprocess execution, clocks, polling, and joined reader threads"
+)]
+pub fn run_command_streaming<F>(
+    spec: &CommandSpec,
+    cancel: Option<&AtomicBool>,
+    mut on_stdout_line: F,
+) -> Result<CommandOutput, EngineError>
+where
+    F: FnMut(&str),
+{
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(EngineError::Cancelled {
+            program: spec.program.clone(),
+        });
+    }
+
+    let mut command = Command::new(&spec.program);
+    command
+        .args(&spec.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if let Some(cwd) = &spec.cwd {
+        command.current_dir(cwd);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+
+    let mut child = command.spawn().map_err(|err| EngineError::SpawnFailed {
+        program: spec.program.clone(),
+        detail: err.to_string(),
+    })?;
+
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+
+    let stdout_handle = child.stdout.take().map(|stdout| {
+        let max_bytes = spec.max_stdout_bytes;
+        std::thread::spawn(move || read_bounded_stream(stdout, max_bytes, Some(line_tx)))
+    });
+
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        let max_bytes = spec.max_stderr_bytes;
+        std::thread::spawn(move || read_bounded_stream(stderr, max_bytes, None))
+    });
+
+    let started = Instant::now();
+    let exit_status = loop {
+        drain_lines(&line_rx, &mut on_stdout_line);
+
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            terminate_child(&mut child);
+            drop(join_capture(stdout_handle));
+            drop(join_capture(stderr_handle));
+            drain_lines(&line_rx, &mut on_stdout_line);
+            return Err(EngineError::Cancelled {
+                program: spec.program.clone(),
+            });
+        }
+
+        if started.elapsed() >= spec.timeout {
+            terminate_child(&mut child);
+            drop(join_capture(stdout_handle));
+            drop(join_capture(stderr_handle));
+            drain_lines(&line_rx, &mut on_stdout_line);
+            return Err(EngineError::TimedOut {
+                program: spec.program.clone(),
+                timeout_ms: u64::try_from(spec.timeout.as_millis()).unwrap_or(u64::MAX),
+            });
+        }
+
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(POLL_INTERVAL),
+            Err(err) => {
+                terminate_child(&mut child);
+                drop(join_capture(stdout_handle));
+                drop(join_capture(stderr_handle));
+                return Err(EngineError::Io {
+                    context: format!("waiting on '{}'", spec.program.display()),
+                    detail: err.to_string(),
+                });
+            }
+        }
+    };
+
+    let stdout = join_capture(stdout_handle);
+    let stderr = join_capture(stderr_handle);
+    drain_lines(&line_rx, &mut on_stdout_line);
+
+    let exit_code = exit_status.code().unwrap_or(-1);
+    if exit_code != 0 {
+        return Err(EngineError::ProcessFailed {
+            program: spec.program.clone(),
+            exit_code,
+            stderr: stderr.data,
+        });
+    }
+
+    Ok(CommandOutput {
+        exit_code,
+        stdout: stdout.data,
+        stderr: stderr.data,
+        stdout_truncated: stdout.truncated,
+        stderr_truncated: stderr.truncated,
+    })
+}
+
+fn drain_lines<F>(rx: &mpsc::Receiver<String>, on_stdout_line: &mut F)
+where
+    F: FnMut(&str),
+{
+    while let Ok(line) = rx.try_recv() {
+        on_stdout_line(&line);
+    }
+}
+
+fn join_capture(handle: Option<JoinHandle<StreamCapture>>) -> StreamCapture {
+    handle.and_then(|h| h.join().ok()).unwrap_or(StreamCapture {
+        data: String::new(),
+        truncated: false,
+    })
+}
+
+fn read_bounded_stream<R: Read>(
+    mut reader: R,
+    max_bytes: usize,
+    line_tx: Option<mpsc::Sender<String>>,
+) -> StreamCapture {
+    let mut buf = [0u8; READ_CHUNK_BYTES];
+    let mut captured = Vec::new();
+    let mut truncated = false;
+    let mut pending_line = Vec::new();
+
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let chunk = &buf[..n];
+
+                if captured.len() < max_bytes {
+                    let remaining = max_bytes - captured.len();
+                    let take = remaining.min(n);
+                    captured.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+
+                if let Some(tx) = &line_tx {
+                    forward_lines(tx, &mut pending_line, chunk);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+
+    if let Some(tx) = &line_tx
+        && !pending_line.is_empty()
+    {
+        if pending_line.ends_with(b"\r") {
+            pending_line.pop();
+        }
+        let line = String::from_utf8_lossy(&pending_line).into_owned();
+        drop(tx.send(line));
+    }
+
+    StreamCapture {
+        data: String::from_utf8_lossy(&captured).into_owned(),
+        truncated,
+    }
+}
+
+fn forward_lines(tx: &mpsc::Sender<String>, pending: &mut Vec<u8>, chunk: &[u8]) {
+    let mut start = 0;
+    for (idx, &byte) in chunk.iter().enumerate() {
+        if byte == b'\n' {
+            append_capped(pending, &chunk[start..idx], MAX_PENDING_LINE_BYTES);
+            if pending.ends_with(b"\r") {
+                pending.pop();
+            }
+            let line = String::from_utf8_lossy(pending).into_owned();
+            pending.clear();
+            drop(tx.send(line));
+            start = idx + 1;
+        }
+    }
+    if start < chunk.len() {
+        append_capped(pending, &chunk[start..], MAX_PENDING_LINE_BYTES);
+    }
+}
+
+fn append_capped(target: &mut Vec<u8>, data: &[u8], cap: usize) {
+    if target.len() < cap {
+        let take = (cap - target.len()).min(data.len());
+        target.extend_from_slice(&data[..take]);
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(process): bounded grace wait while escalating SIGTERM to SIGKILL on an owned child process group"
+)]
+fn terminate_child(child: &mut Child) {
+    signal_process_group(child, false);
+
+    let grace_start = Instant::now();
+    while grace_start.elapsed() < KILL_GRACE_PERIOD {
+        if let Ok(Some(_status)) = child.try_wait() {
+            return;
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+
+    signal_process_group(child, true);
+    drop(child.wait());
+}
+
+#[cfg(unix)]
+fn signal_process_group(child: &mut Child, force: bool) {
+    if let Ok(raw_pid) = i32::try_from(child.id())
+        && let Some(pgid) = rustix::process::Pid::from_raw(raw_pid)
+    {
+        let signal = if force {
+            rustix::process::Signal::KILL
+        } else {
+            rustix::process::Signal::TERM
+        };
+        // Best-effort: ESRCH means the process group already exited.
+        let _ = rustix::process::kill_process_group(pgid, signal).ok();
+    }
+    if force {
+        drop(child.kill());
+    }
+}
+
+#[cfg(not(unix))]
+fn signal_process_group(child: &mut Child, _force: bool) {
+    drop(child.kill());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::sync::Arc;
+    use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture creates executable shell scripts inside a TempDir"
+    )]
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join(name);
+        let content = format!("#!/bin/sh\n{body}\n");
+        std::fs::write(&path, content).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runs_command_and_captures_stdout() {
+        let dir = TempDir::new().unwrap();
+        let script = write_script(dir.path(), "ok.sh", "echo hello\necho world");
+        let spec = CommandSpec::new(script, vec![]);
+        let mut lines = Vec::new();
+        let output = run_command_streaming(&spec, None, |line| lines.push(line.to_owned()))
+            .expect("script should succeed");
+
+        assert_eq!(output.exit_code, 0);
+        assert_eq!(output.stdout, "hello\nworld\n");
+        assert_eq!(lines, vec!["hello", "world"]);
+        assert!(!output.stdout_truncated);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn returns_process_failed_with_stderr() {
+        let dir = TempDir::new().unwrap();
+        let script = write_script(dir.path(), "fail.sh", "echo 'boom details' >&2\nexit 42");
+        let spec = CommandSpec::new(script, vec![]);
+        let err = run_command(&spec, None).expect_err("script should fail");
+
+        assert!(matches!(
+            err,
+            EngineError::ProcessFailed { exit_code: 42, stderr, .. }
+            if stderr.contains("boom details")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn truncates_large_stdout_without_deadlocking() {
+        let dir = TempDir::new().unwrap();
+        let script = write_script(
+            dir.path(),
+            "big.sh",
+            "i=0\nwhile [ \"$i\" -lt 200 ]; do\n  printf '0123456789abcdef\\n'\n  i=$((i + 1))\ndone",
+        );
+        let mut spec = CommandSpec::new(script, vec![]);
+        spec.max_stdout_bytes = 64;
+
+        let output = run_command(&spec, None).expect("script should succeed with truncation");
+        assert!(output.stdout_truncated);
+        assert_eq!(output.stdout.len(), 64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test triggers cooperative cancellation flag from a joined helper thread"
+    )]
+    fn cancels_running_process() {
+        let dir = TempDir::new().unwrap();
+        let script = write_script(dir.path(), "sleep.sh", "sleep 30");
+        let mut spec = CommandSpec::new(script, vec![]);
+        spec.timeout = Duration::from_secs(10);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_clone = Arc::clone(&cancel);
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            cancel_clone.store(true, Ordering::Relaxed);
+        });
+
+        let err = run_command(&spec, Some(&cancel)).expect_err("script should be cancelled");
+        trigger.join().unwrap();
+        assert!(matches!(err, EngineError::Cancelled { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test waits briefly to verify grandchild process termination"
+    )]
+    fn timeout_kills_script_and_grandchild_process_group() {
+        let dir = TempDir::new().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = write_script(
+            dir.path(),
+            "tree.sh",
+            &format!("sleep 30 &\necho $! > '{}'\nwait", pid_file.display()),
+        );
+        let mut spec = CommandSpec::new(script, vec![]);
+        spec.timeout = Duration::from_millis(500);
+
+        let err = run_command(&spec, None).expect_err("script should time out");
+        assert!(matches!(err, EngineError::TimedOut { .. }));
+
+        std::thread::sleep(Duration::from_millis(80));
+        let raw_pid = std::fs::read_to_string(&pid_file).expect("grandchild pid recorded");
+        let pid: i32 = raw_pid.trim().parse().expect("valid pid integer");
+        let rustix_pid = rustix::process::Pid::from_raw(pid).expect("positive pid");
+        let alive = rustix::process::test_kill_process(rustix_pid).is_ok();
+        assert!(!alive, "grandchild process {pid} should have been killed");
+    }
+}

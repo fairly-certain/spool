@@ -5,10 +5,128 @@ pub mod durable;
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use spool_protocol::{
+    AgentAuditEntry, ClipId, ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord, Preset,
+    ToolKind, ToolStatus, TranscriptRecord, TranscriptSearchHit, TranscriptSegment,
+};
 use thiserror::Error;
+use uuid::Uuid;
 
 const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA_SQL: &str = "
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+PRAGMA cache_size = -4096;
+PRAGMA mmap_size = 33554432;
+
+CREATE TABLE IF NOT EXISTS schema_version (
+    version INTEGER PRIMARY KEY NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY,
+    url TEXT NOT NULL,
+    preset TEXT NOT NULL,
+    state TEXT NOT NULL,
+    source_agent TEXT,
+    media_id TEXT,
+    output_path TEXT,
+    error TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS media_items (
+    id TEXT PRIMARY KEY,
+    url TEXT NOT NULL,
+    title TEXT NOT NULL,
+    uploader TEXT,
+    duration_seconds INTEGER,
+    file_path TEXT NOT NULL,
+    codec TEXT,
+    size_bytes INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS transcripts (
+    rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_id TEXT NOT NULL,
+    language TEXT NOT NULL,
+    plain_text TEXT NOT NULL,
+    segments_json TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    UNIQUE(media_id, language),
+    FOREIGN KEY(media_id) REFERENCES media_items(id) ON DELETE CASCADE
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS transcripts_fts USING fts5(
+    plain_text,
+    content='transcripts',
+    content_rowid='rowid',
+    tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS transcripts_ai AFTER INSERT ON transcripts BEGIN
+    INSERT INTO transcripts_fts(rowid, plain_text)
+    VALUES (new.rowid, new.plain_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS transcripts_ad AFTER DELETE ON transcripts BEGIN
+    INSERT INTO transcripts_fts(transcripts_fts, rowid, plain_text)
+    VALUES ('delete', old.rowid, old.plain_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS transcripts_au AFTER UPDATE ON transcripts BEGIN
+    INSERT INTO transcripts_fts(transcripts_fts, rowid, plain_text)
+    VALUES ('delete', old.rowid, old.plain_text);
+    INSERT INTO transcripts_fts(rowid, plain_text)
+    VALUES (new.rowid, new.plain_text);
+END;
+
+CREATE TABLE IF NOT EXISTS clips (
+    id TEXT PRIMARY KEY,
+    media_id TEXT NOT NULL,
+    start_seconds INTEGER NOT NULL,
+    end_seconds INTEGER NOT NULL,
+    file_path TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    FOREIGN KEY(media_id) REFERENCES media_items(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS presets (
+    name TEXT PRIMARY KEY,
+    args_json TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS subscriptions (
+    id TEXT PRIMARY KEY,
+    url TEXT NOT NULL UNIQUE,
+    title TEXT,
+    preset TEXT NOT NULL,
+    last_checked_ms INTEGER,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tool_checks (
+    tool TEXT PRIMARY KEY,
+    available INTEGER NOT NULL,
+    version TEXT,
+    path TEXT,
+    error TEXT,
+    checked_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_name TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+";
 
 /// Persistence errors returned by `spool-store`.
 #[derive(Debug, Error)]
@@ -17,6 +135,14 @@ pub enum StoreError {
     Sqlite(#[from] rusqlite::Error),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("job not found: {0}")]
+    JobNotFound(JobId),
+    #[error("invalid job state transition from {from:?} to {to:?}")]
+    InvalidTransition { from: JobState, to: JobState },
+    #[error("invalid stored value for {column}: {value}")]
+    InvalidStoredValue { column: &'static str, value: String },
 }
 
 /// Shared local SQLite store configured for concurrent CLI, MCP, and GUI access.
@@ -44,13 +170,7 @@ impl SpoolStore {
 
     fn init(conn: Connection) -> Result<Self, StoreError> {
         conn.busy_timeout(Duration::from_secs(5))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA foreign_keys = ON;
-             CREATE TABLE IF NOT EXISTS schema_version (
-                 version INTEGER PRIMARY KEY NOT NULL
-             );",
-        )?;
+        conn.execute_batch(SCHEMA_SQL)?;
         conn.execute(
             "INSERT OR IGNORE INTO schema_version (version) VALUES (?1)",
             [SCHEMA_VERSION],
@@ -75,47 +195,899 @@ impl SpoolStore {
                 })?;
         Ok(version)
     }
+
+    /// Inserts a new job row.
+    pub fn insert_job(&self, job: &JobRecord) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO jobs (
+                id, url, preset, state, source_agent, media_id, output_path, error,
+                created_at_ms, updated_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                job.id.to_string(),
+                job.url,
+                job.preset.as_str(),
+                job.state.as_str(),
+                job.source_agent,
+                job.media_id.map(|id| id.to_string()),
+                job.output_path,
+                job.error,
+                job.created_at_ms,
+                job.updated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Fetches a single job by ID, if it exists.
+    pub fn get_job(&self, id: JobId) -> Result<Option<JobRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, url, preset, state, source_agent, media_id, output_path, error,
+                    created_at_ms, updated_at_ms
+             FROM jobs
+             WHERE id = ?1",
+        )?;
+        let row = stmt
+            .query_row([id.to_string()], read_job_row)
+            .optional()?
+            .transpose()?;
+        Ok(row)
+    }
+
+    /// Lists jobs ordered from newest to oldest, optionally filtered by state.
+    pub fn list_jobs(
+        &self,
+        state_filter: Option<JobState>,
+        limit: usize,
+    ) -> Result<Vec<JobRecord>, StoreError> {
+        let limit_i64 = usize_to_i64(limit);
+        let mut results = Vec::new();
+        match state_filter {
+            Some(state) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, url, preset, state, source_agent, media_id, output_path, error,
+                            created_at_ms, updated_at_ms
+                     FROM jobs
+                     WHERE state = ?1
+                     ORDER BY created_at_ms DESC, rowid DESC
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![state.as_str(), limit_i64], read_job_row)?;
+                for row in rows {
+                    results.push(row??);
+                }
+            }
+            None => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, url, preset, state, source_agent, media_id, output_path, error,
+                            created_at_ms, updated_at_ms
+                     FROM jobs
+                     ORDER BY created_at_ms DESC, rowid DESC
+                     LIMIT ?1",
+                )?;
+                let rows = stmt.query_map([limit_i64], read_job_row)?;
+                for row in rows {
+                    results.push(row??);
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    /// Validates and applies a state transition on an existing job.
+    ///
+    /// Optional `output_path`, `media_id`, and `error` values update the stored columns when `Some`
+    /// and leave existing values intact when `None`.
+    pub fn transition_job(
+        &self,
+        id: JobId,
+        next: JobState,
+        output_path: Option<&str>,
+        media_id: Option<MediaId>,
+        error: Option<&str>,
+        now_ms: i64,
+    ) -> Result<JobRecord, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let current_state_raw: Option<String> = tx
+            .query_row(
+                "SELECT state FROM jobs WHERE id = ?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let current_raw = current_state_raw.ok_or(StoreError::JobNotFound(id))?;
+        let current = parse_job_state(&current_raw)?;
+        if !current.can_transition_to(next) {
+            return Err(StoreError::InvalidTransition {
+                from: current,
+                to: next,
+            });
+        }
+
+        tx.execute(
+            "UPDATE jobs
+             SET state = ?1,
+                 output_path = COALESCE(?2, output_path),
+                 media_id = COALESCE(?3, media_id),
+                 error = COALESCE(?4, error),
+                 updated_at_ms = ?5
+             WHERE id = ?6",
+            params![
+                next.as_str(),
+                output_path,
+                media_id.map(|m| m.to_string()),
+                error,
+                now_ms,
+                id.to_string(),
+            ],
+        )?;
+
+        let updated = tx.query_row(
+            "SELECT id, url, preset, state, source_agent, media_id, output_path, error,
+                        created_at_ms, updated_at_ms
+                 FROM jobs
+                 WHERE id = ?1",
+            [id.to_string()],
+            read_job_row,
+        )??;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Inserts a new media item into the library.
+    pub fn insert_media(&self, media: &MediaRecord) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO media_items (
+                id, url, title, uploader, duration_seconds, file_path, codec, size_bytes,
+                created_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                media.id.to_string(),
+                media.url,
+                media.title,
+                media.uploader,
+                media.duration_seconds.map(u64_to_i64),
+                media.file_path,
+                media.codec,
+                u64_to_i64(media.size_bytes),
+                media.created_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Fetches a media item by ID, if it exists.
+    pub fn get_media(&self, id: MediaId) -> Result<Option<MediaRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, url, title, uploader, duration_seconds, file_path, codec, size_bytes,
+                    created_at_ms
+             FROM media_items
+             WHERE id = ?1",
+        )?;
+        let row = stmt
+            .query_row([id.to_string()], read_media_row)
+            .optional()?
+            .transpose()?;
+        Ok(row)
+    }
+
+    /// Lists library media items ordered from newest to oldest.
+    pub fn list_media(&self, limit: usize) -> Result<Vec<MediaRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, url, title, uploader, duration_seconds, file_path, codec, size_bytes,
+                    created_at_ms
+             FROM media_items
+             ORDER BY created_at_ms DESC, rowid DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([usize_to_i64(limit)], read_media_row)?;
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(row??);
+        }
+        Ok(results)
+    }
+
+    /// Deletes a media item and cascades to its transcripts, FTS5 entries, and clips.
+    ///
+    /// Returns `true` when a row was deleted.
+    pub fn delete_media(&self, id: MediaId) -> Result<bool, StoreError> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM media_items WHERE id = ?1", [id.to_string()])?;
+        Ok(affected > 0)
+    }
+
+    /// Inserts a clip derived from a media item.
+    pub fn insert_clip(&self, clip: &ClipRecord) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO clips (
+                id, media_id, start_seconds, end_seconds, file_path, created_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                clip.id.to_string(),
+                clip.media_id.to_string(),
+                u64_to_i64(clip.start_seconds),
+                u64_to_i64(clip.end_seconds),
+                clip.file_path,
+                clip.created_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Lists clips belonging to a media item ordered by start time.
+    pub fn list_clips(&self, media_id: MediaId) -> Result<Vec<ClipRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, media_id, start_seconds, end_seconds, file_path, created_at_ms
+             FROM clips
+             WHERE media_id = ?1
+             ORDER BY start_seconds ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map([media_id.to_string()], read_clip_row)?;
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(row??);
+        }
+        Ok(results)
+    }
+
+    /// Inserts or updates a transcript for `(media_id, language)` and keeps FTS5 in sync.
+    pub fn upsert_transcript(&self, record: &TranscriptRecord) -> Result<(), StoreError> {
+        let segments_json = serde_json::to_string(&record.segments)?;
+        self.conn.execute(
+            "INSERT INTO transcripts (media_id, language, plain_text, segments_json, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(media_id, language) DO UPDATE SET
+                 plain_text = excluded.plain_text,
+                 segments_json = excluded.segments_json,
+                 created_at_ms = excluded.created_at_ms",
+            params![
+                record.media_id.to_string(),
+                record.language,
+                record.plain_text,
+                segments_json,
+                record.created_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Fetches a transcript for a media item, optionally selecting a specific language.
+    pub fn get_transcript(
+        &self,
+        media_id: MediaId,
+        language: Option<&str>,
+    ) -> Result<Option<TranscriptRecord>, StoreError> {
+        let row = match language {
+            Some(lang) => self
+                .conn
+                .query_row(
+                    "SELECT media_id, language, plain_text, segments_json, created_at_ms
+                     FROM transcripts
+                     WHERE media_id = ?1 AND language = ?2",
+                    params![media_id.to_string(), lang],
+                    read_transcript_row,
+                )
+                .optional()?
+                .transpose()?,
+            None => self
+                .conn
+                .query_row(
+                    "SELECT media_id, language, plain_text, segments_json, created_at_ms
+                     FROM transcripts
+                     WHERE media_id = ?1
+                     ORDER BY created_at_ms DESC, rowid DESC
+                     LIMIT 1",
+                    [media_id.to_string()],
+                    read_transcript_row,
+                )
+                .optional()?
+                .transpose()?,
+        };
+        Ok(row)
+    }
+
+    /// Performs a safe, ranked FTS5 search over cached transcripts.
+    ///
+    /// User tokens are quoted individually so punctuation such as `yt-dlp`, `C++`, or quotes never
+    /// produces an FTS5 syntax error.
+    pub fn search_transcripts(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<TranscriptSearchHit>, StoreError> {
+        let Some(match_query) = sanitize_fts_query(query) else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT t.media_id, m.title, t.language,
+                    snippet(transcripts_fts, 0, '[', ']', '...', 12) AS snippet
+             FROM transcripts_fts
+             JOIN transcripts t ON t.rowid = transcripts_fts.rowid
+             JOIN media_items m ON m.id = t.media_id
+             WHERE transcripts_fts MATCH ?1
+             ORDER BY bm25(transcripts_fts)
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![match_query, usize_to_i64(limit)], |row| {
+            let media_id_raw: String = row.get(0)?;
+            let title: String = row.get(1)?;
+            let language: String = row.get(2)?;
+            let snippet: String = row.get(3)?;
+            Ok((media_id_raw, title, language, snippet))
+        })?;
+        let mut hits = Vec::new();
+        for row in rows {
+            let (media_id_raw, title, language, snippet) = row?;
+            hits.push(TranscriptSearchHit {
+                media_id: parse_media_id(&media_id_raw)?,
+                title,
+                language,
+                snippet,
+            });
+        }
+        Ok(hits)
+    }
+
+    /// Inserts or replaces a tool health check snapshot.
+    pub fn record_tool_status(
+        &self,
+        status: &ToolStatus,
+        checked_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO tool_checks (tool, available, version, path, error, checked_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(tool) DO UPDATE SET
+                 available = excluded.available,
+                 version = excluded.version,
+                 path = excluded.path,
+                 error = excluded.error,
+                 checked_at_ms = excluded.checked_at_ms",
+            params![
+                status.tool.as_str(),
+                i64::from(status.available),
+                status.version,
+                status.path,
+                status.error,
+                checked_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Lists all recorded tool health check snapshots ordered by tool name.
+    pub fn list_tool_statuses(&self) -> Result<Vec<ToolStatus>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT tool, available, version, path, error
+             FROM tool_checks
+             ORDER BY tool ASC",
+        )?;
+        let rows = stmt.query_map([], read_tool_status_row)?;
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(row??);
+        }
+        Ok(results)
+    }
+
+    /// Appends an entry to the agent audit log and returns its row ID.
+    pub fn record_agent_audit(
+        &self,
+        agent_name: &str,
+        action: &str,
+        target: &str,
+        now_ms: i64,
+    ) -> Result<i64, StoreError> {
+        self.conn.execute(
+            "INSERT INTO agent_audit (agent_name, action, target, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![agent_name, action, target, now_ms],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Lists agent audit entries ordered from newest to oldest.
+    pub fn list_agent_audit(&self, limit: usize) -> Result<Vec<AgentAuditEntry>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, agent_name, action, target, created_at_ms
+             FROM agent_audit
+             ORDER BY id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([usize_to_i64(limit)], |row| {
+            Ok(AgentAuditEntry {
+                id: row.get(0)?,
+                agent_name: row.get(1)?,
+                action: row.get(2)?,
+                target: row.get(3)?,
+                created_at_ms: row.get(4)?,
+            })
+        })?;
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(row?);
+        }
+        Ok(results)
+    }
+}
+
+fn sanitize_fts_query(raw: &str) -> Option<String> {
+    let mut quoted = Vec::new();
+    for token in raw.split_whitespace() {
+        let escaped = token.replace('"', "\"\"");
+        quoted.push(format!("\"{escaped}\""));
+    }
+    if quoted.is_empty() {
+        None
+    } else {
+        Some(quoted.join(" "))
+    }
+}
+
+fn u64_to_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn usize_to_i64(value: usize) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn i64_to_u64(column: &'static str, value: i64) -> Result<u64, StoreError> {
+    u64::try_from(value).map_err(|_| StoreError::InvalidStoredValue {
+        column,
+        value: value.to_string(),
+    })
+}
+
+fn parse_uuid(column: &'static str, raw: &str) -> Result<Uuid, StoreError> {
+    Uuid::parse_str(raw).map_err(|_| StoreError::InvalidStoredValue {
+        column,
+        value: raw.to_owned(),
+    })
+}
+
+fn parse_job_id(raw: &str) -> Result<JobId, StoreError> {
+    Ok(JobId(parse_uuid("jobs.id", raw)?))
+}
+
+fn parse_media_id(raw: &str) -> Result<MediaId, StoreError> {
+    Ok(MediaId(parse_uuid("media_id", raw)?))
+}
+
+fn parse_clip_id(raw: &str) -> Result<ClipId, StoreError> {
+    Ok(ClipId(parse_uuid("clips.id", raw)?))
+}
+
+fn parse_job_state(raw: &str) -> Result<JobState, StoreError> {
+    JobState::parse(raw).ok_or_else(|| StoreError::InvalidStoredValue {
+        column: "jobs.state",
+        value: raw.to_owned(),
+    })
+}
+
+fn parse_preset(raw: &str) -> Result<Preset, StoreError> {
+    Preset::parse(raw).ok_or_else(|| StoreError::InvalidStoredValue {
+        column: "jobs.preset",
+        value: raw.to_owned(),
+    })
+}
+
+fn parse_tool_kind(raw: &str) -> Result<ToolKind, StoreError> {
+    ToolKind::parse(raw).ok_or_else(|| StoreError::InvalidStoredValue {
+        column: "tool_checks.tool",
+        value: raw.to_owned(),
+    })
+}
+
+fn read_job_row(row: &Row<'_>) -> rusqlite::Result<Result<JobRecord, StoreError>> {
+    let id_raw: String = row.get(0)?;
+    let url: String = row.get(1)?;
+    let preset_raw: String = row.get(2)?;
+    let state_raw: String = row.get(3)?;
+    let source_agent: Option<String> = row.get(4)?;
+    let media_id_raw: Option<String> = row.get(5)?;
+    let output_path: Option<String> = row.get(6)?;
+    let error: Option<String> = row.get(7)?;
+    let created_at_ms: i64 = row.get(8)?;
+    let updated_at_ms: i64 = row.get(9)?;
+
+    Ok((|| {
+        let id = parse_job_id(&id_raw)?;
+        let preset = parse_preset(&preset_raw)?;
+        let state = parse_job_state(&state_raw)?;
+        let media_id = media_id_raw.as_deref().map(parse_media_id).transpose()?;
+        Ok(JobRecord {
+            id,
+            url,
+            preset,
+            state,
+            source_agent,
+            media_id,
+            output_path,
+            error,
+            created_at_ms,
+            updated_at_ms,
+        })
+    })())
+}
+
+fn read_media_row(row: &Row<'_>) -> rusqlite::Result<Result<MediaRecord, StoreError>> {
+    let id_raw: String = row.get(0)?;
+    let url: String = row.get(1)?;
+    let title: String = row.get(2)?;
+    let uploader: Option<String> = row.get(3)?;
+    let duration_raw: Option<i64> = row.get(4)?;
+    let file_path: String = row.get(5)?;
+    let codec: Option<String> = row.get(6)?;
+    let size_raw: i64 = row.get(7)?;
+    let created_at_ms: i64 = row.get(8)?;
+
+    Ok((|| {
+        let id = parse_media_id(&id_raw)?;
+        let duration_seconds = duration_raw
+            .map(|v| i64_to_u64("media_items.duration_seconds", v))
+            .transpose()?;
+        let size_bytes = i64_to_u64("media_items.size_bytes", size_raw)?;
+        Ok(MediaRecord {
+            id,
+            url,
+            title,
+            uploader,
+            duration_seconds,
+            file_path,
+            codec,
+            size_bytes,
+            created_at_ms,
+        })
+    })())
+}
+
+fn read_clip_row(row: &Row<'_>) -> rusqlite::Result<Result<ClipRecord, StoreError>> {
+    let id_raw: String = row.get(0)?;
+    let media_id_raw: String = row.get(1)?;
+    let start_raw: i64 = row.get(2)?;
+    let end_raw: i64 = row.get(3)?;
+    let file_path: String = row.get(4)?;
+    let created_at_ms: i64 = row.get(5)?;
+
+    Ok((|| {
+        Ok(ClipRecord {
+            id: parse_clip_id(&id_raw)?,
+            media_id: parse_media_id(&media_id_raw)?,
+            start_seconds: i64_to_u64("clips.start_seconds", start_raw)?,
+            end_seconds: i64_to_u64("clips.end_seconds", end_raw)?,
+            file_path,
+            created_at_ms,
+        })
+    })())
+}
+
+fn read_transcript_row(row: &Row<'_>) -> rusqlite::Result<Result<TranscriptRecord, StoreError>> {
+    let media_id_raw: String = row.get(0)?;
+    let language: String = row.get(1)?;
+    let plain_text: String = row.get(2)?;
+    let segments_json: String = row.get(3)?;
+    let created_at_ms: i64 = row.get(4)?;
+
+    Ok((|| {
+        let segments: Vec<TranscriptSegment> = serde_json::from_str(&segments_json)?;
+        Ok(TranscriptRecord {
+            media_id: parse_media_id(&media_id_raw)?,
+            language,
+            plain_text,
+            segments,
+            created_at_ms,
+        })
+    })())
+}
+
+fn read_tool_status_row(row: &Row<'_>) -> rusqlite::Result<Result<ToolStatus, StoreError>> {
+    let tool_raw: String = row.get(0)?;
+    let available_raw: i64 = row.get(1)?;
+    let version: Option<String> = row.get(2)?;
+    let path: Option<String> = row.get(3)?;
+    let error: Option<String> = row.get(4)?;
+
+    Ok((|| {
+        Ok(ToolStatus {
+            tool: parse_tool_kind(&tool_raw)?,
+            available: available_raw != 0,
+            version,
+            path,
+            error,
+        })
+    })())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn in_memory_store_initialises_schema_version() {
-        let store = SpoolStore::open_in_memory();
-        assert!(store.is_ok(), "open_in_memory failed: {store:?}");
-        if let Ok(store) = store {
-            assert_eq!(store.schema_version().ok(), Some(SCHEMA_VERSION));
+    fn sample_job(state: JobState, created_at_ms: i64) -> JobRecord {
+        JobRecord {
+            id: JobId::new(),
+            url: "https://example.com/watch?v=1".to_owned(),
+            preset: Preset::Best,
+            state,
+            source_agent: Some("claude".to_owned()),
+            media_id: None,
+            output_path: None,
+            error: None,
+            created_at_ms,
+            updated_at_ms: created_at_ms,
+        }
+    }
+
+    fn sample_media(title: &str, created_at_ms: i64) -> MediaRecord {
+        MediaRecord {
+            id: MediaId::new(),
+            url: format!("https://example.com/{title}"),
+            title: title.to_owned(),
+            uploader: Some("Channel".to_owned()),
+            duration_seconds: Some(120),
+            file_path: format!("/tmp/{title}.mp4"),
+            codec: Some("h264".to_owned()),
+            size_bytes: 4096,
+            created_at_ms,
         }
     }
 
     #[test]
-    fn file_store_enables_wal_and_schema_version() {
-        let dir = tempfile::tempdir();
-        assert!(dir.is_ok(), "tempdir failed: {dir:?}");
-        if let Ok(dir) = dir {
-            let db_path = dir.path().join("spool.sqlite");
-            let store = SpoolStore::open(&db_path);
-            assert!(store.is_ok(), "open failed: {store:?}");
-            if let Ok(store) = store {
-                let mode = store.journal_mode().map(|m| m.to_ascii_lowercase());
-                assert_eq!(mode.ok().as_deref(), Some("wal"));
-                assert_eq!(store.schema_version().ok(), Some(SCHEMA_VERSION));
-            }
+    fn in_memory_store_initialises_schema_version() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn file_store_enables_wal_and_persists_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("spool.sqlite");
+
+        let media = sample_media("Persisted", 1_000);
+        let job = sample_job(JobState::Queued, 1_000);
+        {
+            let store = SpoolStore::open(&db_path).unwrap();
+            assert_eq!(store.journal_mode().unwrap().to_ascii_lowercase(), "wal");
+            assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+            store.insert_media(&media).unwrap();
+            store.insert_job(&job).unwrap();
+            store
+                .record_agent_audit("codex", "grab", &job.url, 1_050)
+                .unwrap();
         }
+
+        let reopened = SpoolStore::open(&db_path).unwrap();
+        assert_eq!(reopened.get_media(media.id).unwrap(), Some(media));
+        assert_eq!(reopened.get_job(job.id).unwrap(), Some(job));
+        let audit = reopened.list_agent_audit(10).unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].agent_name, "codex");
+    }
+
+    #[test]
+    fn job_insert_list_and_transitions_enforce_state_machine() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let job = sample_job(JobState::Queued, 100);
+        let media_id = MediaId::new();
+        store.insert_job(&job).unwrap();
+
+        let err = store
+            .transition_job(job.id, JobState::Completed, None, None, None, 110)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::InvalidTransition {
+                from: JobState::Queued,
+                to: JobState::Completed
+            }
+        ));
+
+        let probing = store
+            .transition_job(job.id, JobState::Probing, None, None, None, 120)
+            .unwrap();
+        assert_eq!(probing.state, JobState::Probing);
+
+        let downloading = store
+            .transition_job(job.id, JobState::Downloading, None, None, None, 130)
+            .unwrap();
+        assert_eq!(downloading.state, JobState::Downloading);
+
+        let completed = store
+            .transition_job(
+                job.id,
+                JobState::Completed,
+                Some("/tmp/out.mp4"),
+                Some(media_id),
+                None,
+                140,
+            )
+            .unwrap();
+        assert_eq!(completed.state, JobState::Completed);
+        assert_eq!(completed.output_path.as_deref(), Some("/tmp/out.mp4"));
+        assert_eq!(completed.media_id, Some(media_id));
+        assert_eq!(completed.updated_at_ms, 140);
+
+        let other = sample_job(JobState::Queued, 200);
+        store.insert_job(&other).unwrap();
+
+        assert_eq!(store.list_jobs(None, 10).unwrap().len(), 2);
+        let queued = store.list_jobs(Some(JobState::Queued), 10).unwrap();
+        assert_eq!(queued, vec![other]);
+    }
+
+    #[test]
+    fn media_and_clip_crud_cascades_deletes() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let media = sample_media("ClipSource", 500);
+        store.insert_media(&media).unwrap();
+        assert_eq!(store.get_media(media.id).unwrap(), Some(media.clone()));
+        assert_eq!(store.list_media(10).unwrap(), vec![media.clone()]);
+
+        let clip = ClipRecord {
+            id: ClipId::new(),
+            media_id: media.id,
+            start_seconds: 10,
+            end_seconds: 25,
+            file_path: "/tmp/clip.mp4".to_owned(),
+            created_at_ms: 510,
+        };
+        store.insert_clip(&clip).unwrap();
+        assert_eq!(store.list_clips(media.id).unwrap(), vec![clip]);
+
+        let transcript = TranscriptRecord {
+            media_id: media.id,
+            language: "en".to_owned(),
+            plain_text: "Cascade check phrase".to_owned(),
+            segments: vec![TranscriptSegment {
+                start_ms: 0,
+                end_ms: 1_000,
+                text: "Cascade check phrase".to_owned(),
+            }],
+            created_at_ms: 520,
+        };
+        store.upsert_transcript(&transcript).unwrap();
+        assert_eq!(store.search_transcripts("Cascade", 10).unwrap().len(), 1);
+
+        assert!(store.delete_media(media.id).unwrap());
+        assert!(!store.delete_media(media.id).unwrap());
+        assert_eq!(store.get_media(media.id).unwrap(), None);
+        assert!(store.list_clips(media.id).unwrap().is_empty());
+        assert_eq!(store.get_transcript(media.id, None).unwrap(), None);
+        assert!(store.search_transcripts("Cascade", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn transcript_upsert_and_fts5_search_handles_reupsert_and_punctuation() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let media_a = sample_media("Tooling Talk", 100);
+        let media_b = sample_media("Rust Talk", 200);
+        store.insert_media(&media_a).unwrap();
+        store.insert_media(&media_b).unwrap();
+
+        let original = TranscriptRecord {
+            media_id: media_a.id,
+            language: "en".to_owned(),
+            plain_text: "Obsolete oldtoken before update".to_owned(),
+            segments: vec![TranscriptSegment {
+                start_ms: 0,
+                end_ms: 1_000,
+                text: "Obsolete oldtoken before update".to_owned(),
+            }],
+            created_at_ms: 110,
+        };
+        store.upsert_transcript(&original).unwrap();
+        assert_eq!(store.search_transcripts("oldtoken", 10).unwrap().len(), 1);
+
+        let updated = TranscriptRecord {
+            media_id: media_a.id,
+            language: "en".to_owned(),
+            plain_text: "Using yt-dlp with quoted \"presets\" and C++ encoders".to_owned(),
+            segments: vec![TranscriptSegment {
+                start_ms: 0,
+                end_ms: 2_000,
+                text: "Using yt-dlp with quoted \"presets\" and C++ encoders".to_owned(),
+            }],
+            created_at_ms: 120,
+        };
+        store.upsert_transcript(&updated).unwrap();
+
+        assert_eq!(
+            store.get_transcript(media_a.id, Some("en")).unwrap(),
+            Some(updated)
+        );
+        assert!(store.search_transcripts("oldtoken", 10).unwrap().is_empty());
+
+        let hit = store.search_transcripts("yt-dlp", 10).unwrap();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].media_id, media_a.id);
+        assert_eq!(hit[0].title, "Tooling Talk");
+
+        assert_eq!(
+            store.search_transcripts("\"presets\"", 10).unwrap().len(),
+            1
+        );
+        assert_eq!(store.search_transcripts("C++", 10).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .search_transcripts("yt-dlp encoders", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(store.search_transcripts("   ", 10).unwrap().is_empty());
+
+        let rust_transcript = TranscriptRecord {
+            media_id: media_b.id,
+            language: "en".to_owned(),
+            plain_text: "SQLite WAL and FTS5 in Rust".to_owned(),
+            segments: vec![TranscriptSegment {
+                start_ms: 0,
+                end_ms: 1_000,
+                text: "SQLite WAL and FTS5 in Rust".to_owned(),
+            }],
+            created_at_ms: 210,
+        };
+        store.upsert_transcript(&rust_transcript).unwrap();
+        let wal_hits = store.search_transcripts("FTS5 Rust", 10).unwrap();
+        assert_eq!(wal_hits.len(), 1);
+        assert_eq!(wal_hits[0].media_id, media_b.id);
+    }
+
+    #[test]
+    fn tool_status_and_agent_audit_persist_and_update() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let ytdlp = ToolStatus {
+            tool: ToolKind::YtDlp,
+            available: true,
+            version: Some("2026.12.01".to_owned()),
+            path: Some("/opt/homebrew/bin/yt-dlp".to_owned()),
+            error: None,
+        };
+        let ffmpeg_broken = ToolStatus {
+            tool: ToolKind::Ffmpeg,
+            available: false,
+            version: None,
+            path: Some("/opt/homebrew/bin/ffmpeg".to_owned()),
+            error: Some("missing dylib".to_owned()),
+        };
+        store.record_tool_status(&ytdlp, 100).unwrap();
+        store.record_tool_status(&ffmpeg_broken, 100).unwrap();
+
+        let ffmpeg_fixed = ToolStatus {
+            available: true,
+            version: Some("7.1".to_owned()),
+            error: None,
+            ..ffmpeg_broken
+        };
+        store.record_tool_status(&ffmpeg_fixed, 200).unwrap();
+
+        let statuses = store.list_tool_statuses().unwrap();
+        assert_eq!(statuses, vec![ffmpeg_fixed, ytdlp]);
+
+        let id1 = store
+            .record_agent_audit("claude", "probe", "https://example.com/a", 100)
+            .unwrap();
+        let id2 = store
+            .record_agent_audit("codex", "clip", "media-1", 200)
+            .unwrap();
+        assert!(id2 > id1);
+
+        let entries = store.list_agent_audit(10).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, id2);
+        assert_eq!(entries[0].action, "clip");
+        assert_eq!(entries[1].id, id1);
+        assert_eq!(entries[1].agent_name, "claude");
     }
 
     #[test]
     fn atomic_write_persists_bytes() {
-        let dir = tempfile::tempdir();
-        assert!(dir.is_ok(), "tempdir failed: {dir:?}");
-        if let Ok(dir) = dir {
-            let target = dir.path().join("state.json");
-            let res = durable::write_atomic(&target, br#"{"ok":true}"#);
-            assert!(res.is_ok(), "write_atomic failed: {res:?}");
-            let read_back = std::fs::read(&target);
-            assert_eq!(read_back.ok().as_deref(), Some(&br#"{"ok":true}"#[..]));
-        }
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("state.json");
+        durable::write_atomic(&target, br#"{"ok":true}"#).unwrap();
+        let read_back = std::fs::read(&target).unwrap();
+        assert_eq!(read_back, br#"{"ok":true}"#);
     }
 }
