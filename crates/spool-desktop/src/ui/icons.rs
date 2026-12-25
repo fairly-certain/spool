@@ -73,3 +73,46 @@ pub(crate) static CLOSE: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M4.25 4.25L11.75 11.75M11.75 4.25L4.25 11.75" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
 };
+
+pub(crate) static PLAY: Icon = Icon {
+    name: "sp-play",
+    view: 16.0,
+    body: r#"<path d="M4.75 3.25L12.75 8L4.75 12.75V3.25Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub(crate) static FOLDER: Icon = Icon {
+    name: "sp-folder",
+    view: 16.0,
+    body: r#"<path d="M2.25 4.5C2.25 3.67 2.92 3 3.75 3H6.5L8 4.75H12.25C13.08 4.75 13.75 5.42 13.75 6.25V11.5C13.75 12.33 13.08 13 12.25 13H3.75C2.92 13 2.25 12.33 2.25 11.5V4.5Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub(crate) static TRASH: Icon = Icon {
+    name: "sp-trash",
+    view: 16.0,
+    body: r#"<path d="M2.75 4.25H13.25M5.75 4.25V3C5.75 2.45 6.2 2 6.75 2H9.25C9.8 2 10.25 2.45 10.25 3V4.25M4.25 4.25L4.9 12.35C4.95 13 5.5 13.5 6.15 13.5H9.85C10.5 13.5 11.05 13 11.1 12.35L11.75 4.25" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub(crate) static CHEVRON_DOWN: Icon = Icon {
+    name: "sp-chevron-down",
+    view: 16.0,
+    body: r#"<path d="M4.25 6.25L8 10L11.75 6.25" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub(crate) static CHEVRON_UP: Icon = Icon {
+    name: "sp-chevron-up",
+    view: 16.0,
+    body: r#"<path d="M4.25 9.75L8 6L11.75 9.75" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub(crate) static FILM: Icon = Icon {
+    name: "sp-film",
+    view: 16.0,
+    body: r#"<rect x="2.25" y="3" width="11.5" height="10" rx="1.25" stroke="currentColor" stroke-width="1.35" fill="none"/><path d="M5.25 3V13M10.75 3V13M2.25 6.25H5.25M2.25 9.75H5.25M10.75 6.25H13.75M10.75 9.75H13.75" stroke="currentColor" stroke-width="1.35"/>"#,
+};
+
+#[allow(dead_code)]
+pub(crate) static INFO: Icon = Icon {
+    name: "sp-info",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="5.75" stroke="currentColor" stroke-width="1.35" fill="none"/><path d="M8 7.25V11" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><circle cx="8" cy="5.1" r="0.7" fill="currentColor"/>"#,
+};

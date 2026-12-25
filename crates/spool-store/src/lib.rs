@@ -35,6 +35,10 @@ CREATE TABLE IF NOT EXISTS jobs (
     media_id TEXT,
     output_path TEXT,
     error TEXT,
+    title TEXT,
+    uploader TEXT,
+    duration_seconds INTEGER,
+    thumbnail_path TEXT,
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL
 );
@@ -48,6 +52,7 @@ CREATE TABLE IF NOT EXISTS media_items (
     file_path TEXT NOT NULL,
     codec TEXT,
     size_bytes INTEGER NOT NULL,
+    thumbnail_path TEXT,
     created_at_ms INTEGER NOT NULL
 );
 
@@ -172,6 +177,11 @@ impl SpoolStore {
     fn init(conn: Connection) -> Result<Self, StoreError> {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA_SQL)?;
+        ensure_column(&conn, "jobs", "title", "TEXT")?;
+        ensure_column(&conn, "jobs", "uploader", "TEXT")?;
+        ensure_column(&conn, "jobs", "duration_seconds", "INTEGER")?;
+        ensure_column(&conn, "jobs", "thumbnail_path", "TEXT")?;
+        ensure_column(&conn, "media_items", "thumbnail_path", "TEXT")?;
         conn.execute(
             "INSERT OR IGNORE INTO schema_version (version) VALUES (?1)",
             [SCHEMA_VERSION],
@@ -202,8 +212,9 @@ impl SpoolStore {
         self.conn.execute(
             "INSERT INTO jobs (
                 id, url, preset, state, source_agent, media_id, output_path, error,
+                title, uploader, duration_seconds, thumbnail_path,
                 created_at_ms, updated_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 job.id.to_string(),
                 job.url,
@@ -213,6 +224,10 @@ impl SpoolStore {
                 job.media_id.map(|id| id.to_string()),
                 job.output_path,
                 job.error,
+                job.title,
+                job.uploader,
+                job.duration_seconds.map(u64_to_i64),
+                job.thumbnail_path,
                 job.created_at_ms,
                 job.updated_at_ms,
             ],
@@ -220,10 +235,46 @@ impl SpoolStore {
         Ok(())
     }
 
+    /// Updates probed metadata fields on an existing job row.
+    ///
+    /// Fields passed as `Some` overwrite the stored column; `None` leaves the existing value intact.
+    pub fn update_job_metadata(
+        &self,
+        id: JobId,
+        title: Option<&str>,
+        uploader: Option<&str>,
+        duration_seconds: Option<u64>,
+        thumbnail_path: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let affected = self.conn.execute(
+            "UPDATE jobs
+             SET title = COALESCE(?1, title),
+                 uploader = COALESCE(?2, uploader),
+                 duration_seconds = COALESCE(?3, duration_seconds),
+                 thumbnail_path = COALESCE(?4, thumbnail_path),
+                 updated_at_ms = ?5
+             WHERE id = ?6",
+            params![
+                title,
+                uploader,
+                duration_seconds.map(u64_to_i64),
+                thumbnail_path,
+                now_ms,
+                id.to_string(),
+            ],
+        )?;
+        if affected == 0 {
+            return Err(StoreError::JobNotFound(id));
+        }
+        Ok(())
+    }
+
     /// Fetches a single job by ID, if it exists.
     pub fn get_job(&self, id: JobId) -> Result<Option<JobRecord>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, url, preset, state, source_agent, media_id, output_path, error,
+                    title, uploader, duration_seconds, thumbnail_path,
                     created_at_ms, updated_at_ms
              FROM jobs
              WHERE id = ?1",
@@ -247,6 +298,7 @@ impl SpoolStore {
             Some(state) => {
                 let mut stmt = self.conn.prepare(
                     "SELECT id, url, preset, state, source_agent, media_id, output_path, error,
+                            title, uploader, duration_seconds, thumbnail_path,
                             created_at_ms, updated_at_ms
                      FROM jobs
                      WHERE state = ?1
@@ -261,6 +313,7 @@ impl SpoolStore {
             None => {
                 let mut stmt = self.conn.prepare(
                     "SELECT id, url, preset, state, source_agent, media_id, output_path, error,
+                            title, uploader, duration_seconds, thumbnail_path,
                             created_at_ms, updated_at_ms
                      FROM jobs
                      ORDER BY created_at_ms DESC, rowid DESC
@@ -325,6 +378,7 @@ impl SpoolStore {
 
         let updated = tx.query_row(
             "SELECT id, url, preset, state, source_agent, media_id, output_path, error,
+                        title, uploader, duration_seconds, thumbnail_path,
                         created_at_ms, updated_at_ms
                  FROM jobs
                  WHERE id = ?1",
@@ -369,8 +423,8 @@ impl SpoolStore {
         self.conn.execute(
             "INSERT INTO media_items (
                 id, url, title, uploader, duration_seconds, file_path, codec, size_bytes,
-                created_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                thumbnail_path, created_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 media.id.to_string(),
                 media.url,
@@ -380,6 +434,7 @@ impl SpoolStore {
                 media.file_path,
                 media.codec,
                 u64_to_i64(media.size_bytes),
+                media.thumbnail_path,
                 media.created_at_ms,
             ],
         )?;
@@ -390,7 +445,7 @@ impl SpoolStore {
     pub fn get_media(&self, id: MediaId) -> Result<Option<MediaRecord>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, url, title, uploader, duration_seconds, file_path, codec, size_bytes,
-                    created_at_ms
+                    thumbnail_path, created_at_ms
              FROM media_items
              WHERE id = ?1",
         )?;
@@ -405,7 +460,7 @@ impl SpoolStore {
     pub fn list_media(&self, limit: usize) -> Result<Vec<MediaRecord>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, url, title, uploader, duration_seconds, file_path, codec, size_bytes,
-                    created_at_ms
+                    thumbnail_path, created_at_ms
              FROM media_items
              ORDER BY created_at_ms DESC, rowid DESC
              LIMIT ?1",
@@ -711,6 +766,25 @@ impl SpoolStore {
     }
 }
 
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let existing = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !existing.iter().any(|name| name == column) {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 fn sanitize_fts_query(raw: &str) -> Option<String> {
     let mut quoted = Vec::new();
     for token in raw.split_whitespace() {
@@ -792,14 +866,21 @@ fn read_job_row(row: &Row<'_>) -> rusqlite::Result<Result<JobRecord, StoreError>
     let media_id_raw: Option<String> = row.get(5)?;
     let output_path: Option<String> = row.get(6)?;
     let error: Option<String> = row.get(7)?;
-    let created_at_ms: i64 = row.get(8)?;
-    let updated_at_ms: i64 = row.get(9)?;
+    let title: Option<String> = row.get(8)?;
+    let uploader: Option<String> = row.get(9)?;
+    let duration_raw: Option<i64> = row.get(10)?;
+    let thumbnail_path: Option<String> = row.get(11)?;
+    let created_at_ms: i64 = row.get(12)?;
+    let updated_at_ms: i64 = row.get(13)?;
 
     Ok((|| {
         let id = parse_job_id(&id_raw)?;
         let preset = parse_preset(&preset_raw)?;
         let state = parse_job_state(&state_raw)?;
         let media_id = media_id_raw.as_deref().map(parse_media_id).transpose()?;
+        let duration_seconds = duration_raw
+            .map(|v| i64_to_u64("jobs.duration_seconds", v))
+            .transpose()?;
         Ok(JobRecord {
             id,
             url,
@@ -809,6 +890,10 @@ fn read_job_row(row: &Row<'_>) -> rusqlite::Result<Result<JobRecord, StoreError>
             media_id,
             output_path,
             error,
+            title,
+            uploader,
+            duration_seconds,
+            thumbnail_path,
             created_at_ms,
             updated_at_ms,
         })
@@ -824,7 +909,8 @@ fn read_media_row(row: &Row<'_>) -> rusqlite::Result<Result<MediaRecord, StoreEr
     let file_path: String = row.get(5)?;
     let codec: Option<String> = row.get(6)?;
     let size_raw: i64 = row.get(7)?;
-    let created_at_ms: i64 = row.get(8)?;
+    let thumbnail_path: Option<String> = row.get(8)?;
+    let created_at_ms: i64 = row.get(9)?;
 
     Ok((|| {
         let id = parse_media_id(&id_raw)?;
@@ -841,6 +927,7 @@ fn read_media_row(row: &Row<'_>) -> rusqlite::Result<Result<MediaRecord, StoreEr
             file_path,
             codec,
             size_bytes,
+            thumbnail_path,
             created_at_ms,
         })
     })())
@@ -944,6 +1031,10 @@ mod tests {
             media_id: None,
             output_path: None,
             error: None,
+            title: None,
+            uploader: None,
+            duration_seconds: None,
+            thumbnail_path: None,
             created_at_ms,
             updated_at_ms: created_at_ms,
         }
@@ -959,6 +1050,7 @@ mod tests {
             file_path: format!("/tmp/{title}.mp4"),
             codec: Some("h264".to_owned()),
             size_bytes: 4096,
+            thumbnail_path: None,
             created_at_ms,
         }
     }
@@ -1317,5 +1409,37 @@ mod tests {
         assert_eq!(remaining.len(), 2);
         assert!(remaining.iter().any(|j| j.id == queued.id));
         assert!(remaining.iter().any(|j| j.id == downloading.id));
+    }
+
+    #[test]
+    fn update_job_metadata_persists_fields_across_reads() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let job = sample_job(JobState::Queued, 100);
+        store.insert_job(&job).unwrap();
+
+        store
+            .update_job_metadata(
+                job.id,
+                Some("Sample Title"),
+                Some("Sample Uploader"),
+                Some(245),
+                Some("/tmp/thumbs/sample.img"),
+                150,
+            )
+            .unwrap();
+
+        let loaded = store.get_job(job.id).unwrap().unwrap();
+        assert_eq!(loaded.title.as_deref(), Some("Sample Title"));
+        assert_eq!(loaded.uploader.as_deref(), Some("Sample Uploader"));
+        assert_eq!(loaded.duration_seconds, Some(245));
+        assert_eq!(
+            loaded.thumbnail_path.as_deref(),
+            Some("/tmp/thumbs/sample.img")
+        );
+        assert_eq!(loaded.updated_at_ms, 150);
+
+        let listed = store.list_jobs(None, 10).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0], loaded);
     }
 }

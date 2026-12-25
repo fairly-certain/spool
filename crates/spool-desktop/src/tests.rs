@@ -174,13 +174,17 @@ fn format_selection_round_trips_all_formats_and_pairs_quality() {
 #[test]
 fn inspector_toggle_and_section_clears_notice() {
     let mut state = scene_queue_active();
-    assert!(state.inspector_open);
-    state.toggle_inspector();
     assert!(!state.inspector_open);
     state.toggle_inspector();
     assert!(state.inspector_open);
+    state.toggle_inspector();
+    assert!(!state.inspector_open);
 
     state.notice = Some("Transient notice".to_owned());
     state.set_section(Section::QueueCompleted);
     assert!(state.notice.is_none());
+
+    let lib = scene_library_transcript();
+    assert!(lib.inspector_open);
+    assert_eq!(lib.thumbnails.len(), 3);
 }

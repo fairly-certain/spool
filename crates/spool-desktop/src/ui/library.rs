@@ -1,12 +1,16 @@
-//! Library pane with search input, saved media rows, and native context menus.
+//! Library pane with search input, thumbnail pseudo-row cards, hover actions, and inline details.
 
-use rune::{El, HasPopup, PopupItem, PopupMenu, TextEdit, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, TextInput};
+use rune::{El, HasPopup, Image, PopupItem, PopupMenu, TextEdit, Tx, col, row, text};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, Divider, IconButton, IconButtonVariant, TextInput,
+};
 use spool_protocol::MediaRecord;
 
 use crate::state::{AppState, Section};
 use crate::theme::{METRICS, Paint};
-use crate::ui::{format_bytes, format_duration, pill, scroll_pane, status_pill};
+use crate::ui::{
+    format_bytes, format_duration, icons, pill, scroll_pane, status_pill, thumbnail_box,
+};
 
 const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
     "Reveal in Finder"
@@ -89,12 +93,24 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
     } else {
         for item in items {
             let selected = state.selected_media_id == Some(item.id);
+            let hovered = state.hovered_media_id == Some(item.id);
+            let expanded = state.expanded_media_id == Some(item.id);
             let transcript_text = state
                 .transcripts
                 .get(&item.id)
                 .map(|tr| tr.plain_text.clone());
             let clip_count = state.clips.get(&item.id).map_or(0, Vec::len);
-            rows = rows.child(media_row(item, selected, transcript_text, clip_count, p));
+            let thumb = state.thumbnail(item.thumbnail_path.as_deref());
+            rows = rows.child(media_row(
+                item,
+                thumb,
+                selected,
+                hovered,
+                expanded,
+                transcript_text,
+                clip_count,
+                p,
+            ));
         }
     }
 
@@ -113,15 +129,23 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         ))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "media card builder receives item record, thumbnail, interaction flags, transcript snippet, clip count, and theme"
+)]
 fn media_row(
     item: &MediaRecord,
+    thumb: Option<&Image>,
     selected: bool,
+    hovered: bool,
+    expanded: bool,
     transcript_text: Option<String>,
     clip_count: usize,
     p: Paint,
 ) -> El {
     let media_id = item.id;
     let has_transcript = transcript_text.is_some();
+    let show_actions = hovered || selected || expanded;
     let bg = if selected {
         p.bg_elevated()
     } else {
@@ -129,55 +153,100 @@ fn media_row(
     };
     let border = if selected { p.accent() } else { p.border() };
 
-    let mut badges = row().items_center().gap(METRICS.gap_xs);
+    let mut meta_parts = Vec::new();
+    if let Some(uploader) = item.uploader.as_deref().filter(|u| !u.trim().is_empty()) {
+        meta_parts.push(uploader.to_owned());
+    }
+    if let Some(duration) = item.duration_seconds {
+        meta_parts.push(format_duration(duration));
+    }
+    if let Some(codec) = &item.codec {
+        meta_parts.push(codec.clone());
+    }
+    meta_parts.push(format_bytes(item.size_bytes));
+    let meta_line = meta_parts.join(" · ");
+
+    let middle = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(METRICS.gap_xs)
+        .child(
+            text(&item.title)
+                .font(p.card_title())
+                .color(p.text())
+                .max_lines(1)
+                .truncate_fade()
+                .w_full(),
+        )
+        .child(
+            text(meta_line)
+                .font(p.k.ty.small)
+                .color(p.muted())
+                .max_lines(1)
+                .truncate_fade()
+                .w_full(),
+        );
+
+    let mut badges = row().shrink_by(0.0).items_center().gap(METRICS.gap_xs);
     if has_transcript {
         badges = badges.child(status_pill("transcript", p.info_colors(), p));
     }
     if clip_count > 0 {
+        let noun = if clip_count == 1 { "clip" } else { "clips" };
         badges = badges.child(pill(
-            &format!("{clip_count} clips"),
+            &format!("{clip_count} {noun}"),
             p.bg_base(),
             p.muted(),
             p,
         ));
     }
-    if let Some(codec) = &item.codec {
-        badges = badges.child(pill(codec, p.bg_base(), p.muted(), p));
+
+    let mut right = col()
+        .shrink_by(0.0)
+        .items_end()
+        .justify_center()
+        .gap(METRICS.gap_xs)
+        .child(badges);
+    if show_actions {
+        right = right.child(media_action_buttons(item, expanded, p));
     }
 
-    let mut meta = row().w_full().items_center().gap(METRICS.gap_md);
-    if let Some(uploader) = &item.uploader {
-        meta = meta.child(text(uploader).font(p.k.ty.small).color(p.muted()));
-    }
-    if let Some(duration) = item.duration_seconds {
-        meta = meta.child(
-            text(format_duration(duration))
-                .font(p.k.ty.small)
-                .color(p.muted()),
-        );
-    }
-    meta = meta.child(
-        text(format_bytes(item.size_bytes))
-            .font(p.k.ty.small)
-            .color(p.muted()),
-    );
+    let main_row = row()
+        .w_full()
+        .items_center()
+        .gap(METRICS.gap_md)
+        .child(thumbnail_box(thumb, p))
+        .child(middle)
+        .child(right);
 
     let path_for_dbl = item.file_path.clone();
     let path_for_menu = item.file_path.clone();
+    let tr_for_details = transcript_text.clone();
 
-    col()
+    let mut card = col()
         .key(format!("media-row-{media_id}"))
         .w_full()
         .min_h(METRICS.row_h)
         .padding(METRICS.pad_card)
-        .gap(METRICS.gap_xs)
+        .gap(METRICS.gap_sm)
         .radius(p.k.radius.md)
         .fill(bg)
         .hover_fill(p.bg_elevated())
         .border(METRICS.border_w, border)
         .has_popup(HasPopup::Menu)
+        .on_hover_change(move |s: &mut AppState, inside: bool, _tx: &mut Tx| {
+            if inside {
+                s.hovered_media_id = Some(media_id);
+            } else if s.hovered_media_id == Some(media_id) {
+                s.hovered_media_id = None;
+            }
+        })
         .on_press(move |s: &mut AppState, _tx: &mut Tx| {
-            s.selected_media_id = Some(media_id);
+            if s.selected_media_id == Some(media_id) {
+                s.toggle_media_expanded(media_id);
+            } else {
+                s.selected_media_id = Some(media_id);
+            }
         })
         .on_double_press(move |s: &mut AppState| {
             s.selected_media_id = Some(media_id);
@@ -188,7 +257,8 @@ fn media_row(
             let mut menu = PopupMenu::new()
                 .item(PopupItem::new("open", "Open"))
                 .item(PopupItem::new("reveal", REVEAL_LABEL))
-                .item(PopupItem::new("copy-path", "Copy Path"));
+                .item(PopupItem::new("copy-path", "Copy Path"))
+                .item(PopupItem::new("inspector", "Open Transcript / Inspector"));
             if transcript_text.is_some() {
                 menu = menu.item(PopupItem::new("copy-transcript", "Copy Transcript"));
             }
@@ -208,6 +278,7 @@ fn media_row(
                         tx.copy(&path_pick);
                         st.notice = Some("Path copied to clipboard.".to_owned());
                     }
+                    Some("inspector") => st.open_inspector_for_media(media_id),
                     Some("copy-transcript") => {
                         if let Some(tr) = &tr_pick {
                             tx.copy(tr);
@@ -219,20 +290,149 @@ fn media_row(
                 },
             );
         })
+        .child(main_row);
+
+    if expanded {
+        card = card
+            .child(Divider::horizontal().build(p.k))
+            .child(media_details(
+                item,
+                clip_count,
+                tr_for_details.as_deref(),
+                p,
+            ));
+    }
+
+    card
+}
+
+fn media_action_buttons(item: &MediaRecord, expanded: bool, p: Paint) -> El {
+    let media_id = item.id;
+    let open_path = item.file_path.clone();
+    let reveal_path = item.file_path.clone();
+    let copy_path = item.file_path.clone();
+    let chevron = if expanded {
+        &icons::CHEVRON_UP
+    } else {
+        &icons::CHEVRON_DOWN
+    };
+    let expand_help = if expanded {
+        "Collapse details"
+    } else {
+        "Expand details"
+    };
+
+    row()
+        .items_center()
+        .gap(METRICS.gap_xs)
         .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(METRICS.gap_sm)
-                .child(
-                    text(&item.title)
-                        .font(p.card_title())
-                        .color(p.text())
-                        .max_lines(2)
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(badges),
+            IconButton::new(&icons::PLAY)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .help("Open")
+                .on_press(move |s: &mut AppState| s.open_path(open_path.clone()))
+                .build(p.k)
+                .key(format!("media-open-{media_id}")),
         )
-        .child(meta)
+        .child(
+            IconButton::new(&icons::FOLDER)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .help(REVEAL_LABEL)
+                .on_press(move |s: &mut AppState| s.reveal_path(reveal_path.clone()))
+                .build(p.k)
+                .key(format!("media-reveal-{media_id}")),
+        )
+        .child(
+            IconButton::new(&icons::COPY)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .help("Copy Path")
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    tx.copy(&copy_path);
+                    s.notice = Some("Path copied to clipboard.".to_owned());
+                })
+                .build(p.k)
+                .key(format!("media-copy-{media_id}")),
+        )
+        .child(
+            IconButton::new(&icons::TRANSCRIPT)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .help("Open Transcript / Inspector")
+                .on_press(move |s: &mut AppState| s.open_inspector_for_media(media_id))
+                .build(p.k)
+                .key(format!("media-inspector-{media_id}")),
+        )
+        .child(
+            IconButton::new(chevron)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .help(expand_help)
+                .on_press(move |s: &mut AppState| s.toggle_media_expanded(media_id))
+                .build(p.k)
+                .key(format!("media-expand-{media_id}")),
+        )
+        .child(
+            IconButton::new(&icons::TRASH)
+                .variant(IconButtonVariant::GhostDanger)
+                .control_size(ControlSize::Small)
+                .help("Delete from Library")
+                .on_press(move |s: &mut AppState| s.delete_media(media_id))
+                .build(p.k)
+                .key(format!("media-delete-{media_id}")),
+        )
+}
+
+fn media_details(
+    item: &MediaRecord,
+    clip_count: usize,
+    transcript_text: Option<&str>,
+    p: Paint,
+) -> El {
+    let mut details = col()
+        .w_full()
+        .gap(METRICS.gap_xs)
+        .child(detail_kv("URL", &item.url, false, p))
+        .child(detail_kv("Saved to", &item.file_path, true, p));
+
+    if clip_count > 0 {
+        details = details.child(detail_kv("Clips", &clip_count.to_string(), false, p));
+    }
+
+    if let Some(tr) = transcript_text {
+        let snippet = tr.chars().take(180).collect::<String>();
+        details = details.child(detail_kv("Transcript", &snippet, false, p));
+    }
+
+    details
+}
+
+fn detail_kv(label: &str, value: &str, elide_path: bool, p: Paint) -> El {
+    let val = if elide_path {
+        text(value)
+            .font(p.k.ty.mono)
+            .color(p.text())
+            .max_lines(1)
+            .elide_head()
+            .grow(1.0)
+            .min_w(0.0)
+    } else {
+        text(value)
+            .font(p.k.ty.mono)
+            .color(p.text())
+            .wrap()
+            .grow(1.0)
+            .min_w(0.0)
+    };
+    row()
+        .w_full()
+        .gap(METRICS.gap_sm)
+        .child(
+            text(label)
+                .font(p.label())
+                .color(p.muted())
+                .w(METRICS.inspector_label_w),
+        )
+        .child(val)
 }

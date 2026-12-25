@@ -14,8 +14,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rune::{Image, ImageCache};
 use spool_core::validate_media_url;
-use spool_engine::{ToolDoctor, grab_url_full, probe_url_routed};
+use spool_engine::{ToolDoctor, fetch_thumbnail, grab_url_full, probe_url_routed};
 use spool_protocol::{
     ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord, OutputFormat, Preset,
     ProgressEvent, ToolKind, ToolStatus, TranscriptRecord, VideoQuality,
@@ -59,6 +60,7 @@ pub(crate) struct StoreSnapshot {
     pub(crate) transcripts: HashMap<MediaId, TranscriptRecord>,
     pub(crate) clips: HashMap<MediaId, Vec<ClipRecord>>,
     pub(crate) tools: Vec<ToolStatus>,
+    pub(crate) thumbnails: HashMap<String, Image>,
 }
 
 /// Commands dispatched from the UI thread to the background worker.
@@ -202,15 +204,19 @@ fn run_worker(
     };
 
     let doctor = ToolDoctor::standard();
+    let image_cache = ImageCache::new(Arc::new(|| {}));
+    let mut thumb_cache: HashMap<String, Image> = HashMap::new();
 
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
-            BackendCommand::ReloadAll => match load_snapshot(&store) {
-                Ok(snapshot) => drop(evt_tx.send(BackendEvent::Loaded(snapshot))),
-                Err(err) => drop(evt_tx.send(BackendEvent::Error(format!(
-                    "Failed to load library: {err}"
-                )))),
-            },
+            BackendCommand::ReloadAll => {
+                match load_snapshot(&store, &image_cache, &mut thumb_cache) {
+                    Ok(snapshot) => drop(evt_tx.send(BackendEvent::Loaded(snapshot))),
+                    Err(err) => drop(evt_tx.send(BackendEvent::Error(format!(
+                        "Failed to load library: {err}"
+                    )))),
+                }
+            }
             BackendCommand::RefreshTools => {
                 let report = doctor.probe_all();
                 let now = now_ms();
@@ -251,13 +257,16 @@ fn run_worker(
                     },
                     &evt_tx,
                     &cancel_flags,
+                    &image_cache,
+                    &mut thumb_cache,
                 );
             }
             BackendCommand::CancelJob(job_id) => {
                 let now = now_ms();
                 match store.transition_job(job_id, JobState::Cancelled, None, None, None, now) {
                     Ok(_) => {
-                        if let Ok(snapshot) = load_snapshot(&store) {
+                        if let Ok(snapshot) = load_snapshot(&store, &image_cache, &mut thumb_cache)
+                        {
                             drop(evt_tx.send(BackendEvent::Loaded(snapshot)));
                         }
                         drop(evt_tx.send(BackendEvent::Notice("Job cancelled.".to_owned())));
@@ -290,6 +299,8 @@ fn run_worker(
                                 },
                                 &evt_tx,
                                 &cancel_flags,
+                                &image_cache,
+                                &mut thumb_cache,
                             );
                         }
                     }
@@ -305,7 +316,7 @@ fn run_worker(
             }
             BackendCommand::DeleteJob(job_id) => match store.delete_job(job_id) {
                 Ok(deleted) => {
-                    if let Ok(snapshot) = load_snapshot(&store) {
+                    if let Ok(snapshot) = load_snapshot(&store, &image_cache, &mut thumb_cache) {
                         drop(evt_tx.send(BackendEvent::Loaded(snapshot)));
                     }
                     let msg = if deleted {
@@ -321,7 +332,7 @@ fn run_worker(
             },
             BackendCommand::ClearJobs(states) => match store.clear_jobs(&states) {
                 Ok(cleared) => {
-                    if let Ok(snapshot) = load_snapshot(&store) {
+                    if let Ok(snapshot) = load_snapshot(&store, &image_cache, &mut thumb_cache) {
                         drop(evt_tx.send(BackendEvent::Loaded(snapshot)));
                     }
                     let msg = format_cleared_notice(cleared, &states);
@@ -333,7 +344,7 @@ fn run_worker(
             },
             BackendCommand::DeleteMedia(media_id) => match store.delete_media(media_id) {
                 Ok(deleted) => {
-                    if let Ok(snapshot) = load_snapshot(&store) {
+                    if let Ok(snapshot) = load_snapshot(&store, &image_cache, &mut thumb_cache) {
                         drop(evt_tx.send(BackendEvent::Loaded(snapshot)));
                     }
                     let msg = if deleted {
@@ -385,6 +396,10 @@ struct GrabRequest<'a> {
     output_format: Option<OutputFormat>,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker grab handler passes shared store, tool doctor, paths, channels, and thumbnail cache"
+)]
 fn handle_grab(
     store: &SpoolStore,
     doctor: &ToolDoctor,
@@ -392,6 +407,8 @@ fn handle_grab(
     req: GrabRequest<'_>,
     evt_tx: &Sender<BackendEvent>,
     cancel_flags: &Arc<std::sync::Mutex<HashMap<JobId, Arc<AtomicBool>>>>,
+    image_cache: &ImageCache,
+    thumb_cache: &mut HashMap<String, Image>,
 ) {
     let GrabRequest {
         raw_url,
@@ -432,6 +449,10 @@ fn handle_grab(
         media_id: None,
         output_path: None,
         error: None,
+        title: None,
+        uploader: None,
+        duration_seconds: None,
+        thumbnail_path: None,
         created_at_ms: now,
         updated_at_ms: now,
     };
@@ -446,7 +467,7 @@ fn handle_grab(
     }
 
     drop(store.transition_job(job_id, JobState::Probing, None, None, None, now_ms()));
-    if let Ok(snapshot) = load_snapshot(store) {
+    if let Ok(snapshot) = load_snapshot(store, image_cache, thumb_cache) {
         drop(evt_tx.send(BackendEvent::Loaded(snapshot)));
     }
 
@@ -458,6 +479,25 @@ fn handle_grab(
         Some(&cancel_flag),
     )
     .ok();
+
+    let mut thumbnail_path: Option<String> = None;
+    if let Some(ref p) = probe {
+        if let Some(ref thumb_url) = p.thumbnail_url {
+            let thumb_dest = paths.data_dir.join("thumbs").join(format!("{job_id}.img"));
+            if let Ok(saved) = fetch_thumbnail(thumb_url, &thumb_dest) {
+                thumbnail_path = Some(saved.display().to_string());
+            }
+        }
+        let title = Some(p.title.trim()).filter(|t| !t.is_empty());
+        drop(store.update_job_metadata(
+            job_id,
+            title,
+            p.uploader.as_deref(),
+            p.duration_seconds,
+            thumbnail_path.as_deref(),
+            now_ms(),
+        ));
+    }
 
     if cancel_flag.load(Ordering::SeqCst) {
         if let Ok(mut flags) = cancel_flags.lock() {
@@ -471,13 +511,16 @@ fn handle_grab(
             Some("Cancelled while probing"),
             now_ms(),
         ));
-        if let Ok(snapshot) = load_snapshot(store) {
+        if let Ok(snapshot) = load_snapshot(store, image_cache, thumb_cache) {
             drop(evt_tx.send(BackendEvent::Loaded(snapshot)));
         }
         return;
     }
 
     drop(store.transition_job(job_id, JobState::Downloading, None, None, None, now_ms()));
+    if let Ok(snapshot) = load_snapshot(store, image_cache, thumb_cache) {
+        drop(evt_tx.send(BackendEvent::Loaded(snapshot)));
+    }
     let progress_tx = evt_tx.clone();
     let result = grab_url_full(
         &yt_dlp,
@@ -533,6 +576,7 @@ fn handle_grab(
                     file_path: path_str,
                     codec: None,
                     size_bytes,
+                    thumbnail_path,
                     created_at_ms: now_ms(),
                 };
                 match store.insert_media(&media_record) {
@@ -569,7 +613,7 @@ fn handle_grab(
         }
     }
 
-    if let Ok(snapshot) = load_snapshot(store) {
+    if let Ok(snapshot) = load_snapshot(store, image_cache, thumb_cache) {
         drop(evt_tx.send(BackendEvent::Loaded(snapshot)));
     }
 }
@@ -612,7 +656,11 @@ fn open_or_reveal_path(path: &str, reveal: bool, evt_tx: &Sender<BackendEvent>) 
     }
 }
 
-fn load_snapshot(store: &SpoolStore) -> Result<StoreSnapshot, spool_store::StoreError> {
+fn load_snapshot(
+    store: &SpoolStore,
+    image_cache: &ImageCache,
+    thumb_cache: &mut HashMap<String, Image>,
+) -> Result<StoreSnapshot, spool_store::StoreError> {
     let jobs = store.list_jobs(None, MAX_LIST_ROWS)?;
     let media = store.list_media(MAX_LIST_ROWS)?;
     let mut transcripts = HashMap::new();
@@ -627,12 +675,35 @@ fn load_snapshot(store: &SpoolStore) -> Result<StoreSnapshot, spool_store::Store
         }
     }
     let tools = store.list_tool_statuses()?;
+
+    let mut active_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for path in jobs
+        .iter()
+        .filter_map(|j| j.thumbnail_path.as_deref())
+        .chain(media.iter().filter_map(|m| m.thumbnail_path.as_deref()))
+    {
+        if !active_paths.insert(path.to_owned()) {
+            continue;
+        }
+        if thumb_cache.contains_key(path) {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(path)
+            && !bytes.is_empty()
+        {
+            let img = image_cache.load(Arc::<[u8]>::from(bytes));
+            thumb_cache.insert(path.to_owned(), img);
+        }
+    }
+    thumb_cache.retain(|path, _| active_paths.contains(path));
+
     Ok(StoreSnapshot {
         jobs,
         media,
         transcripts,
         clips,
         tools,
+        thumbnails: thumb_cache.clone(),
     })
 }
 

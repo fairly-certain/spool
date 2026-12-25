@@ -9,7 +9,8 @@ mod tools;
 mod topbar;
 
 use rune::{
-    ColorScheme, Cx, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, icon, row, text,
+    ColorScheme, Cx, El, Image, Key, KeyEvent, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, icon,
+    row, text,
 };
 use rune_kit::Divider;
 
@@ -235,6 +236,34 @@ pub(crate) fn selection_bar(active: bool, p: Paint) -> El {
         .h(METRICS.accent_bar_h)
         .radius(METRICS.radius_bar);
     if active { bar.fill(p.accent()) } else { bar }
+}
+
+/// Rounded 16:9 thumbnail preview box, falling back to a subtle film icon placeholder.
+#[must_use]
+pub(crate) fn thumbnail_box(image: Option<&Image>, p: Paint) -> El {
+    let frame = el()
+        .w(METRICS.thumb_w)
+        .h(METRICS.thumb_h)
+        .shrink_by(0.0)
+        .radius(p.k.radius.sm)
+        .clip_rounded(p.k.radius.sm)
+        .fill(p.bg_base())
+        .border(METRICS.border_w, p.border());
+
+    if let Some(img) = image {
+        frame.pixels_fit(img.pixels(), SurfaceFit::Fill)
+    } else {
+        row()
+            .w(METRICS.thumb_w)
+            .h(METRICS.thumb_h)
+            .shrink_by(0.0)
+            .radius(p.k.radius.sm)
+            .fill(p.bg_base())
+            .border(METRICS.border_w, p.border())
+            .items_center()
+            .justify_center()
+            .child(icon(&icons::FILM, METRICS.icon_sm).color(p.muted()))
+    }
 }
 
 /// Compact bordered semantic status pill matching `somewhere-desktop`.

@@ -909,6 +909,7 @@ mod tests {
                 file_path: "/tmp/rust.mp4".to_owned(),
                 codec: Some("h264".to_owned()),
                 size_bytes: 1024,
+                thumbnail_path: None,
                 created_at_ms: 1_700_000_000_000,
             })
             .unwrap();
@@ -966,6 +967,10 @@ mod tests {
                 media_id: None,
                 output_path: None,
                 error: None,
+                title: None,
+                uploader: None,
+                duration_seconds: None,
+                thumbnail_path: None,
                 created_at_ms: 1_700_000_000_000,
                 updated_at_ms: 1_700_000_000_000,
             })
@@ -1040,6 +1045,10 @@ mod tests {
                 media_id: None,
                 output_path: None,
                 error: None,
+                title: None,
+                uploader: None,
+                duration_seconds: None,
+                thumbnail_path: None,
                 created_at_ms: 1_700_000_000_001,
                 updated_at_ms: 1_700_000_000_001,
             })

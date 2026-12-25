@@ -2,12 +2,56 @@
 //!
 //! Fixture constructors perform zero disk, network, or thread I/O.
 
+use std::sync::Arc;
+
+use rune::{Image, ImageCache};
 use spool_protocol::{
     ClipId, ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord, Preset, ProgressEvent,
     ToolKind, ToolStatus, TranscriptRecord, TranscriptSegment,
 };
 
 use crate::state::{AppState, Section};
+
+fn synthetic_thumb(
+    cache: &ImageCache,
+    top_left: [f32; 3],
+    bottom_right: [f32; 3],
+    accent: [f32; 3],
+) -> Image {
+    let (w, h) = (192u32, 108u32);
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        let fy = y as f32 / h as f32;
+        for x in 0..w {
+            let fx = x as f32 / w as f32;
+            let t = (fx * 0.65 + fy * 0.35).clamp(0.0, 1.0);
+            let mut r = top_left[0] * (1.0 - t) + bottom_right[0] * t;
+            let mut g = top_left[1] * (1.0 - t) + bottom_right[1] * t;
+            let mut b = top_left[2] * (1.0 - t) + bottom_right[2] * t;
+
+            // Subtle cinema bar / horizon motif so thumbnails look crisp and distinct.
+            let dx = fx - 0.5;
+            let dy = fy - 0.5;
+            let ring = (dx * dx * 2.2 + dy * dy * 4.0).sqrt();
+            if (0.28..0.33).contains(&ring) {
+                r = r * 0.35 + accent[0] * 0.65;
+                g = g * 0.35 + accent[1] * 0.65;
+                b = b * 0.35 + accent[2] * 0.65;
+            } else if fy > 0.78 && fx > 0.08 && fx < 0.52 {
+                r = r * 0.45 + accent[0] * 0.55;
+                g = g * 0.45 + accent[1] * 0.55;
+                b = b * 0.45 + accent[2] * 0.55;
+            }
+
+            let idx = ((y * w + x) * 4) as usize;
+            rgba[idx] = r.clamp(0.0, 255.0) as u8;
+            rgba[idx + 1] = g.clamp(0.0, 255.0) as u8;
+            rgba[idx + 2] = b.clamp(0.0, 255.0) as u8;
+            rgba[idx + 3] = 255;
+        }
+    }
+    cache.rgba(w, h, Arc::<[u8]>::from(rgba))
+}
 
 fn healthy_tools() -> Vec<ToolStatus> {
     vec![
@@ -61,6 +105,28 @@ pub(crate) fn scene_queue_active() -> AppState {
     let queued_id = JobId::new();
     let completed_id = JobId::new();
 
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let thumb_downloading = "fixture://thumb/downloading.img";
+    let thumb_completed = "fixture://thumb/completed.img";
+    state.thumbnails.insert(
+        thumb_downloading.to_owned(),
+        synthetic_thumb(
+            &cache,
+            [28.0, 38.0, 62.0],
+            [18.0, 20.0, 34.0],
+            [232.0, 165.0, 64.0],
+        ),
+    );
+    state.thumbnails.insert(
+        thumb_completed.to_owned(),
+        synthetic_thumb(
+            &cache,
+            [34.0, 64.0, 58.0],
+            [20.0, 32.0, 42.0],
+            [122.0, 206.0, 164.0],
+        ),
+    );
+
     state.jobs = vec![
         JobRecord {
             id: downloading_id,
@@ -71,6 +137,10 @@ pub(crate) fn scene_queue_active() -> AppState {
             media_id: None,
             output_path: None,
             error: None,
+            title: Some("Designing Local-First Media Pipelines in Rust".to_owned()),
+            uploader: Some("Fairly Certain".to_owned()),
+            duration_seconds: Some(845),
+            thumbnail_path: Some(thumb_downloading.to_owned()),
             created_at_ms: 1_766_698_000_000,
             updated_at_ms: 1_766_698_042_000,
         },
@@ -83,6 +153,10 @@ pub(crate) fn scene_queue_active() -> AppState {
             media_id: None,
             output_path: None,
             error: None,
+            title: Some("Field Recording: Atlantic Wind & Harbour Bells".to_owned()),
+            uploader: Some("Audio Archive".to_owned()),
+            duration_seconds: Some(412),
+            thumbnail_path: None,
             created_at_ms: 1_766_698_030_000,
             updated_at_ms: 1_766_698_030_000,
         },
@@ -95,6 +169,10 @@ pub(crate) fn scene_queue_active() -> AppState {
             media_id: None,
             output_path: Some("/Users/micheal/Movies/Spool/Me at the zoo.mp4".to_owned()),
             error: None,
+            title: Some("Me at the zoo".to_owned()),
+            uploader: Some("jawed".to_owned()),
+            duration_seconds: Some(19),
+            thumbnail_path: Some(thumb_completed.to_owned()),
             created_at_ms: 1_766_697_500_000,
             updated_at_ms: 1_766_697_540_000,
         },
@@ -115,6 +193,8 @@ pub(crate) fn scene_queue_active() -> AppState {
     );
 
     state.selected_job_id = Some(downloading_id);
+    state.expanded_job_id = Some(downloading_id);
+    state.inspector_open = false;
     state
 }
 
@@ -129,6 +209,38 @@ pub(crate) fn scene_library_transcript() -> AppState {
     let second_id = MediaId::new();
     let third_id = MediaId::new();
 
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let thumb_1 = "fixture://thumb/media-1.img";
+    let thumb_2 = "fixture://thumb/media-2.img";
+    let thumb_3 = "fixture://thumb/media-3.img";
+    state.thumbnails.insert(
+        thumb_1.to_owned(),
+        synthetic_thumb(
+            &cache,
+            [28.0, 52.0, 88.0],
+            [18.0, 26.0, 44.0],
+            [238.0, 174.0, 68.0],
+        ),
+    );
+    state.thumbnails.insert(
+        thumb_2.to_owned(),
+        synthetic_thumb(
+            &cache,
+            [56.0, 44.0, 32.0],
+            [26.0, 22.0, 28.0],
+            [116.0, 198.0, 184.0],
+        ),
+    );
+    state.thumbnails.insert(
+        thumb_3.to_owned(),
+        synthetic_thumb(
+            &cache,
+            [42.0, 36.0, 68.0],
+            [22.0, 42.0, 56.0],
+            [220.0, 148.0, 112.0],
+        ),
+    );
+
     state.media = vec![
         MediaRecord {
             id: first_id,
@@ -139,6 +251,7 @@ pub(crate) fn scene_library_transcript() -> AppState {
             file_path: "/Users/micheal/Movies/Spool/local-first-rust.mp4".to_owned(),
             codec: Some("av01".to_owned()),
             size_bytes: 184_549_376,
+            thumbnail_path: Some(thumb_1.to_owned()),
             created_at_ms: 1_766_690_000_000,
         },
         MediaRecord {
@@ -150,6 +263,7 @@ pub(crate) fn scene_library_transcript() -> AppState {
             file_path: "/Users/micheal/Movies/Spool/sqlite-fts5.mp4".to_owned(),
             codec: Some("h264".to_owned()),
             size_bytes: 112_197_632,
+            thumbnail_path: Some(thumb_2.to_owned()),
             created_at_ms: 1_766_680_000_000,
         },
         MediaRecord {
@@ -161,6 +275,7 @@ pub(crate) fn scene_library_transcript() -> AppState {
             file_path: "/Users/micheal/Movies/Spool/rune-layout.mp4".to_owned(),
             codec: Some("vp9".to_owned()),
             size_bytes: 79_691_776,
+            thumbnail_path: Some(thumb_3.to_owned()),
             created_at_ms: 1_766_670_000_000,
         },
     ];
@@ -230,6 +345,7 @@ pub(crate) fn scene_library_transcript() -> AppState {
     );
 
     state.selected_media_id = Some(first_id);
+    state.inspector_open = true;
     state
 }
 

@@ -326,6 +326,10 @@ impl SpoolOps {
             media_id: None,
             output_path: None,
             error: None,
+            title: None,
+            uploader: None,
+            duration_seconds: None,
+            thumbnail_path: None,
             created_at_ms: created_at,
             updated_at_ms: created_at,
         };
@@ -388,6 +392,27 @@ impl SpoolOps {
             }
         };
 
+        let thumbnail_path = probe.thumbnail_url.as_deref().and_then(|thumb_url| {
+            let dest = self
+                .paths
+                .data_dir
+                .join("thumbs")
+                .join(format!("{job_id}.img"));
+            spool_engine::fetch_thumbnail(thumb_url, &dest)
+                .ok()
+                .map(|p| p.display().to_string())
+        });
+        if let Err(err) = self.store.update_job_metadata(
+            job_id,
+            Some(&probe.title),
+            probe.uploader.as_deref(),
+            probe.duration_seconds,
+            thumbnail_path.as_deref(),
+            now_ms(),
+        ) {
+            eprintln!("spool: failed to update job metadata for {job_id}: {err}");
+        }
+
         let _ =
             self.store
                 .transition_job(job_id, JobState::Downloading, None, None, None, now_ms())?;
@@ -432,6 +457,7 @@ impl SpoolOps {
                 file_path: path_str.clone(),
                 codec: None,
                 size_bytes,
+                thumbnail_path,
                 created_at_ms: now_ms(),
             };
             self.store.insert_media(&media_record)?;

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use rune::{ColorScheme, TextEdit};
+use rune::{ColorScheme, Image, TextEdit};
 use spool_protocol::{
     ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord, OutputFormat, Preset,
     ProgressEvent, ToolStatus, TranscriptRecord, VideoQuality,
@@ -87,8 +87,13 @@ pub(crate) struct AppState {
     pub(crate) clips: HashMap<MediaId, Vec<ClipRecord>>,
     pub(crate) tools: Vec<ToolStatus>,
     pub(crate) progress: HashMap<JobId, ProgressEvent>,
+    pub(crate) thumbnails: HashMap<String, Image>,
     pub(crate) selected_job_id: Option<JobId>,
     pub(crate) selected_media_id: Option<MediaId>,
+    pub(crate) hovered_job_id: Option<JobId>,
+    pub(crate) hovered_media_id: Option<MediaId>,
+    pub(crate) expanded_job_id: Option<JobId>,
+    pub(crate) expanded_media_id: Option<MediaId>,
     pub(crate) appearance: ColorScheme,
     pub(crate) notice: Option<String>,
     pub(crate) error: Option<String>,
@@ -105,7 +110,7 @@ impl Default for AppState {
             selected_format: OutputFormat::Mp4,
             quality_select_open: false,
             format_select_open: false,
-            inspector_open: true,
+            inspector_open: false,
             search_query: TextEdit::default(),
             jobs: Vec::new(),
             media: Vec::new(),
@@ -113,8 +118,13 @@ impl Default for AppState {
             clips: HashMap::new(),
             tools: Vec::new(),
             progress: HashMap::new(),
+            thumbnails: HashMap::new(),
             selected_job_id: None,
             selected_media_id: None,
+            hovered_job_id: None,
+            hovered_media_id: None,
+            expanded_job_id: None,
+            expanded_media_id: None,
             appearance: ColorScheme::System,
             notice: None,
             error: None,
@@ -151,6 +161,7 @@ impl AppState {
                     self.media = snapshot.media;
                     self.transcripts = snapshot.transcripts;
                     self.clips = snapshot.clips;
+                    self.thumbnails = snapshot.thumbnails;
                     if !snapshot.tools.is_empty() {
                         self.tools = snapshot.tools;
                     }
@@ -188,6 +199,8 @@ impl AppState {
     pub(crate) fn set_section(&mut self, section: Section) {
         self.section = section;
         self.notice = None;
+        self.hovered_job_id = None;
+        self.hovered_media_id = None;
         self.close_selects();
         self.ensure_selection();
     }
@@ -201,6 +214,36 @@ impl AppState {
     /// Toggles the right inspector pane visibility.
     pub(crate) fn toggle_inspector(&mut self) {
         self.inspector_open = !self.inspector_open;
+    }
+
+    /// Toggles inline expansion for a job card.
+    pub(crate) fn toggle_job_expanded(&mut self, job_id: JobId) {
+        if self.expanded_job_id == Some(job_id) {
+            self.expanded_job_id = None;
+        } else {
+            self.expanded_job_id = Some(job_id);
+        }
+    }
+
+    /// Toggles inline expansion for a media card.
+    pub(crate) fn toggle_media_expanded(&mut self, media_id: MediaId) {
+        if self.expanded_media_id == Some(media_id) {
+            self.expanded_media_id = None;
+        } else {
+            self.expanded_media_id = Some(media_id);
+        }
+    }
+
+    /// Selects a media item and opens the right inspector pane.
+    pub(crate) fn open_inspector_for_media(&mut self, media_id: MediaId) {
+        self.selected_media_id = Some(media_id);
+        self.inspector_open = true;
+    }
+
+    /// Looks up a pre-decoded thumbnail image by path.
+    #[must_use]
+    pub(crate) fn thumbnail(&self, path: Option<&str>) -> Option<&Image> {
+        path.and_then(|p| self.thumbnails.get(p))
     }
 
     /// Sets the selected quality from index, pairs audio/video formats, and syncs `selected_preset`.

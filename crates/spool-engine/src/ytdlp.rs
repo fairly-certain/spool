@@ -21,6 +21,8 @@ use crate::process::{
 const PROGRESS_PREFIX: &str = "spool-progress:";
 const SUBTITLE_TIMEOUT: Duration = Duration::from_secs(120);
 const PLAYLIST_TIMEOUT: Duration = Duration::from_secs(120);
+const THUMBNAIL_TIMEOUT: Duration = Duration::from_secs(20);
+const THUMBNAIL_MAX_BYTES: &str = "5242880";
 
 /// Subtitle payload returned by [`fetch_subtitles`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -850,6 +852,68 @@ pub fn fetch_subtitles_with_js_runtime(
     })
 }
 
+/// Downloads a thumbnail image over HTTP(S) to `dest_path` using an atomic sibling rename.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(thumb-cache): atomic thumbnail cache write"
+)]
+pub fn fetch_thumbnail(thumbnail_url: &str, dest_path: &Path) -> Result<PathBuf, EngineError> {
+    let url = spool_core::validate_media_url(thumbnail_url)?;
+
+    if let Some(parent) = dest_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|err| EngineError::Io {
+            context: format!("creating thumbnail directory '{}'", parent.display()),
+            detail: err.to_string(),
+        })?;
+    }
+
+    let tmp_name = match dest_path.file_name().and_then(std::ffi::OsStr::to_str) {
+        Some(name) => format!("{name}.tmp.{}", std::process::id()),
+        None => format!("thumb.tmp.{}", std::process::id()),
+    };
+    let tmp_path = dest_path.with_file_name(tmp_name);
+
+    let spec = CommandSpec {
+        program: PathBuf::from("curl"),
+        args: vec![
+            "-fsSL".to_owned(),
+            "--max-time".to_owned(),
+            "15".to_owned(),
+            "--max-filesize".to_owned(),
+            THUMBNAIL_MAX_BYTES.to_owned(),
+            "-o".to_owned(),
+            tmp_path.display().to_string(),
+            "--".to_owned(),
+            url.as_str().to_owned(),
+        ],
+        cwd: None,
+        timeout: THUMBNAIL_TIMEOUT,
+        max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
+        max_stderr_bytes: DEFAULT_MAX_STDERR_BYTES,
+    };
+
+    if let Err(err) = run_command(&spec, None) {
+        drop(std::fs::remove_file(&tmp_path));
+        return Err(err);
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, dest_path) {
+        drop(std::fs::remove_file(&tmp_path));
+        return Err(EngineError::Io {
+            context: format!(
+                "moving thumbnail '{}' to '{}'",
+                tmp_path.display(),
+                dest_path.display()
+            ),
+            detail: err.to_string(),
+        });
+    }
+
+    Ok(dest_path.to_path_buf())
+}
+
 fn find_subtitle_file(work_dir: &Path) -> Result<Option<PathBuf>, EngineError> {
     let entries = std::fs::read_dir(work_dir).map_err(|err| EngineError::Io {
         context: format!("reading subtitle directory '{}'", work_dir.display()),
@@ -1327,5 +1391,14 @@ not json at all
         let len = args.len();
         assert_eq!(args[len - 2], "--");
         assert_eq!(args[len - 1], url.as_str());
+    }
+
+    #[test]
+    fn fetch_thumbnail_rejects_non_http_urls() {
+        let dir = TempDir::new().unwrap();
+        let dest = dir.path().join("thumb.img");
+        let err =
+            fetch_thumbnail("file:///etc/passwd", &dest).expect_err("file:// URL must be rejected");
+        assert!(matches!(err, EngineError::InvalidUrl(_)));
     }
 }

@@ -470,6 +470,14 @@ pub struct JobRecord {
     pub media_id: Option<MediaId>,
     pub output_path: Option<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub uploader: Option<String>,
+    #[serde(default)]
+    pub duration_seconds: Option<u64>,
+    #[serde(default)]
+    pub thumbnail_path: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -485,6 +493,8 @@ pub struct MediaRecord {
     pub file_path: String,
     pub codec: Option<String>,
     pub size_bytes: u64,
+    #[serde(default)]
+    pub thumbnail_path: Option<String>,
     pub created_at_ms: i64,
 }
 
@@ -785,6 +795,10 @@ mod tests {
             media_id: Some(media_id),
             output_path: Some("/tmp/example.mp4".to_owned()),
             error: None,
+            title: Some("Example Video".to_owned()),
+            uploader: Some("Channel".to_owned()),
+            duration_seconds: Some(180),
+            thumbnail_path: Some("/tmp/thumbs/1.img".to_owned()),
             created_at_ms: 1_700_000_000_000,
             updated_at_ms: 1_700_000_010_000,
         };
@@ -804,6 +818,7 @@ mod tests {
             file_path: "/tmp/example.mp4".to_owned(),
             codec: Some("h264".to_owned()),
             size_bytes: 2_048,
+            thumbnail_path: Some("/tmp/thumbs/1.img".to_owned()),
             created_at_ms: 1_700_000_010_000,
         };
         assert_eq!(

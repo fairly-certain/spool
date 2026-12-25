@@ -1,12 +1,12 @@
-//! Queue list pane showing jobs, progress bars, speed/ETA, provenance pills, and context menus.
+//! Queue list pane showing pseudo-row cards with thumbnails, progress, hover actions, and inline details.
 
-use rune::{El, HasPopup, PopupItem, PopupMenu, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant};
+use rune::{El, HasPopup, Image, PopupItem, PopupMenu, Tx, col, el, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Divider, IconButton, IconButtonVariant};
 use spool_protocol::{JobRecord, JobState, ProgressEvent};
 
 use crate::state::{AppState, Section, is_active_job};
 use crate::theme::{METRICS, Paint};
-use crate::ui::{format_speed, pill, scroll_pane, status_pill};
+use crate::ui::{format_duration, format_speed, icons, scroll_pane, status_pill, thumbnail_box};
 
 const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
     "Reveal in Finder"
@@ -95,8 +95,13 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
     } else {
         for job in jobs {
             let selected = state.selected_job_id == Some(job.id);
+            let hovered = state.hovered_job_id == Some(job.id);
+            let expanded = state.expanded_job_id == Some(job.id);
             let progress = state.progress.get(&job.id);
-            rows = rows.child(job_row(job, progress, selected, p));
+            let thumb = state.thumbnail(job.thumbnail_path.as_deref());
+            rows = rows.child(job_row(
+                job, progress, thumb, selected, hovered, expanded, p,
+            ));
         }
     }
 
@@ -110,8 +115,17 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .child(scroll_pane("queue-scroll-area", "queue-scroll", rows, p))
 }
 
-fn job_row(job: &JobRecord, progress: Option<&ProgressEvent>, selected: bool, p: Paint) -> El {
+fn job_row(
+    job: &JobRecord,
+    progress: Option<&ProgressEvent>,
+    thumb: Option<&Image>,
+    selected: bool,
+    hovered: bool,
+    expanded: bool,
+    p: Paint,
+) -> El {
     let job_id = job.id;
+    let show_actions = hovered || selected || expanded;
     let bg = if selected {
         p.bg_elevated()
     } else {
@@ -129,6 +143,107 @@ fn job_row(job: &JobRecord, progress: Option<&ProgressEvent>, selected: bool, p:
         None => "you".to_owned(),
     };
 
+    let primary_title = job
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or(&job.url);
+
+    let mut meta_parts = Vec::new();
+    if let Some(uploader) = job.uploader.as_deref().filter(|u| !u.trim().is_empty()) {
+        meta_parts.push(uploader.to_owned());
+    }
+    if let Some(duration) = job.duration_seconds {
+        meta_parts.push(format_duration(duration));
+    }
+    meta_parts.push(job.preset.as_str().to_owned());
+    meta_parts.push(provenance.clone());
+    let meta_line = meta_parts.join(" · ");
+
+    let mut middle = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(METRICS.gap_xs)
+        .child(
+            text(primary_title)
+                .font(p.card_title())
+                .color(p.text())
+                .max_lines(1)
+                .elide_middle()
+                .w_full(),
+        )
+        .child(
+            text(meta_line)
+                .font(p.k.ty.small)
+                .color(p.muted())
+                .max_lines(1)
+                .truncate_fade()
+                .w_full(),
+        );
+
+    if let Some(ev) = progress {
+        let ratio = Paint::progress_ratio(ev.percent);
+        let pct_label = ev
+            .percent
+            .map_or_else(|| "—".to_owned(), |pct| format!("{pct}%"));
+        let mut stats = vec![pct_label];
+        if let Some(speed) = ev.speed_bytes_per_sec {
+            stats.push(format_speed(speed));
+        }
+        if let Some(eta) = ev.eta_seconds {
+            stats.push(format!("ETA {eta}s"));
+        }
+        if let Some(msg) = &ev.message {
+            stats.push(msg.clone());
+        }
+
+        let bar = row()
+            .w_full()
+            .h(METRICS.progress_h)
+            .radius(METRICS.radius_pill)
+            .fill(p.bg_base())
+            .child(
+                el().grow(ratio)
+                    .h(METRICS.progress_h)
+                    .radius(METRICS.radius_pill)
+                    .fill(p.accent()),
+            )
+            .child(el().grow(1.0 - ratio).h(METRICS.progress_h));
+
+        middle = middle.child(bar).child(
+            text(stats.join(" · "))
+                .font(p.k.ty.small)
+                .color(p.muted())
+                .max_lines(1)
+                .truncate_fade()
+                .w_full(),
+        );
+    } else if !expanded && let Some(err) = &job.error {
+        middle = middle.child(
+            text(err)
+                .font(p.k.ty.small)
+                .color(p.danger_colors().fg)
+                .max_lines(1)
+                .truncate_fade()
+                .w_full(),
+        );
+    }
+
+    let mut right = row().shrink_by(0.0).items_center().gap(METRICS.gap_xs);
+    if show_actions {
+        right = right.child(job_action_buttons(job, expanded, p));
+    }
+    right = right.child(status_pill(job.state.as_str(), state_colors, p));
+
+    let main_row = row()
+        .w_full()
+        .items_center()
+        .gap(METRICS.gap_md)
+        .child(thumbnail_box(thumb, p))
+        .child(middle)
+        .child(right);
+
     let url_for_menu = job.url.clone();
     let output_for_menu = job.output_path.clone();
     let output_for_dbl = job.output_path.clone();
@@ -139,14 +254,25 @@ fn job_row(job: &JobRecord, progress: Option<&ProgressEvent>, selected: bool, p:
         .w_full()
         .min_h(METRICS.row_h)
         .padding(METRICS.pad_card)
-        .gap(METRICS.gap_xs)
+        .gap(METRICS.gap_sm)
         .radius(p.k.radius.md)
         .fill(bg)
         .hover_fill(p.bg_elevated())
         .border(METRICS.border_w, border)
         .has_popup(HasPopup::Menu)
+        .on_hover_change(move |s: &mut AppState, inside: bool, _tx: &mut Tx| {
+            if inside {
+                s.hovered_job_id = Some(job_id);
+            } else if s.hovered_job_id == Some(job_id) {
+                s.hovered_job_id = None;
+            }
+        })
         .on_press(move |s: &mut AppState, _tx: &mut Tx| {
-            s.selected_job_id = Some(job_id);
+            if s.selected_job_id == Some(job_id) {
+                s.toggle_job_expanded(job_id);
+            } else {
+                s.selected_job_id = Some(job_id);
+            }
         })
         .on_double_press(move |s: &mut AppState| {
             s.selected_job_id = Some(job_id);
@@ -166,6 +292,7 @@ fn job_row(job: &JobRecord, progress: Option<&ProgressEvent>, selected: bool, p:
             if output_for_menu.is_some() {
                 menu = menu.item(PopupItem::new("copy-path", "Copy Path"));
             }
+            menu = menu.item(PopupItem::new("inspect", "Open Inspector"));
             if is_active_job(job_state) {
                 menu = menu.separator().item(PopupItem::new("cancel", "Cancel"));
             } else if job_state.is_terminal() {
@@ -202,6 +329,10 @@ fn job_row(job: &JobRecord, progress: Option<&ProgressEvent>, selected: bool, p:
                             st.notice = Some("Path copied to clipboard.".to_owned());
                         }
                     }
+                    Some("inspect") => {
+                        st.selected_job_id = Some(job_id);
+                        st.inspector_open = true;
+                    }
                     Some("cancel") => st.cancel_job(job_id),
                     Some("retry") => st.retry_job(job_id),
                     Some("remove") => st.delete_job(job_id),
@@ -209,83 +340,197 @@ fn job_row(job: &JobRecord, progress: Option<&ProgressEvent>, selected: bool, p:
                 },
             );
         })
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(METRICS.gap_sm)
-                .child(
-                    text(&job.url)
-                        .font(p.card_title())
-                        .color(p.text())
-                        .max_lines(1)
-                        .elide_middle()
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(pill(job.preset.as_str(), p.bg_base(), p.muted(), p))
-                .child(pill(&provenance, p.bg_base(), p.text(), p))
-                .child(status_pill(job.state.as_str(), state_colors, p)),
-        );
+        .child(main_row);
 
-    if let Some(ev) = progress {
-        let ratio = Paint::progress_ratio(ev.percent);
-        let pct_label = ev
-            .percent
-            .map_or_else(|| "—".to_owned(), |pct| format!("{pct}%"));
-        let speed_label = ev
-            .speed_bytes_per_sec
-            .map_or_else(String::new, format_speed);
-        let eta_label = ev
-            .eta_seconds
-            .map_or_else(String::new, |eta| format!("ETA {eta}s"));
-
-        let mut meta = row()
-            .w_full()
-            .items_center()
-            .gap(METRICS.gap_md)
-            .child(text(pct_label).font(p.k.ty.small_medium).color(p.text()));
-        if !speed_label.is_empty() {
-            meta = meta.child(text(speed_label).font(p.k.ty.small).color(p.muted()));
-        }
-        if !eta_label.is_empty() {
-            meta = meta.child(text(eta_label).font(p.k.ty.small).color(p.muted()));
-        }
-        if let Some(msg) = &ev.message {
-            meta = meta.child(
-                text(msg)
-                    .font(p.k.ty.small)
-                    .color(p.muted())
-                    .max_lines(1)
-                    .truncate_fade()
-                    .grow(1.0)
-                    .min_w(0.0),
-            );
-        }
-
-        let bar = row()
-            .w_full()
-            .h(METRICS.progress_h)
-            .radius(METRICS.radius_pill)
-            .fill(p.bg_base())
-            .child(
-                el().grow(ratio)
-                    .h(METRICS.progress_h)
-                    .radius(METRICS.radius_pill)
-                    .fill(p.accent()),
-            )
-            .child(el().grow(1.0 - ratio).h(METRICS.progress_h));
-
-        card = card.child(bar).child(meta);
-    } else if let Some(err) = &job.error {
-        card = card.child(
-            text(err)
-                .font(p.k.ty.small)
-                .color(p.danger_colors().fg)
-                .wrap()
-                .w_full(),
-        );
+    if expanded {
+        card = card
+            .child(Divider::horizontal().build(p.k))
+            .child(job_details(job, &provenance, p));
     }
 
     card
+}
+
+fn job_action_buttons(job: &JobRecord, expanded: bool, p: Paint) -> El {
+    let job_id = job.id;
+    let chevron = if expanded {
+        &icons::CHEVRON_UP
+    } else {
+        &icons::CHEVRON_DOWN
+    };
+    let expand_help = if expanded {
+        "Collapse details"
+    } else {
+        "Expand details"
+    };
+
+    let mut bar = row().items_center().gap(METRICS.gap_xs);
+
+    if job.state == JobState::Completed {
+        if let Some(output) = job.output_path.clone() {
+            let open_path = output.clone();
+            let reveal_path = output.clone();
+            let copy_path = output;
+            bar = bar
+                .child(
+                    IconButton::new(&icons::PLAY)
+                        .variant(IconButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .help("Open")
+                        .on_press(move |s: &mut AppState| s.open_path(open_path.clone()))
+                        .build(p.k)
+                        .key(format!("job-open-{job_id}")),
+                )
+                .child(
+                    IconButton::new(&icons::FOLDER)
+                        .variant(IconButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .help(REVEAL_LABEL)
+                        .on_press(move |s: &mut AppState| s.reveal_path(reveal_path.clone()))
+                        .build(p.k)
+                        .key(format!("job-reveal-{job_id}")),
+                )
+                .child(
+                    IconButton::new(&icons::COPY)
+                        .variant(IconButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .help("Copy Path")
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            tx.copy(&copy_path);
+                            s.notice = Some("Path copied to clipboard.".to_owned());
+                        })
+                        .build(p.k)
+                        .key(format!("job-copy-{job_id}")),
+                );
+        }
+        bar = bar
+            .child(
+                IconButton::new(chevron)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .help(expand_help)
+                    .on_press(move |s: &mut AppState| s.toggle_job_expanded(job_id))
+                    .build(p.k)
+                    .key(format!("job-expand-{job_id}")),
+            )
+            .child(
+                IconButton::new(&icons::TRASH)
+                    .variant(IconButtonVariant::GhostDanger)
+                    .control_size(ControlSize::Small)
+                    .help("Remove from Queue")
+                    .on_press(move |s: &mut AppState| s.delete_job(job_id))
+                    .build(p.k)
+                    .key(format!("job-remove-{job_id}")),
+            );
+    } else if is_active_job(job.state) {
+        bar = bar
+            .child(
+                IconButton::new(chevron)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .help(expand_help)
+                    .on_press(move |s: &mut AppState| s.toggle_job_expanded(job_id))
+                    .build(p.k)
+                    .key(format!("job-expand-{job_id}")),
+            )
+            .child(
+                IconButton::new(&icons::CLOSE)
+                    .variant(IconButtonVariant::GhostDanger)
+                    .control_size(ControlSize::Small)
+                    .help("Cancel")
+                    .on_press(move |s: &mut AppState| s.cancel_job(job_id))
+                    .build(p.k)
+                    .key(format!("job-cancel-{job_id}")),
+            );
+    } else {
+        bar = bar
+            .child(
+                IconButton::new(&icons::REFRESH)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .help("Retry")
+                    .on_press(move |s: &mut AppState| s.retry_job(job_id))
+                    .build(p.k)
+                    .key(format!("job-retry-{job_id}")),
+            )
+            .child(
+                IconButton::new(chevron)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .help(expand_help)
+                    .on_press(move |s: &mut AppState| s.toggle_job_expanded(job_id))
+                    .build(p.k)
+                    .key(format!("job-expand-{job_id}")),
+            )
+            .child(
+                IconButton::new(&icons::TRASH)
+                    .variant(IconButtonVariant::GhostDanger)
+                    .control_size(ControlSize::Small)
+                    .help("Remove from Queue")
+                    .on_press(move |s: &mut AppState| s.delete_job(job_id))
+                    .build(p.k)
+                    .key(format!("job-remove-{job_id}")),
+            );
+    }
+
+    bar
+}
+
+fn job_details(job: &JobRecord, provenance: &str, p: Paint) -> El {
+    let mut details = col()
+        .w_full()
+        .gap(METRICS.gap_xs)
+        .child(detail_kv("URL", &job.url, false, p));
+
+    if let Some(output) = &job.output_path {
+        details = details.child(detail_kv("Saved to", output, true, p));
+    }
+
+    details = details
+        .child(detail_kv("Preset", job.preset.as_str(), false, p))
+        .child(detail_kv("Source", provenance, false, p));
+
+    if let Some(err) = &job.error {
+        let danger = p.danger_colors();
+        details = details.child(
+            col()
+                .w_full()
+                .padding(METRICS.pad_sm)
+                .radius(p.k.radius.sm)
+                .fill(danger.bg)
+                .border(METRICS.border_w, danger.border)
+                .child(text(err).font(p.k.ty.mono).color(danger.fg).wrap().w_full()),
+        );
+    }
+
+    details
+}
+
+fn detail_kv(label: &str, value: &str, elide_path: bool, p: Paint) -> El {
+    let val = if elide_path {
+        text(value)
+            .font(p.k.ty.mono)
+            .color(p.text())
+            .max_lines(1)
+            .elide_head()
+            .grow(1.0)
+            .min_w(0.0)
+    } else {
+        text(value)
+            .font(p.k.ty.mono)
+            .color(p.text())
+            .wrap()
+            .grow(1.0)
+            .min_w(0.0)
+    };
+    row()
+        .w_full()
+        .gap(METRICS.gap_sm)
+        .child(
+            text(label)
+                .font(p.label())
+                .color(p.muted())
+                .w(METRICS.inspector_label_w),
+        )
+        .child(val)
 }
