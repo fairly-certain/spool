@@ -26,10 +26,10 @@ fn healthy_tools() -> Vec<ToolStatus> {
             error: None,
         },
         ToolStatus {
-            tool: ToolKind::Node,
+            tool: ToolKind::Bun,
             available: true,
-            version: Some("v26.15.0".to_owned()),
-            path: Some("/opt/homebrew/bin/node".to_owned()),
+            version: Some("1.4.3".to_owned()),
+            path: Some("/Users/micheal/.bun/bin/bun".to_owned()),
             error: None,
         },
         ToolStatus {
@@ -233,7 +233,7 @@ pub(crate) fn scene_library_transcript() -> AppState {
     state
 }
 
-/// Doctor degraded scene: Tools view with `yt-dlp`, `node`, and `ffprobe` healthy
+/// Doctor degraded scene: Tools view with `yt-dlp`, `bun`, and `ffprobe` healthy
 /// and `ffmpeg` failing with `dyld: Library not loaded: libx265.217.dylib`.
 #[must_use]
 pub(crate) fn scene_doctor_degraded() -> AppState {
@@ -248,10 +248,10 @@ pub(crate) fn scene_doctor_degraded() -> AppState {
             error: None,
         },
         ToolStatus {
-            tool: ToolKind::Node,
+            tool: ToolKind::Bun,
             available: true,
-            version: Some("v26.15.0".to_owned()),
-            path: Some("/opt/homebrew/bin/node".to_owned()),
+            version: Some("1.4.3".to_owned()),
+            path: Some("/Users/micheal/.bun/bin/bun".to_owned()),
             error: None,
         },
         ToolStatus {

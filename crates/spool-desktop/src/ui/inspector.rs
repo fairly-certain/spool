@@ -1,12 +1,18 @@
 //! Right inspector pane for selected job details or selected media transcript and clips.
 
-use rune::{El, col, row, text};
+use rune::{El, col, icon, row, text};
 use rune_kit::{Button, ButtonVariant, Divider};
 use spool_protocol::{ClipRecord, JobRecord, JobState, MediaRecord, TranscriptRecord};
 
 use crate::state::{AppState, Section, is_active_job};
 use crate::theme::{METRICS, Paint};
-use crate::ui::{format_bytes, format_duration, format_speed, format_timestamp_ms, pill};
+use crate::ui::{format_bytes, format_duration, format_speed, format_timestamp_ms, icons, pill};
+
+const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
+    "Reveal in Finder"
+} else {
+    "Show in Files"
+};
 
 pub(crate) fn view(state: &AppState, p: Paint) -> El {
     let mut pane = col()
@@ -98,23 +104,37 @@ fn job_inspector(
         content = content.child(kv_row("Output", output, p));
     }
     if let Some(err) = &job.error {
+        let danger = p.danger_colors();
         content = content.child(
             col()
                 .w_full()
                 .padding(METRICS.pad_card)
-                .radius(METRICS.radius_sm)
-                .fill(p.danger_colors().bg)
-                .child(
-                    text(err)
-                        .font(p.k.ty.small)
-                        .color(p.danger_colors().fg)
-                        .wrap()
-                        .w_full(),
-                ),
+                .radius(p.k.radius.sm)
+                .fill(danger.bg)
+                .border(METRICS.border_w, danger.border)
+                .child(text(err).font(p.k.ty.mono).color(danger.fg).wrap().w_full()),
         );
     }
 
-    let mut actions = row().w_full().gap(METRICS.gap_sm);
+    let mut actions = row().w_full().flex_wrap().gap(METRICS.gap_sm);
+    if let Some(output) = job.output_path.clone() {
+        actions = actions
+            .child(
+                Button::new("Open")
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(AppState::open_selected_job)
+                    .build(p.k)
+                    .key("inspector-open-job"),
+            )
+            .child(
+                Button::new(REVEAL_LABEL)
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(AppState::reveal_selected_job)
+                    .build(p.k)
+                    .key("inspector-reveal-job"),
+            )
+            .child(copy_path_button(output, "inspector-copy-job-path", p));
+    }
     if is_active_job(job.state) {
         actions = actions.child(
             Button::new("Cancel")
@@ -168,6 +188,33 @@ fn media_inspector(
                         .color(p.muted()),
                 ),
         )
+        .child(Divider::horizontal().build(p.k))
+        .child(kv_row("Saved to", &media.file_path, p))
+        .child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .gap(METRICS.gap_sm)
+                .child(
+                    Button::new("Open")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(AppState::open_selected_media)
+                        .build(p.k)
+                        .key("inspector-open-media"),
+                )
+                .child(
+                    Button::new(REVEAL_LABEL)
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(AppState::reveal_selected_media)
+                        .build(p.k)
+                        .key("inspector-reveal-media"),
+                )
+                .child(copy_path_button(
+                    media.file_path.clone(),
+                    "inspector-copy-media-path",
+                    p,
+                )),
+        )
         .child(Divider::horizontal().build(p.k));
 
     if !clips.is_empty() {
@@ -181,18 +228,24 @@ fn media_inspector(
                 format_duration(clip.start_seconds),
                 format_duration(clip.end_seconds)
             );
+            let clip_path = clip.file_path.clone();
             let clip_name = std::path::Path::new(&clip.file_path)
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or(&clip.file_path);
             clips_box = clips_box.child(
                 row()
+                    .key(format!("inspector-clip-{}", clip.id))
                     .w_full()
                     .padding(METRICS.pad_sm)
-                    .radius(METRICS.radius_sm)
-                    .fill(p.bg_surface())
+                    .radius(p.k.radius.sm)
+                    .fill(p.bg_subtle())
+                    .border(METRICS.border_w, p.border())
                     .items_center()
                     .gap(METRICS.gap_sm)
+                    .on_press(move |s: &mut AppState, _tx: &mut rune::Tx| {
+                        s.reveal_path(clip_path.clone());
+                    })
                     .child(pill(&range_label, p.bg_base(), p.text(), p))
                     .child(
                         text(clip_name)
@@ -246,6 +299,25 @@ fn media_inspector(
     content.child(tr_box)
 }
 
+fn copy_path_button(path: String, key: &'static str, p: Paint) -> El {
+    row()
+        .key(key)
+        .h_fit()
+        .px(METRICS.pad_sm)
+        .py(METRICS.pad_pill_y)
+        .items_center()
+        .gap(METRICS.gap_xs)
+        .radius(p.k.radius.sm)
+        .fill(p.bg_subtle())
+        .border(METRICS.border_w, p.border())
+        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+            tx.copy(&path);
+            s.notice = Some("Path copied to clipboard.".to_owned());
+        })
+        .child(icon(&icons::COPY, METRICS.icon_sm).color(p.text()))
+        .child(text("Copy Path").font(p.k.ty.small_medium).color(p.text()))
+}
+
 fn kv_row(label: &str, value: &str, p: Paint) -> El {
     row()
         .w_full()
@@ -259,7 +331,7 @@ fn kv_row(label: &str, value: &str, p: Paint) -> El {
         )
         .child(
             text(value)
-                .font(p.k.ty.small)
+                .font(p.k.ty.mono)
                 .color(p.text())
                 .wrap()
                 .grow(1.0)

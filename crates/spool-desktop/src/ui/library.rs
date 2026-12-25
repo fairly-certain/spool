@@ -6,7 +6,7 @@ use spool_protocol::MediaRecord;
 
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
-use crate::ui::{format_bytes, format_duration, pill};
+use crate::ui::{format_bytes, format_duration, pill, status_pill};
 
 pub(crate) fn view(state: &AppState, p: Paint) -> El {
     let items = state.filtered_media();
@@ -46,8 +46,9 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             col()
                 .w_full()
                 .padding(METRICS.pad_outer)
-                .radius(METRICS.radius_md)
-                .fill(p.bg_surface())
+                .radius(p.k.radius.md)
+                .fill(p.bg_subtle())
+                .border(METRICS.border_w, p.border())
                 .gap(METRICS.gap_xs)
                 .child(
                     text("No matching media.")
@@ -84,13 +85,13 @@ fn media_row(
     let bg = if selected {
         p.bg_elevated()
     } else {
-        p.bg_surface()
+        p.bg_subtle()
     };
+    let border = if selected { p.accent() } else { p.border() };
 
     let mut badges = row().items_center().gap(METRICS.gap_xs);
     if has_transcript {
-        let info = p.info_colors();
-        badges = badges.child(pill("transcript", info.bg, info.fg, p));
+        badges = badges.child(status_pill("transcript", p.info_colors(), p));
     }
     if clip_count > 0 {
         badges = badges.child(pill(
@@ -127,8 +128,9 @@ fn media_row(
         .min_h(METRICS.row_h)
         .padding(METRICS.pad_card)
         .gap(METRICS.gap_xs)
-        .radius(METRICS.radius_md)
+        .radius(p.k.radius.md)
         .fill(bg)
+        .border(METRICS.border_w, border)
         .on_press(move |s: &mut AppState, _tx: &mut rune::Tx| {
             s.selected_media_id = Some(media_id);
         })

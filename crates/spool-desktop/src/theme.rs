@@ -43,6 +43,10 @@ pub(crate) struct Metrics {
     pub(crate) tool_ver_w: f32,
     pub(crate) timestamp_w: f32,
     pub(crate) accent_bar_w: f32,
+    pub(crate) accent_bar_h: f32,
+    pub(crate) icon_sm: f32,
+    pub(crate) icon_brand: f32,
+    pub(crate) radius_bar: f32,
     pub(crate) min_window_w: f32,
     pub(crate) min_window_h: f32,
 }
@@ -77,6 +81,10 @@ pub(crate) const METRICS: Metrics = Metrics {
     tool_ver_w: 180.0,
     timestamp_w: 56.0,
     accent_bar_w: 3.0,
+    accent_bar_h: 18.0,
+    icon_sm: 16.0,
+    icon_brand: 20.0,
+    radius_bar: 2.0,
     min_window_w: 880.0,
     min_window_h: 560.0,
 };
@@ -108,7 +116,7 @@ impl Paint {
     }
 
     #[must_use]
-    pub(crate) fn bg_surface(self) -> Color {
+    pub(crate) fn bg_subtle(self) -> Color {
         self.k.c.layer_01
     }
 
@@ -127,7 +135,6 @@ impl Paint {
         self.k.c.text_muted
     }
 
-    #[allow(dead_code)]
     #[must_use]
     pub(crate) fn border(self) -> Color {
         self.k.c.border_muted

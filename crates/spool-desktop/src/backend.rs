@@ -15,7 +15,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use spool_core::validate_media_url;
-use spool_engine::{ToolDoctor, grab_url_with_output};
+use spool_engine::{ToolDoctor, grab_url_routed_with_js_runtime, probe_url_routed};
 use spool_protocol::{
     ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord, Preset, ProgressEvent, ToolKind,
     ToolStatus, TranscriptRecord,
@@ -23,6 +23,7 @@ use spool_protocol::{
 use spool_store::SpoolStore;
 
 const DEFAULT_GRAB_TIMEOUT: Duration = Duration::from_secs(60 * 30);
+const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_LIST_ROWS: usize = 200;
 
 /// Resolved standard filesystem locations for Spool Desktop.
@@ -67,6 +68,8 @@ pub(crate) enum BackendCommand {
     Grab { url: String, preset: Preset },
     CancelJob(JobId),
     RetryJob(JobId),
+    OpenPath(String),
+    RevealPath(String),
     RefreshTools,
     UpdateYtDlp,
     Shutdown,
@@ -279,6 +282,12 @@ fn run_worker(
                     }
                 }
             }
+            BackendCommand::OpenPath(path) => {
+                open_or_reveal_path(&path, false, &evt_tx);
+            }
+            BackendCommand::RevealPath(path) => {
+                open_or_reveal_path(&path, true, &evt_tx);
+            }
             BackendCommand::Shutdown => break,
         }
     }
@@ -307,7 +316,13 @@ fn handle_grab(
         )));
         return;
     };
-    let deno_path = doctor.resolve_binary(ToolKind::Deno);
+    let js_runtime = doctor.resolve_js_runtime();
+    let ffmpeg_status = doctor.probe_one(ToolKind::Ffmpeg);
+    let ffmpeg_path = ffmpeg_status
+        .available
+        .then_some(ffmpeg_status.path)
+        .flatten()
+        .map(PathBuf::from);
 
     let now = now_ms();
     let job_id = JobId::new();
@@ -328,26 +343,57 @@ fn handle_grab(
         return;
     }
 
-    drop(store.transition_job(job_id, JobState::Probing, None, None, None, now_ms()));
-    if let Ok(snapshot) = load_snapshot(store) {
-        drop(evt_tx.send(BackendEvent::Loaded(snapshot)));
-    }
-
     let cancel_flag = Arc::new(AtomicBool::new(false));
     if let Ok(mut flags) = cancel_flags.lock() {
         flags.insert(job_id, Arc::clone(&cancel_flag));
     }
 
+    drop(store.transition_job(job_id, JobState::Probing, None, None, None, now_ms()));
+    if let Ok(snapshot) = load_snapshot(store) {
+        drop(evt_tx.send(BackendEvent::Loaded(snapshot)));
+    }
+
+    let probe = probe_url_routed(
+        &yt_dlp,
+        &url,
+        None,
+        DEFAULT_PROBE_TIMEOUT,
+        Some(&cancel_flag),
+    )
+    .ok();
+
+    if cancel_flag.load(Ordering::SeqCst) {
+        if let Ok(mut flags) = cancel_flags.lock() {
+            flags.remove(&job_id);
+        }
+        drop(store.transition_job(
+            job_id,
+            JobState::Cancelled,
+            None,
+            None,
+            Some("Cancelled while probing"),
+            now_ms(),
+        ));
+        if let Ok(snapshot) = load_snapshot(store) {
+            drop(evt_tx.send(BackendEvent::Loaded(snapshot)));
+        }
+        return;
+    }
+
     drop(store.transition_job(job_id, JobState::Downloading, None, None, None, now_ms()));
     let progress_tx = evt_tx.clone();
-    let result = grab_url_with_output(
+    let result = grab_url_routed_with_js_runtime(
         &yt_dlp,
         job_id,
         &url,
         preset,
         &paths.library_dir,
         None,
-        deno_path.as_deref(),
+        js_runtime
+            .as_ref()
+            .map(|(tool, path)| (*tool, path.as_path())),
+        ffmpeg_path.as_deref(),
+        None,
         DEFAULT_GRAB_TIMEOUT,
         Some(&cancel_flag),
         |event| {
@@ -362,11 +408,51 @@ fn handle_grab(
     match result {
         Ok(grab) => {
             let output_path = grab.file_path.as_ref().map(|p| p.display().to_string());
+            let media_id = if preset == Preset::SubsOnly {
+                None
+            } else if let Some(ref file_path) = grab.file_path {
+                let path_str = file_path.display().to_string();
+                let size_bytes = std::fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
+                let title = probe
+                    .as_ref()
+                    .map(|p| p.title.trim())
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        file_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| "Untitled".to_owned());
+                let media_record = MediaRecord {
+                    id: MediaId::new(),
+                    url: url.as_str().to_owned(),
+                    title,
+                    uploader: probe.as_ref().and_then(|p| p.uploader.clone()),
+                    duration_seconds: probe.as_ref().and_then(|p| p.duration_seconds),
+                    file_path: path_str,
+                    codec: None,
+                    size_bytes,
+                    created_at_ms: now_ms(),
+                };
+                match store.insert_media(&media_record) {
+                    Ok(()) => Some(media_record.id),
+                    Err(err) => {
+                        drop(evt_tx.send(BackendEvent::Notice(format!(
+                            "Download saved, but failed to index in library: {err}"
+                        ))));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             drop(store.transition_job(
                 job_id,
                 JobState::Completed,
                 output_path.as_deref(),
-                None,
+                media_id,
                 None,
                 now_ms(),
             ));
@@ -386,6 +472,44 @@ fn handle_grab(
 
     if let Ok(snapshot) = load_snapshot(store) {
         drop(evt_tx.send(BackendEvent::Loaded(snapshot)));
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(desktop-open): launch Finder or default media player"
+)]
+fn open_or_reveal_path(path: &str, reveal: bool, evt_tx: &Sender<BackendEvent>) {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        if reveal {
+            c.arg("-R");
+        }
+        c.arg(path);
+        c
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        if reveal {
+            let target = Path::new(path)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new(path));
+            c.arg(target);
+        } else {
+            c.arg(path);
+        }
+        c
+    };
+
+    if let Err(err) = cmd.spawn() {
+        let verb = if reveal { "reveal" } else { "open" };
+        drop(evt_tx.send(BackendEvent::Notice(format!(
+            "Failed to {verb} '{path}': {err}"
+        ))));
     }
 }
 

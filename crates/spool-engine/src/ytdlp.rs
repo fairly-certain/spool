@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde_json::Value;
 use spool_protocol::{
     Chapter, FormatDescriptor, JobId, JobState, MediaProbe, PlaylistEntry, Preset, ProgressEvent,
+    ToolKind,
 };
 use url::Url;
 
@@ -51,6 +52,21 @@ pub fn with_proxy_arg(mut args: Vec<String>, proxy: Option<&str>) -> Vec<String>
         .unwrap_or(args.len());
     args.insert(insert_at, "--proxy".to_owned());
     args.insert(insert_at + 1, proxy.to_owned());
+    args
+}
+
+/// Inserts `--ffmpeg-location <path>` before the `--` separator when `ffmpeg_path` is `Some`.
+#[must_use]
+pub fn with_ffmpeg_location(mut args: Vec<String>, ffmpeg_path: Option<&Path>) -> Vec<String> {
+    let Some(path) = ffmpeg_path.filter(|p| !p.as_os_str().is_empty()) else {
+        return args;
+    };
+    let insert_at = args
+        .iter()
+        .rposition(|arg| arg == "--")
+        .unwrap_or(args.len());
+    args.insert(insert_at, "--ffmpeg-location".to_owned());
+    args.insert(insert_at + 1, path.display().to_string());
     args
 }
 
@@ -133,6 +149,24 @@ pub fn build_grab_args(
     clip: Option<(u64, u64)>,
     deno_path: Option<&Path>,
 ) -> Vec<String> {
+    build_grab_args_with_js_runtime(
+        url,
+        preset,
+        output_dir,
+        clip,
+        deno_path.map(|path| (ToolKind::Deno, path)),
+    )
+}
+
+/// Builds arguments for downloading a URL with `yt-dlp` and an explicit JS runtime.
+#[must_use]
+pub fn build_grab_args_with_js_runtime(
+    url: &Url,
+    preset: Preset,
+    output_dir: &Path,
+    clip: Option<(u64, u64)>,
+    js_runtime: Option<(ToolKind, &Path)>,
+) -> Vec<String> {
     let mut args = vec![
         "--no-playlist".to_owned(),
         "--newline".to_owned(),
@@ -142,9 +176,9 @@ pub fn build_grab_args(
         output_dir.display().to_string(),
     ];
 
-    if let Some(deno) = deno_path {
+    if let Some((tool, path)) = js_runtime {
         args.push("--js-runtimes".to_owned());
-        args.push(format!("deno:{}", deno.display()));
+        args.push(format!("{}:{}", tool.binary_name(), path.display()));
     }
 
     match preset {
@@ -185,6 +219,22 @@ pub fn build_subtitle_args(
     output_template: &Path,
     deno_path: Option<&Path>,
 ) -> Vec<String> {
+    build_subtitle_args_with_js_runtime(
+        url,
+        language,
+        output_template,
+        deno_path.map(|path| (ToolKind::Deno, path)),
+    )
+}
+
+/// Builds arguments for fetching subtitles with `yt-dlp --skip-download` and an explicit JS runtime.
+#[must_use]
+pub fn build_subtitle_args_with_js_runtime(
+    url: &Url,
+    language: &str,
+    output_template: &Path,
+    js_runtime: Option<(ToolKind, &Path)>,
+) -> Vec<String> {
     let mut args = vec![
         "--skip-download".to_owned(),
         "--write-sub".to_owned(),
@@ -197,9 +247,9 @@ pub fn build_subtitle_args(
         "--no-warnings".to_owned(),
     ];
 
-    if let Some(deno) = deno_path {
+    if let Some((tool, path)) = js_runtime {
         args.push("--js-runtimes".to_owned());
-        args.push(format!("deno:{}", deno.display()));
+        args.push(format!("{}:{}", tool.binary_name(), path.display()));
     }
 
     args.push("-o".to_owned());
@@ -470,14 +520,55 @@ pub fn grab_url_routed<F>(
     proxy: Option<&str>,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
+    on_progress: F,
+) -> Result<GrabResult, EngineError>
+where
+    F: FnMut(ProgressEvent),
+{
+    grab_url_routed_with_js_runtime(
+        yt_dlp,
+        job_id,
+        url,
+        preset,
+        output_dir,
+        clip,
+        deno_path.map(|path| (ToolKind::Deno, path)),
+        None,
+        proxy,
+        timeout,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Runs `yt-dlp` to download `url` with an explicit JS runtime and optional `--proxy` route.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit inputs keep the runner stateless and easy to test without a builder"
+)]
+pub fn grab_url_routed_with_js_runtime<F>(
+    yt_dlp: &Path,
+    job_id: JobId,
+    url: &Url,
+    preset: Preset,
+    output_dir: &Path,
+    clip: Option<(u64, u64)>,
+    js_runtime: Option<(ToolKind, &Path)>,
+    ffmpeg_path: Option<&Path>,
+    proxy: Option<&str>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
     mut on_progress: F,
 ) -> Result<GrabResult, EngineError>
 where
     F: FnMut(ProgressEvent),
 {
-    let mut args = with_proxy_arg(
-        build_grab_args(url, preset, output_dir, clip, deno_path),
-        proxy,
+    let mut args = with_ffmpeg_location(
+        with_proxy_arg(
+            build_grab_args_with_js_runtime(url, preset, output_dir, clip, js_runtime),
+            proxy,
+        ),
+        ffmpeg_path,
     );
     let insert_at = args.len().saturating_sub(2);
     args.insert(insert_at, "--no-simulate".to_owned());
@@ -523,10 +614,29 @@ pub fn fetch_subtitles(
     deno_path: Option<&Path>,
     cancel: Option<&AtomicBool>,
 ) -> Result<FetchedSubtitles, EngineError> {
+    fetch_subtitles_with_js_runtime(
+        yt_dlp_path,
+        url,
+        language,
+        work_dir,
+        deno_path.map(|path| (ToolKind::Deno, path)),
+        cancel,
+    )
+}
+
+/// Runs `yt-dlp` to download subtitles for `url` using an explicit JS runtime.
+pub fn fetch_subtitles_with_js_runtime(
+    yt_dlp_path: &Path,
+    url: &Url,
+    language: &str,
+    work_dir: &Path,
+    js_runtime: Option<(ToolKind, &Path)>,
+    cancel: Option<&AtomicBool>,
+) -> Result<FetchedSubtitles, EngineError> {
     let output_template = work_dir.join("%(id)s.%(ext)s");
     let spec = CommandSpec {
         program: yt_dlp_path.to_path_buf(),
-        args: build_subtitle_args(url, language, &output_template, deno_path),
+        args: build_subtitle_args_with_js_runtime(url, language, &output_template, js_runtime),
         cwd: None,
         timeout: SUBTITLE_TIMEOUT,
         max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
@@ -768,6 +878,24 @@ mod tests {
 
         let args_no_deno = build_subtitle_args(&url, "fr", template, None);
         assert!(!args_no_deno.contains(&"--js-runtimes".to_owned()));
+
+        let bun = Path::new("/Users/test/.bun/bin/bun");
+        let grab_bun = build_grab_args_with_js_runtime(
+            &url,
+            Preset::Best,
+            Path::new("/tmp/out"),
+            None,
+            Some((ToolKind::Bun, bun)),
+        );
+        assert!(grab_bun.contains(&"bun:/Users/test/.bun/bin/bun".to_owned()));
+
+        let sub_node = build_subtitle_args_with_js_runtime(
+            &url,
+            "en",
+            template,
+            Some((ToolKind::Node, Path::new("/opt/homebrew/bin/node"))),
+        );
+        assert!(sub_node.contains(&"node:/opt/homebrew/bin/node".to_owned()));
     }
 
     #[test]
@@ -863,6 +991,24 @@ spool-progress:finished|1024|1024|NA|NA|NA
         assert_eq!(routed[len - 3], "socks5h://127.0.0.1:1080");
         assert_eq!(routed[len - 2], "--");
         assert_eq!(routed[len - 1], url.as_str());
+    }
+
+    #[test]
+    fn with_ffmpeg_location_inserts_before_double_dash() {
+        let url = Url::parse("https://example.com/watch?v=1").unwrap();
+        let base = build_grab_args(&url, Preset::Best, Path::new("/tmp/out"), None, None);
+        assert_eq!(with_ffmpeg_location(base.clone(), None), base);
+        assert_eq!(
+            with_ffmpeg_location(base.clone(), Some(Path::new(""))),
+            base
+        );
+
+        let with_ff = with_ffmpeg_location(base, Some(Path::new("/opt/homebrew/bin/ffmpeg")));
+        let len = with_ff.len();
+        assert_eq!(with_ff[len - 4], "--ffmpeg-location");
+        assert_eq!(with_ff[len - 3], "/opt/homebrew/bin/ffmpeg");
+        assert_eq!(with_ff[len - 2], "--");
+        assert_eq!(with_ff[len - 1], url.as_str());
     }
 
     #[test]

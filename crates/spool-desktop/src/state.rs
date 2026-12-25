@@ -241,6 +241,52 @@ impl AppState {
         }
     }
 
+    /// Opens `path` with the OS default application.
+    pub(crate) fn open_path(&mut self, path: String) {
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::OpenPath(path));
+        } else {
+            self.notice = Some(format!("Preview mode: would open {path}."));
+        }
+    }
+
+    /// Reveals `path` in Finder (macOS) or the file manager (Linux).
+    pub(crate) fn reveal_path(&mut self, path: String) {
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::RevealPath(path));
+        } else {
+            self.notice = Some(format!("Preview mode: would reveal {path}."));
+        }
+    }
+
+    /// Opens the output file of the currently selected job.
+    pub(crate) fn open_selected_job(&mut self) {
+        if let Some(path) = self.selected_job().and_then(|j| j.output_path.clone()) {
+            self.open_path(path);
+        }
+    }
+
+    /// Reveals the output file of the currently selected job in the file manager.
+    pub(crate) fn reveal_selected_job(&mut self) {
+        if let Some(path) = self.selected_job().and_then(|j| j.output_path.clone()) {
+            self.reveal_path(path);
+        }
+    }
+
+    /// Opens the file of the currently selected media item.
+    pub(crate) fn open_selected_media(&mut self) {
+        if let Some(path) = self.selected_media().map(|m| m.file_path.clone()) {
+            self.open_path(path);
+        }
+    }
+
+    /// Reveals the file of the currently selected media item in the file manager.
+    pub(crate) fn reveal_selected_media(&mut self) {
+        if let Some(path) = self.selected_media().map(|m| m.file_path.clone()) {
+            self.reveal_path(path);
+        }
+    }
+
     /// Returns jobs belonging to the active queue section.
     #[must_use]
     pub(crate) fn filtered_jobs(&self) -> Vec<&JobRecord> {

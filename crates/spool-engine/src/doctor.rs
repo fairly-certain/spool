@@ -36,12 +36,17 @@ impl ToolProbeReport {
     }
 }
 
-/// Locates and verifies `yt-dlp`, `deno`, `node`, `ffmpeg`, and `ffprobe`.
+/// Preferred JS runtime search order for `yt-dlp`.
+const JS_RUNTIME_ORDER: [ToolKind; 3] = [ToolKind::Bun, ToolKind::Deno, ToolKind::Node];
+
+/// Locates and verifies `yt-dlp`, the preferred JS runtime (`bun`/`deno`/`node`),
+/// `ffmpeg`, and `ffprobe`.
 #[derive(Debug, Clone)]
 pub struct ToolDoctor {
     tools: Vec<ToolKind>,
     search_dirs: Vec<PathBuf>,
     probe_timeout: Duration,
+    use_best_js_runtime: bool,
 }
 
 impl Default for ToolDoctor {
@@ -51,19 +56,21 @@ impl Default for ToolDoctor {
 }
 
 impl ToolDoctor {
-    /// Creates a doctor checking the standard Spool toolchain across default search directories.
+    /// Creates a doctor checking the standard Spool toolchain across default search directories:
+    /// `[YtDlp, <best JS runtime>, Ffmpeg, Ffprobe]`.
     #[must_use]
     pub fn standard() -> Self {
-        Self::with_search_dirs(
-            vec![
+        Self {
+            tools: vec![
                 ToolKind::YtDlp,
-                ToolKind::Deno,
-                ToolKind::Node,
+                ToolKind::Bun,
                 ToolKind::Ffmpeg,
                 ToolKind::Ffprobe,
             ],
-            default_search_dirs(),
-        )
+            search_dirs: default_search_dirs(),
+            probe_timeout: DEFAULT_PROBE_TIMEOUT,
+            use_best_js_runtime: true,
+        }
     }
 
     /// Creates a doctor checking an explicit set of tools using default search directories.
@@ -79,6 +86,7 @@ impl ToolDoctor {
             tools,
             search_dirs,
             probe_timeout: DEFAULT_PROBE_TIMEOUT,
+            use_best_js_runtime: false,
         }
     }
 
@@ -104,16 +112,52 @@ impl ToolDoctor {
             .find(|candidate| is_executable(candidate))
     }
 
+    /// Checks `bun`, `deno`, and `node` in preference order and returns the first available runtime.
+    /// When none are available, returns a single unavailable `ToolKind::Bun` status.
+    #[must_use]
+    pub fn probe_js_runtime(&self) -> ToolStatus {
+        for tool in JS_RUNTIME_ORDER {
+            let status = self.probe_one(tool);
+            if status.available {
+                return status;
+            }
+        }
+        ToolStatus {
+            tool: ToolKind::Bun,
+            available: false,
+            version: None,
+            path: None,
+            error: Some("no JS runtime found (checked bun, deno, node)".to_owned()),
+        }
+    }
+
+    /// Resolves the best available JS runtime (`bun` -> `deno` -> `node`) and its binary path.
+    #[must_use]
+    pub fn resolve_js_runtime(&self) -> Option<(ToolKind, PathBuf)> {
+        let status = self.probe_js_runtime();
+        if !status.available {
+            return None;
+        }
+        status.path.map(|path| (status.tool, PathBuf::from(path)))
+    }
+
     /// Probes every configured tool and returns a complete [`ToolProbeReport`].
     #[must_use]
     pub fn probe_all(&self) -> ToolProbeReport {
-        ToolProbeReport {
-            tools: self
-                .tools
+        let tools = if self.use_best_js_runtime {
+            vec![
+                self.probe_one(ToolKind::YtDlp),
+                self.probe_js_runtime(),
+                self.probe_one(ToolKind::Ffmpeg),
+                self.probe_one(ToolKind::Ffprobe),
+            ]
+        } else {
+            self.tools
                 .iter()
                 .map(|&tool| self.probe_one(tool))
-                .collect(),
-        }
+                .collect()
+        };
+        ToolProbeReport { tools }
     }
 
     /// Probes a single tool by locating it and running its version flag with a 5s timeout.
@@ -141,8 +185,8 @@ impl ToolDoctor {
 
         match run_command(&spec, None) {
             Ok(output) => {
-                let version = first_non_empty_line(&output.stdout)
-                    .or_else(|| first_non_empty_line(&output.stderr));
+                let version = parse_tool_version(tool, &output.stdout)
+                    .or_else(|| parse_tool_version(tool, &output.stderr));
                 ToolStatus {
                     tool,
                     available: true,
@@ -312,8 +356,43 @@ fn yt_dlp_release_asset() -> Result<&'static str, EngineError> {
 
 fn version_flag(tool: ToolKind) -> &'static str {
     match tool {
-        ToolKind::YtDlp | ToolKind::Deno | ToolKind::Node => "--version",
+        ToolKind::YtDlp | ToolKind::Bun | ToolKind::Deno | ToolKind::Node => "--version",
         ToolKind::Ffmpeg | ToolKind::Ffprobe => "-version",
+    }
+}
+
+/// Parses a clean, short version string from a tool's `--version`/`-version` output.
+#[must_use]
+pub fn parse_tool_version(tool: ToolKind, raw_stdout: &str) -> Option<String> {
+    let line = first_non_empty_line(raw_stdout)?;
+    match tool {
+        ToolKind::Ffmpeg | ToolKind::Ffprobe => {
+            if let Some((_, rest)) = line.split_once("version ")
+                && let Some(token) = rest.split_whitespace().next()
+                && !token.is_empty()
+            {
+                return Some(token.to_owned());
+            }
+            Some(line)
+        }
+        ToolKind::Deno => {
+            let trimmed = line.strip_prefix("deno ").unwrap_or(&line);
+            trimmed
+                .split_whitespace()
+                .next()
+                .filter(|token| !token.is_empty())
+                .map(str::to_owned)
+        }
+        ToolKind::Node => {
+            let trimmed = line.strip_prefix('v').unwrap_or(&line);
+            let token = trimmed.split_whitespace().next().unwrap_or(trimmed);
+            (!token.is_empty()).then(|| token.to_owned())
+        }
+        ToolKind::Bun | ToolKind::YtDlp => line
+            .split_whitespace()
+            .next()
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned),
     }
 }
 
@@ -322,6 +401,10 @@ fn default_search_dirs() -> Vec<PathBuf> {
 
     if let Some(bin_dir) = default_spool_bin_dir() {
         push_unique(&mut dirs, bin_dir);
+    }
+
+    if let Some(home) = std::env::var_os("HOME") {
+        push_unique(&mut dirs, PathBuf::from(home).join(".bun/bin"));
     }
 
     if let Some(path_var) = std::env::var_os("PATH") {
@@ -488,8 +571,73 @@ mod tests {
     #[test]
     fn standard_doctor_lists_expected_toolchain() {
         let doctor = ToolDoctor::standard();
-        assert_eq!(doctor.tools().len(), 5);
+        assert_eq!(doctor.tools().len(), 4);
         assert!(!doctor.unprobed_report().all_available());
+    }
+
+    #[test]
+    fn parse_tool_version_strips_banners_and_prefixes() {
+        assert_eq!(
+            parse_tool_version(
+                ToolKind::Ffmpeg,
+                "ffmpeg version 9.1 Copyright (c) 2000-2026 the FFmpeg developers\n",
+            ),
+            Some("9.1".to_owned())
+        );
+        assert_eq!(
+            parse_tool_version(
+                ToolKind::Ffprobe,
+                "ffprobe version 9.1 Copyright (c) 2000-2026 the FFmpeg developers\n",
+            ),
+            Some("9.1".to_owned())
+        );
+        assert_eq!(
+            parse_tool_version(ToolKind::Deno, "deno 2.9.10 (stable)\n"),
+            Some("2.9.10".to_owned())
+        );
+        assert_eq!(
+            parse_tool_version(ToolKind::Node, "v26.15.0\n"),
+            Some("26.15.0".to_owned())
+        );
+        assert_eq!(
+            parse_tool_version(ToolKind::Bun, "1.4.3\n"),
+            Some("1.4.3".to_owned())
+        );
+        assert_eq!(
+            parse_tool_version(ToolKind::YtDlp, "2026.12.22.232701\n"),
+            Some("2026.12.22.232701".to_owned())
+        );
+        assert_eq!(parse_tool_version(ToolKind::Bun, "   \n"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_js_runtime_prefers_bun_over_node_and_falls_back() {
+        let dir = TempDir::new().unwrap();
+        write_tool(dir.path(), "bun", "echo '1.4.3'");
+        write_tool(dir.path(), "node", "echo 'v26.15.0'");
+
+        let doctor = ToolDoctor::with_search_dirs(vec![], vec![dir.path().to_path_buf()]);
+        let status = doctor.probe_js_runtime();
+        assert_eq!(status.tool, ToolKind::Bun);
+        assert!(status.available);
+        assert_eq!(status.version.as_deref(), Some("1.4.3"));
+        assert_eq!(
+            doctor.resolve_js_runtime(),
+            Some((ToolKind::Bun, dir.path().join("bun")))
+        );
+
+        let empty_dir = TempDir::new().unwrap();
+        let empty_doctor =
+            ToolDoctor::with_search_dirs(vec![], vec![empty_dir.path().to_path_buf()]);
+        let missing = empty_doctor.probe_js_runtime();
+        assert_eq!(missing.tool, ToolKind::Bun);
+        assert!(!missing.available);
+        assert_eq!(
+            missing.error.as_deref(),
+            Some("no JS runtime found (checked bun, deno, node)")
+        );
+        assert!(empty_doctor.resolve_js_runtime().is_none());
     }
 
     #[test]

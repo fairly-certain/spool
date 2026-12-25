@@ -1,5 +1,6 @@
 //! Desktop UI shell and shared visual helpers for `spool-desktop`.
 
+mod icons;
 mod inspector;
 mod library;
 mod queue;
@@ -105,13 +106,41 @@ fn status_banner(message: &str, is_error: bool, p: Paint) -> El {
         )
 }
 
-/// Compact pill badge used for counts, job state, and provenance labels.
-pub(crate) fn pill(label: &str, bg: rune::Color, fg: rune::Color, p: Paint) -> El {
-    el().px(METRICS.pad_pill_x)
+/// Vertical selection accent bar (`3px`) placed on the leading edge of active nav rows.
+pub(crate) fn selection_bar(active: bool, p: Paint) -> El {
+    let bar = el()
+        .w(METRICS.accent_bar_w)
+        .h(METRICS.accent_bar_h)
+        .radius(METRICS.radius_bar);
+    if active { bar.fill(p.accent()) } else { bar }
+}
+
+/// Compact bordered semantic status pill matching `somewhere-desktop`.
+pub(crate) fn status_pill(label: &str, colors: rune_kit::StateColors, p: Paint) -> El {
+    row()
+        .h_fit()
+        .self_center()
+        .px(METRICS.pad_pill_x)
         .py(METRICS.pad_pill_y)
-        .radius(METRICS.radius_pill)
+        .items_center()
+        .radius(p.k.radius.sm)
+        .fill(colors.bg)
+        .border(METRICS.border_w, colors.border)
+        .child(text(label).font(p.k.ty.small_medium).color(colors.fg))
+}
+
+/// Compact bordered pill badge used for neutral counts, presets, and provenance labels.
+pub(crate) fn pill(label: &str, bg: rune::Color, fg: rune::Color, p: Paint) -> El {
+    row()
+        .h_fit()
+        .self_center()
+        .px(METRICS.pad_pill_x)
+        .py(METRICS.pad_pill_y)
+        .items_center()
+        .radius(p.k.radius.sm)
         .fill(bg)
-        .child(text(label).font(p.label()).color(fg))
+        .border(METRICS.border_w, p.border())
+        .child(text(label).font(p.k.ty.small_medium).color(fg))
 }
 
 /// Formats bytes per second as a compact human-readable rate string.

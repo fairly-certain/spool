@@ -225,6 +225,7 @@ impl Preset {
 #[serde(rename_all = "kebab-case")]
 pub enum ToolKind {
     YtDlp,
+    Bun,
     Deno,
     Node,
     Ffmpeg,
@@ -243,6 +244,7 @@ impl ToolKind {
     pub const fn binary_name(self) -> &'static str {
         match self {
             Self::YtDlp => "yt-dlp",
+            Self::Bun => "bun",
             Self::Deno => "deno",
             Self::Node => "node",
             Self::Ffmpeg => "ffmpeg",
@@ -250,11 +252,18 @@ impl ToolKind {
         }
     }
 
+    /// Returns `true` when this tool is a supported JavaScript runtime for `yt-dlp`.
+    #[must_use]
+    pub const fn is_js_runtime(self) -> bool {
+        matches!(self, Self::Bun | Self::Deno | Self::Node)
+    }
+
     /// Parses a stable wire/storage string into a [`ToolKind`].
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "yt-dlp" => Some(Self::YtDlp),
+            "bun" => Some(Self::Bun),
             "deno" => Some(Self::Deno),
             "node" => Some(Self::Node),
             "ffmpeg" => Some(Self::Ffmpeg),
@@ -483,15 +492,17 @@ mod tests {
     #[test]
     fn tool_kind_as_str_binary_name_parse_and_serde_round_trip() {
         let all = [
-            (ToolKind::YtDlp, "yt-dlp"),
-            (ToolKind::Deno, "deno"),
-            (ToolKind::Node, "node"),
-            (ToolKind::Ffmpeg, "ffmpeg"),
-            (ToolKind::Ffprobe, "ffprobe"),
+            (ToolKind::YtDlp, "yt-dlp", false),
+            (ToolKind::Bun, "bun", true),
+            (ToolKind::Deno, "deno", true),
+            (ToolKind::Node, "node", true),
+            (ToolKind::Ffmpeg, "ffmpeg", false),
+            (ToolKind::Ffprobe, "ffprobe", false),
         ];
-        for (tool, expected) in all {
+        for (tool, expected, is_js) in all {
             assert_eq!(tool.as_str(), expected);
             assert_eq!(tool.binary_name(), expected);
+            assert_eq!(tool.is_js_runtime(), is_js);
             assert_eq!(ToolKind::parse(expected), Some(tool));
             let json = serde_json::to_string(&tool).ok();
             assert_eq!(json, Some(format!("\"{expected}\"")));

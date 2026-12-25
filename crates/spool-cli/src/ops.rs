@@ -346,7 +346,13 @@ impl SpoolOps {
                 return Err(err);
             }
         };
-        let deno = self.doctor.resolve_binary(ToolKind::Deno);
+        let js_runtime = self.doctor.resolve_js_runtime();
+        let ffmpeg_status = self.doctor.probe_one(ToolKind::Ffmpeg);
+        let ffmpeg_path = ffmpeg_status
+            .available
+            .then_some(ffmpeg_status.path)
+            .flatten()
+            .map(PathBuf::from);
 
         let target_dir = output_dir.unwrap_or(&self.paths.library_dir);
         if let Err(err) = fs::create_dir_all(target_dir) {
@@ -381,14 +387,17 @@ impl SpoolOps {
             self.store
                 .transition_job(job_id, JobState::Downloading, None, None, None, now_ms())?;
 
-        let grab_result = match spool_engine::grab_url_routed(
+        let grab_result = match spool_engine::grab_url_routed_with_js_runtime(
             &yt_dlp,
             job_id,
             &url,
             preset,
             target_dir,
             clip_range,
-            deno.as_deref(),
+            js_runtime
+                .as_ref()
+                .map(|(tool, path)| (*tool, path.as_path())),
+            ffmpeg_path.as_deref(),
             proxy.as_deref(),
             GRAB_TIMEOUT,
             None,
@@ -476,14 +485,16 @@ impl SpoolOps {
         } else {
             let url = validate_media_url(trimmed)?;
             let yt_dlp = self.require_tool(ToolKind::YtDlp)?;
-            let deno = self.doctor.resolve_binary(ToolKind::Deno);
+            let js_runtime = self.doctor.resolve_js_runtime();
             let temp_dir = tempfile::tempdir()?;
-            let fetched = spool_engine::fetch_subtitles(
+            let fetched = spool_engine::fetch_subtitles_with_js_runtime(
                 &yt_dlp,
                 &url,
                 language,
                 temp_dir.path(),
-                deno.as_deref(),
+                js_runtime
+                    .as_ref()
+                    .map(|(tool, path)| (*tool, path.as_path())),
                 None,
             )?;
             let (segments, _plain) = clean_subtitles(&fetched.raw);

@@ -104,8 +104,11 @@ STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/spool-install.XXXXXX")"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
 STAGED_APP="$STAGE_DIR/$APP_NAME"
-mkdir -p "$STAGED_APP/Contents/MacOS"
+mkdir -p "$STAGED_APP/Contents/MacOS" "$STAGED_APP/Contents/Resources"
 install -m 755 "$BIN_PATH" "$STAGED_APP/Contents/MacOS/$BIN_NAME"
+if [[ -f "$REPO_DIR/assets/icons/Spool.icns" ]]; then
+  install -m 644 "$REPO_DIR/assets/icons/Spool.icns" "$STAGED_APP/Contents/Resources/Spool.icns"
+fi
 
 cat > "$STAGED_APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -118,6 +121,8 @@ cat > "$STAGED_APP/Contents/Info.plist" <<PLIST
   <string>${BUNDLE_NAME}</string>
   <key>CFBundleExecutable</key>
   <string>${BIN_NAME}</string>
+  <key>CFBundleIconFile</key>
+  <string>${BUNDLE_NAME}</string>
   <key>CFBundleIdentifier</key>
   <string>${BUNDLE_ID}</string>
   <key>CFBundleInfoDictionaryVersion</key>

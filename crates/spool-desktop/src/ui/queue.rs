@@ -5,7 +5,7 @@ use spool_protocol::{JobRecord, JobState, ProgressEvent};
 
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
-use crate::ui::{format_speed, pill};
+use crate::ui::{format_speed, pill, status_pill};
 
 pub(crate) fn view(state: &AppState, p: Paint) -> El {
     let jobs = state.filtered_jobs();
@@ -41,8 +41,9 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             col()
                 .w_full()
                 .padding(METRICS.pad_outer)
-                .radius(METRICS.radius_md)
-                .fill(p.bg_surface())
+                .radius(p.k.radius.md)
+                .fill(p.bg_subtle())
+                .border(METRICS.border_w, p.border())
                 .gap(METRICS.gap_xs)
                 .child(
                     text("No jobs in this view.")
@@ -72,8 +73,9 @@ fn job_row(job: &JobRecord, progress: Option<&ProgressEvent>, selected: bool, p:
     let bg = if selected {
         p.bg_elevated()
     } else {
-        p.bg_surface()
+        p.bg_subtle()
     };
+    let border = if selected { p.accent() } else { p.border() };
     let state_colors = match job.state {
         JobState::Completed => p.success_colors(),
         JobState::Downloading | JobState::Probing | JobState::PostProcessing => p.info_colors(),
@@ -91,8 +93,9 @@ fn job_row(job: &JobRecord, progress: Option<&ProgressEvent>, selected: bool, p:
         .min_h(METRICS.row_h)
         .padding(METRICS.pad_card)
         .gap(METRICS.gap_xs)
-        .radius(METRICS.radius_md)
+        .radius(p.k.radius.md)
         .fill(bg)
+        .border(METRICS.border_w, border)
         .on_press(move |s: &mut AppState, _tx: &mut rune::Tx| {
             s.selected_job_id = Some(job_id);
         })
@@ -110,12 +113,7 @@ fn job_row(job: &JobRecord, progress: Option<&ProgressEvent>, selected: bool, p:
                 )
                 .child(pill(job.preset.as_str(), p.bg_base(), p.muted(), p))
                 .child(pill(&provenance, p.bg_base(), p.text(), p))
-                .child(pill(
-                    job.state.as_str(),
-                    state_colors.bg,
-                    state_colors.fg,
-                    p,
-                )),
+                .child(status_pill(job.state.as_str(), state_colors, p)),
         );
 
     if let Some(ev) = progress {

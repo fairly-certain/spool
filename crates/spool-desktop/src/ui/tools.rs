@@ -6,7 +6,7 @@ use spool_protocol::ToolStatus;
 
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
-use crate::ui::pill;
+use crate::ui::{icons, status_pill};
 
 pub(crate) fn view(state: &AppState, p: Paint) -> El {
     let header = row()
@@ -22,6 +22,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .child(
             Button::new("Refresh")
                 .variant(ButtonVariant::Neutral)
+                .icon(&icons::REFRESH)
                 .on_press(AppState::refresh_tools)
                 .build(p.k)
                 .key("tools-refresh-button"),
@@ -49,8 +50,9 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             col()
                 .w_full()
                 .padding(METRICS.pad_outer)
-                .radius(METRICS.radius_md)
-                .fill(p.bg_surface())
+                .radius(p.k.radius.md)
+                .fill(p.bg_subtle())
+                .border(METRICS.border_w, p.border())
                 .child(
                     text("No tool checks recorded yet. Click Refresh to probe installed binaries.")
                         .font(p.k.ty.small)
@@ -67,6 +69,20 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
     content
 }
 
+fn clean_version(raw: Option<&str>) -> &str {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "—";
+    };
+    let first_line = s.lines().next().unwrap_or(s).trim();
+    if let Some(after_ver) = first_line.strip_prefix("ffmpeg version ") {
+        return after_ver.split_whitespace().next().unwrap_or(after_ver);
+    }
+    if let Some(after_ver) = first_line.strip_prefix("ffprobe version ") {
+        return after_ver.split_whitespace().next().unwrap_or(after_ver);
+    }
+    first_line.split_whitespace().next().unwrap_or(first_line)
+}
+
 fn tool_row(tool: &ToolStatus, p: Paint) -> El {
     let status_colors = if tool.available {
         p.success_colors()
@@ -74,16 +90,17 @@ fn tool_row(tool: &ToolStatus, p: Paint) -> El {
         p.danger_colors()
     };
     let status_label = if tool.available { "Healthy" } else { "Failed" };
-    let version = tool.version.as_deref().unwrap_or("—");
+    let version = clean_version(tool.version.as_deref());
     let path = tool.path.as_deref().unwrap_or("not found");
 
     let mut card = col()
         .key(format!("tool-row-{}", tool.tool.as_str()))
         .w_full()
         .padding(METRICS.pad_card)
-        .gap(METRICS.gap_xs)
-        .radius(METRICS.radius_md)
-        .fill(p.bg_surface())
+        .gap(METRICS.gap_sm)
+        .radius(p.k.radius.md)
+        .fill(p.bg_subtle())
+        .border(METRICS.border_w, p.border())
         .child(
             row()
                 .w_full()
@@ -102,27 +119,31 @@ fn tool_row(tool: &ToolStatus, p: Paint) -> El {
                 )
                 .child(
                     text(version)
-                        .font(p.k.ty.small_medium)
+                        .font(p.k.ty.mono)
                         .color(p.text())
                         .w(METRICS.tool_ver_w),
                 )
                 .child(
                     text(path)
-                        .font(p.k.ty.small)
+                        .font(p.k.ty.mono)
                         .color(p.muted())
                         .grow(1.0)
                         .min_w(0.0),
                 )
-                .child(pill(status_label, status_colors.bg, status_colors.fg, p)),
+                .child(status_pill(status_label, status_colors, p)),
         );
 
     if let Some(err) = &tool.error {
+        let danger = p.danger_colors();
         card = card.child(
-            text(err)
-                .font(p.k.ty.small)
-                .color(p.danger_colors().fg)
-                .wrap()
-                .w_full(),
+            col()
+                .w_full()
+                .px(METRICS.pad_sm)
+                .py(METRICS.pad_xs)
+                .radius(p.k.radius.sm)
+                .fill(danger.bg)
+                .border(METRICS.border_w, danger.border)
+                .child(text(err).font(p.k.ty.mono).color(danger.fg).wrap().w_full()),
         );
     }
 

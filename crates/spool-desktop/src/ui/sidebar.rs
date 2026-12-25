@@ -1,11 +1,22 @@
-//! Left navigation rail with queue counts, library views, tool health indicator, and theme toggle.
+//! Left navigation rail with vector icons, bordered count pills, active accent bar, and theme toggle.
 
-use rune::{El, col, el, row, text};
+use rune::{El, Icon, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, Divider};
 
 use crate::state::{AppState, Section};
 use crate::theme::{METRICS, Paint};
-use crate::ui::pill;
+use crate::ui::{icons, selection_bar, status_pill};
+
+fn section_icon(section: Section) -> &'static Icon {
+    match section {
+        Section::QueueActive => &icons::QUEUE,
+        Section::QueueCompleted => &icons::CHECK_CIRCLE,
+        Section::QueueFailed => &icons::ALERT,
+        Section::LibraryAll => &icons::LIBRARY,
+        Section::LibraryTranscripts => &icons::TRANSCRIPT,
+        Section::Tools => &icons::TOOLS,
+    }
+}
 
 pub(crate) fn view(state: &AppState, dark: bool, p: Paint) -> El {
     let active_count = state.count_active_jobs();
@@ -22,32 +33,36 @@ pub(crate) fn view(state: &AppState, dark: bool, p: Paint) -> El {
         .child(nav_row(
             Section::QueueActive,
             state.section == Section::QueueActive,
-            (active_count > 0).then(|| active_count.to_string()),
+            (active_count > 0)
+                .then(|| count_pill(&active_count.to_string(), Some(p.info_colors()), p)),
             p,
         ))
         .child(nav_row(
             Section::QueueCompleted,
             state.section == Section::QueueCompleted,
-            (completed_count > 0).then(|| completed_count.to_string()),
+            (completed_count > 0)
+                .then(|| count_pill(&completed_count.to_string(), Some(p.success_colors()), p)),
             p,
         ))
         .child(nav_row(
             Section::QueueFailed,
             state.section == Section::QueueFailed,
-            (failed_count > 0).then(|| failed_count.to_string()),
+            (failed_count > 0)
+                .then(|| count_pill(&failed_count.to_string(), Some(p.danger_colors()), p)),
             p,
         ))
         .child(group_label("Library", p))
         .child(nav_row(
             Section::LibraryAll,
             state.section == Section::LibraryAll,
-            (!state.media.is_empty()).then(|| state.media.len().to_string()),
+            (!state.media.is_empty()).then(|| count_pill(&state.media.len().to_string(), None, p)),
             p,
         ))
         .child(nav_row(
             Section::LibraryTranscripts,
             state.section == Section::LibraryTranscripts,
-            (!state.transcripts.is_empty()).then(|| state.transcripts.len().to_string()),
+            (!state.transcripts.is_empty())
+                .then(|| count_pill(&state.transcripts.len().to_string(), None, p)),
             p,
         ))
         .child(group_label("System", p))
@@ -59,6 +74,7 @@ pub(crate) fn view(state: &AppState, dark: bool, p: Paint) -> El {
         ));
 
     let theme_label = if dark { "Light theme" } else { "Dark theme" };
+    let theme_icon = if dark { &icons::SUN } else { &icons::MOON };
     let footer = col()
         .w_full()
         .gap(METRICS.gap_sm)
@@ -66,6 +82,7 @@ pub(crate) fn view(state: &AppState, dark: bool, p: Paint) -> El {
         .child(
             Button::new(theme_label)
                 .variant(ButtonVariant::Ghost)
+                .icon(theme_icon)
                 .on_press(move |s: &mut AppState| s.toggle_theme(dark))
                 .build(p.k)
                 .key("sidebar-theme-toggle")
@@ -85,7 +102,9 @@ pub(crate) fn view(state: &AppState, dark: bool, p: Paint) -> El {
                 .px(METRICS.pad_sm)
                 .py(METRICS.pad_xs)
                 .items_center()
-                .child(text("Spool").font(p.page_title()).color(p.text())),
+                .gap(METRICS.gap_sm)
+                .child(icon(&icons::BRAND, METRICS.icon_brand).color(p.accent()))
+                .child(text("Spool").font(p.detail_title()).color(p.text())),
         )
         .child(nav_items)
         .child(footer)
@@ -100,42 +119,82 @@ fn group_label(title: &str, p: Paint) -> El {
         .child(text(title).font(p.label()).color(p.muted()))
 }
 
-fn nav_row(section: Section, selected: bool, badge: Option<String>, p: Paint) -> El {
-    let bg = if selected {
-        p.bg_elevated()
+fn count_pill(label: &str, colors: Option<rune_kit::StateColors>, p: Paint) -> El {
+    match colors {
+        Some(c) => status_pill(label, c, p),
+        None => row()
+            .h_fit()
+            .self_center()
+            .px(METRICS.pad_pill_x)
+            .py(METRICS.pad_pill_y)
+            .items_center()
+            .radius(p.k.radius.sm)
+            .fill(p.bg_elevated())
+            .border(METRICS.border_w, p.border())
+            .child(text(label).font(p.k.ty.small_medium).color(p.muted())),
+    }
+}
+
+fn nav_row(section: Section, selected: bool, badge: Option<El>, p: Paint) -> El {
+    let fill = if selected {
+        p.bg_base()
     } else {
-        p.bg_shell()
+        rune::Color::TRANSPARENT
+    };
+    let border = if selected {
+        p.border()
+    } else {
+        rune::Color::TRANSPARENT
     };
     let fg = if selected { p.text() } else { p.muted() };
+    let font = if selected {
+        p.k.ty.ui_medium
+    } else {
+        p.k.ty.ui
+    };
 
     let mut content = row()
         .key(format!("nav-{}", section.label().to_ascii_lowercase()))
         .w_full()
         .h(METRICS.nav_row_h)
         .px(METRICS.pad_sm)
-        .radius(METRICS.radius_sm)
+        .radius(p.k.radius.sm)
         .items_center()
         .gap(METRICS.gap_sm)
-        .fill(bg)
+        .fill(fill)
+        .hover_fill(p.bg_base())
+        .border(METRICS.border_w, border)
         .on_press(move |s: &mut AppState, _tx: &mut rune::Tx| {
             s.section = section;
         })
-        .child(text(section.label()).font(p.k.ty.ui).color(fg).grow(1.0));
+        .child(selection_bar(selected, p))
+        .child(icon(section_icon(section), METRICS.icon_sm).color(fg))
+        .child(text(section.label()).font(font).color(fg).grow(1.0));
 
-    if let Some(count) = badge {
-        content = content.child(pill(&count, p.bg_surface(), p.muted(), p));
+    if let Some(pill_el) = badge {
+        content = content.child(pill_el);
     }
 
     content
 }
 
 fn tools_nav_row(selected: bool, healthy: bool, has_data: bool, p: Paint) -> El {
-    let bg = if selected {
-        p.bg_elevated()
+    let fill = if selected {
+        p.bg_base()
     } else {
-        p.bg_shell()
+        rune::Color::TRANSPARENT
+    };
+    let border = if selected {
+        p.border()
+    } else {
+        rune::Color::TRANSPARENT
     };
     let fg = if selected { p.text() } else { p.muted() };
+    let font = if selected {
+        p.k.ty.ui_medium
+    } else {
+        p.k.ty.ui
+    };
     let dot_color = if !has_data {
         p.muted()
     } else if healthy {
@@ -149,14 +208,18 @@ fn tools_nav_row(selected: bool, healthy: bool, has_data: bool, p: Paint) -> El 
         .w_full()
         .h(METRICS.nav_row_h)
         .px(METRICS.pad_sm)
-        .radius(METRICS.radius_sm)
+        .radius(p.k.radius.sm)
         .items_center()
         .gap(METRICS.gap_sm)
-        .fill(bg)
+        .fill(fill)
+        .hover_fill(p.bg_base())
+        .border(METRICS.border_w, border)
         .on_press(|s: &mut AppState, _tx: &mut rune::Tx| {
             s.section = Section::Tools;
         })
-        .child(text("Tools").font(p.k.ty.ui).color(fg).grow(1.0))
+        .child(selection_bar(selected, p))
+        .child(icon(section_icon(Section::Tools), METRICS.icon_sm).color(fg))
+        .child(text("Tools").font(font).color(fg).grow(1.0))
         .child(
             el().size(METRICS.dot_size, METRICS.dot_size)
                 .radius(METRICS.radius_pill)
