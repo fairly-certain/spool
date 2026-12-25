@@ -8,7 +8,9 @@ mod sidebar;
 mod tools;
 mod topbar;
 
-use rune::{ColorScheme, Cx, El, col, el, row, text};
+use rune::{
+    ColorScheme, Cx, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, icon, row, text,
+};
 use rune_kit::Divider;
 
 use crate::state::{AppState, Section};
@@ -28,6 +30,7 @@ pub(crate) fn is_dark(state: &AppState, cx: &Cx<AppState>) -> bool {
 pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let dark = is_dark(state, cx);
     let p = Paint::new(dark);
+    let mut layer = Vec::new();
 
     let main_list = match state.section {
         Section::QueueActive | Section::QueueCompleted | Section::QueueFailed => {
@@ -37,7 +40,7 @@ pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         Section::Tools => tools::view(state, p),
     };
 
-    let body = if state.section == Section::Tools {
+    let body = if state.section == Section::Tools || !state.inspector_open {
         row()
             .w_full()
             .grow(1.0)
@@ -61,7 +64,7 @@ pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .fill(p.bg_base())
-        .child(topbar::view(state, p))
+        .child(topbar::view(state, p, &mut layer))
         .child(Divider::horizontal().build(p.k));
 
     if let Some(err) = &state.error {
@@ -83,7 +86,108 @@ pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .child(Divider::vertical().build(p.k))
         .child(content);
 
-    rune_kit::root(shell, Vec::new())
+    rune_kit::root(shell, layer).on_key_preview(handle_global_shortcut)
+}
+
+fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key == Key::Escape {
+        if state.quality_select_open || state.format_select_open {
+            state.close_selects();
+            return true;
+        }
+        if state.error.is_some() {
+            state.error = None;
+            return true;
+        }
+        if state.notice.is_some() {
+            state.notice = None;
+            return true;
+        }
+        if matches!(
+            state.section,
+            Section::LibraryAll | Section::LibraryTranscripts
+        ) && !state.search_query.text.is_empty()
+        {
+            state.search_query = TextEdit::default();
+            state.ensure_selection();
+            return true;
+        }
+        return false;
+    }
+
+    if ev.is_command('1') {
+        state.set_section(Section::QueueActive);
+        return true;
+    }
+    if ev.is_command('2') {
+        state.set_section(Section::QueueCompleted);
+        return true;
+    }
+    if ev.is_command('3') {
+        state.set_section(Section::QueueFailed);
+        return true;
+    }
+    if ev.is_command('4') {
+        state.set_section(Section::LibraryAll);
+        return true;
+    }
+    if ev.is_command('5') {
+        state.set_section(Section::LibraryTranscripts);
+        return true;
+    }
+    if ev.is_command('6') {
+        state.set_section(Section::Tools);
+        return true;
+    }
+    if ev.is_command('l') {
+        tx.focus("topbar-url-input", true);
+        return true;
+    }
+    if ev.is_command('f') {
+        state.set_section(Section::LibraryAll);
+        tx.focus("library-search-input", true);
+        return true;
+    }
+    if ev.is_command('i') {
+        state.toggle_inspector();
+        return true;
+    }
+    if ev.is_command('r') {
+        state.refresh_all();
+        return true;
+    }
+
+    if !tx.text_focused() && !state.quality_select_open && !state.format_select_open {
+        if ev.key == Key::Down {
+            state.move_selection(true);
+            return true;
+        }
+        if ev.key == Key::Up {
+            state.move_selection(false);
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Vertical scrollable viewport with soft overflow edge fade and native Rune scrollbar.
+#[must_use]
+pub(crate) fn scroll_pane(area_key: &str, scroll_key: &str, content: El, p: Paint) -> El {
+    let viewport = col()
+        .grow(1.0)
+        .w_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .pb(METRICS.scroll_bottom_pad)
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(METRICS.gap_md)
+        .child(content);
+    rune_kit::scroll_bar(p.k, area_key, scroll_key, viewport)
+        .grow(1.0)
+        .w_full()
+        .min_w(0.0)
+        .min_h(0.0)
 }
 
 fn status_banner(message: &str, is_error: bool, p: Paint) -> El {
@@ -94,6 +198,8 @@ fn status_banner(message: &str, is_error: bool, p: Paint) -> El {
     };
     row()
         .w_full()
+        .items_center()
+        .gap(METRICS.gap_sm)
         .px(METRICS.pad_outer)
         .py(METRICS.pad_xs)
         .fill(colors.bg)
@@ -102,7 +208,23 @@ fn status_banner(message: &str, is_error: bool, p: Paint) -> El {
                 .font(p.k.ty.small)
                 .color(colors.fg)
                 .wrap()
-                .w_full(),
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            row()
+                .key("status-banner-dismiss")
+                .padding(METRICS.pad_xs)
+                .radius(p.k.radius.sm)
+                .hover_fill(p.bg_elevated())
+                .on_press(move |s: &mut AppState, _tx: &mut Tx| {
+                    if is_error {
+                        s.error = None;
+                    } else {
+                        s.notice = None;
+                    }
+                })
+                .child(icon(&icons::CLOSE, METRICS.icon_sm).color(colors.fg)),
         )
 }
 

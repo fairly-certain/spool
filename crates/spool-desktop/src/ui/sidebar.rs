@@ -5,7 +5,7 @@ use rune_kit::{Button, ButtonVariant, Divider};
 
 use crate::state::{AppState, Section};
 use crate::theme::{METRICS, Paint};
-use crate::ui::{icons, selection_bar, status_pill};
+use crate::ui::{icons, scroll_pane, selection_bar, status_pill};
 
 fn section_icon(section: Section) -> &'static Icon {
     match section {
@@ -26,8 +26,6 @@ pub(crate) fn view(state: &AppState, dark: bool, p: Paint) -> El {
 
     let nav_items = col()
         .w_full()
-        .grow(1.0)
-        .min_h(0.0)
         .gap(METRICS.gap_xs)
         .child(group_label("Queue", p))
         .child(nav_row(
@@ -89,24 +87,38 @@ pub(crate) fn view(state: &AppState, dark: bool, p: Paint) -> El {
                 .w_full(),
         );
 
+    let top_inset = if cfg!(target_os = "macos") {
+        METRICS.sidebar_top_mac
+    } else {
+        METRICS.gap_sm
+    };
+
     col()
         .key("spool-sidebar")
         .w(METRICS.sidebar_w)
         .h_full()
-        .padding(METRICS.pad_card)
+        .min_h(0.0)
+        .px(METRICS.pad_card)
+        .pb(METRICS.pad_card)
         .gap(METRICS.gap_sm)
         .fill(p.bg_shell())
         .child(
             row()
                 .w_full()
+                .pt(top_inset)
                 .px(METRICS.pad_sm)
-                .py(METRICS.pad_xs)
+                .pb(METRICS.pad_xs)
                 .items_center()
                 .gap(METRICS.gap_sm)
                 .child(icon(&icons::BRAND, METRICS.icon_brand).color(p.accent()))
                 .child(text("Spool").font(p.detail_title()).color(p.text())),
         )
-        .child(nav_items)
+        .child(scroll_pane(
+            "sidebar-scroll-area",
+            "sidebar-scroll",
+            nav_items,
+            p,
+        ))
         .child(footer)
 }
 
@@ -165,7 +177,7 @@ fn nav_row(section: Section, selected: bool, badge: Option<El>, p: Paint) -> El 
         .hover_fill(p.bg_base())
         .border(METRICS.border_w, border)
         .on_press(move |s: &mut AppState, _tx: &mut rune::Tx| {
-            s.section = section;
+            s.set_section(section);
         })
         .child(selection_bar(selected, p))
         .child(icon(section_icon(section), METRICS.icon_sm).color(fg))
@@ -215,7 +227,7 @@ fn tools_nav_row(selected: bool, healthy: bool, has_data: bool, p: Paint) -> El 
         .hover_fill(p.bg_base())
         .border(METRICS.border_w, border)
         .on_press(|s: &mut AppState, _tx: &mut rune::Tx| {
-            s.section = Section::Tools;
+            s.set_section(Section::Tools);
         })
         .child(selection_bar(selected, p))
         .child(icon(section_icon(Section::Tools), METRICS.icon_sm).color(fg))

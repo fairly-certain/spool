@@ -47,7 +47,7 @@ impl Section {
     }
 }
 
-/// Video/audio quality options exposed in the top bar segmented control.
+/// Video/audio quality options exposed in the top bar dropdown.
 pub(crate) const QUALITY_OPTIONS: [(VideoQuality, &str); 6] = [
     (VideoQuality::Best, "Best"),
     (VideoQuality::Uhd4k, "4K"),
@@ -57,14 +57,16 @@ pub(crate) const QUALITY_OPTIONS: [(VideoQuality, &str); 6] = [
     (VideoQuality::AudioOnly, "Audio"),
 ];
 
-/// Output file format options exposed in the top bar segmented control.
-pub(crate) const FORMAT_OPTIONS: [(OutputFormat, &str); 6] = [
+/// Output file format options exposed in the top bar dropdown.
+pub(crate) const FORMAT_OPTIONS: [(OutputFormat, &str); 8] = [
     (OutputFormat::Auto, "Auto"),
     (OutputFormat::Mp4, "MP4"),
     (OutputFormat::Mkv, "MKV"),
     (OutputFormat::Webm, "WebM"),
     (OutputFormat::Mp3, "MP3"),
     (OutputFormat::M4a, "M4A"),
+    (OutputFormat::Wav, "WAV"),
+    (OutputFormat::Flac, "FLAC"),
 ];
 
 /// Full desktop UI state.
@@ -75,6 +77,9 @@ pub(crate) struct AppState {
     pub(crate) selected_preset: Preset,
     pub(crate) selected_quality: VideoQuality,
     pub(crate) selected_format: OutputFormat,
+    pub(crate) quality_select_open: bool,
+    pub(crate) format_select_open: bool,
+    pub(crate) inspector_open: bool,
     pub(crate) search_query: TextEdit,
     pub(crate) jobs: Vec<JobRecord>,
     pub(crate) media: Vec<MediaRecord>,
@@ -98,6 +103,9 @@ impl Default for AppState {
             selected_preset: Preset::Best,
             selected_quality: VideoQuality::Best,
             selected_format: OutputFormat::Mp4,
+            quality_select_open: false,
+            format_select_open: false,
+            inspector_open: true,
             search_query: TextEdit::default(),
             jobs: Vec::new(),
             media: Vec::new(),
@@ -176,15 +184,46 @@ impl AppState {
         };
     }
 
-    /// Sets the selected quality from the segmented control index and syncs `selected_preset`.
+    /// Switches the active sidebar section, clears transient notices, and scopes selection.
+    pub(crate) fn set_section(&mut self, section: Section) {
+        self.section = section;
+        self.notice = None;
+        self.close_selects();
+        self.ensure_selection();
+    }
+
+    /// Closes both top-bar dropdown menus.
+    pub(crate) fn close_selects(&mut self) {
+        self.quality_select_open = false;
+        self.format_select_open = false;
+    }
+
+    /// Toggles the right inspector pane visibility.
+    pub(crate) fn toggle_inspector(&mut self) {
+        self.inspector_open = !self.inspector_open;
+    }
+
+    /// Sets the selected quality from index, pairs audio/video formats, and syncs `selected_preset`.
     pub(crate) fn set_quality_index(&mut self, idx: usize) {
         if let Some((quality, _)) = QUALITY_OPTIONS.get(idx) {
             self.selected_quality = *quality;
+            if *quality == VideoQuality::AudioOnly && !self.selected_format.is_audio() {
+                self.selected_format = OutputFormat::M4a;
+            } else if *quality != VideoQuality::AudioOnly && self.selected_format.is_audio() {
+                self.selected_format = OutputFormat::Mp4;
+            }
             self.sync_preset();
         }
     }
 
-    /// Returns the active index for the top-bar quality segmented control.
+    /// Sets the selected quality from a dropdown display label.
+    pub(crate) fn set_quality_by_label(&mut self, label: &str) {
+        if let Some(idx) = QUALITY_OPTIONS.iter().position(|(_, l)| *l == label) {
+            self.set_quality_index(idx);
+        }
+    }
+
+    /// Returns the active index for the top-bar quality control.
     #[must_use]
     pub(crate) fn quality_index(&self) -> usize {
         QUALITY_OPTIONS
@@ -193,21 +232,49 @@ impl AppState {
             .unwrap_or(0)
     }
 
-    /// Sets the selected output format from the segmented control index and syncs `selected_preset`.
+    /// Returns the active display label for the top-bar quality dropdown.
+    #[must_use]
+    pub(crate) fn quality_label(&self) -> &'static str {
+        QUALITY_OPTIONS
+            .get(self.quality_index())
+            .map_or("Best", |(_, label)| *label)
+    }
+
+    /// Sets the selected output format from index, pairs audio/video quality, and syncs `selected_preset`.
     pub(crate) fn set_format_index(&mut self, idx: usize) {
         if let Some((format, _)) = FORMAT_OPTIONS.get(idx) {
             self.selected_format = *format;
+            if format.is_audio() {
+                self.selected_quality = VideoQuality::AudioOnly;
+            } else if self.selected_quality == VideoQuality::AudioOnly {
+                self.selected_quality = VideoQuality::Best;
+            }
             self.sync_preset();
         }
     }
 
-    /// Returns the active index for the top-bar output format segmented control.
+    /// Sets the selected output format from a dropdown display label.
+    pub(crate) fn set_format_by_label(&mut self, label: &str) {
+        if let Some(idx) = FORMAT_OPTIONS.iter().position(|(_, l)| *l == label) {
+            self.set_format_index(idx);
+        }
+    }
+
+    /// Returns the active index for the top-bar output format control.
     #[must_use]
     pub(crate) fn format_index(&self) -> usize {
         FORMAT_OPTIONS
             .iter()
             .position(|(format, _)| *format == self.selected_format)
             .unwrap_or(0)
+    }
+
+    /// Returns the active display label for the top-bar format dropdown.
+    #[must_use]
+    pub(crate) fn format_label(&self) -> &'static str {
+        FORMAT_OPTIONS
+            .get(self.format_index())
+            .map_or("MP4", |(_, label)| *label)
     }
 
     fn sync_preset(&mut self) {
@@ -236,18 +303,15 @@ impl AppState {
                 output_format: self.selected_format,
             });
             self.url_input = TextEdit::default();
-            self.section = Section::QueueActive;
+            self.set_section(Section::QueueActive);
             self.notice = Some("Queued grab.".to_owned());
         } else {
             self.notice = Some("Preview mode: grab not dispatched.".to_owned());
         }
     }
 
-    /// Requests cancellation of the currently selected job.
-    pub(crate) fn cancel_selected_job(&mut self) {
-        let Some(job_id) = self.selected_job_id else {
-            return;
-        };
+    /// Requests cancellation of the specified job.
+    pub(crate) fn cancel_job(&mut self, job_id: JobId) {
         if let Some(backend) = &self.backend {
             backend.send(BackendCommand::CancelJob(job_id));
         } else {
@@ -255,15 +319,50 @@ impl AppState {
         }
     }
 
-    /// Requests retrying the currently selected failed or cancelled job.
-    pub(crate) fn retry_selected_job(&mut self) {
-        let Some(job_id) = self.selected_job_id else {
-            return;
-        };
+    /// Requests cancellation of the currently selected job.
+    pub(crate) fn cancel_selected_job(&mut self) {
+        if let Some(job_id) = self.selected_job_id {
+            self.cancel_job(job_id);
+        }
+    }
+
+    /// Requests retrying the specified failed or cancelled job.
+    pub(crate) fn retry_job(&mut self, job_id: JobId) {
         if let Some(backend) = &self.backend {
             backend.send(BackendCommand::RetryJob(job_id));
         } else {
             self.notice = Some("Preview mode: retry not dispatched.".to_owned());
+        }
+    }
+
+    /// Requests retrying the currently selected failed or cancelled job.
+    pub(crate) fn retry_selected_job(&mut self) {
+        if let Some(job_id) = self.selected_job_id {
+            self.retry_job(job_id);
+        }
+    }
+
+    /// Deletes a media item from the library store.
+    pub(crate) fn delete_media(&mut self, media_id: MediaId) {
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::DeleteMedia(media_id));
+        } else {
+            self.media.retain(|item| item.id != media_id);
+            self.transcripts.remove(&media_id);
+            self.clips.remove(&media_id);
+            self.ensure_selection();
+            self.notice = Some("Preview mode: removed item from library.".to_owned());
+        }
+    }
+
+    /// Reloads the store snapshot and re-probes tools.
+    pub(crate) fn refresh_all(&mut self) {
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::ReloadAll);
+            backend.send(BackendCommand::RefreshTools);
+            self.notice = Some("Refreshing library and tool status...".to_owned());
+        } else {
+            self.notice = Some("Preview mode: snapshot already loaded.".to_owned());
         }
     }
 
@@ -419,20 +518,67 @@ impl AppState {
             .and_then(|id| self.media.iter().find(|item| item.id == id))
     }
 
-    fn ensure_selection(&mut self) {
-        if self.selected_job_id.is_none()
-            || !self
-                .selected_job_id
-                .is_some_and(|id| self.jobs.iter().any(|job| job.id == id))
-        {
-            self.selected_job_id = self.jobs.first().map(|job| job.id);
+    /// Moves selection up or down through the currently filtered list.
+    pub(crate) fn move_selection(&mut self, down: bool) {
+        match self.section {
+            Section::QueueActive | Section::QueueCompleted | Section::QueueFailed => {
+                let ids: Vec<JobId> = self.filtered_jobs().iter().map(|j| j.id).collect();
+                if ids.is_empty() {
+                    self.selected_job_id = None;
+                    return;
+                }
+                let next_idx = match self
+                    .selected_job_id
+                    .and_then(|id| ids.iter().position(|candidate| *candidate == id))
+                {
+                    Some(idx) if down => (idx + 1).min(ids.len() - 1),
+                    Some(idx) => idx.saturating_sub(1),
+                    None => 0,
+                };
+                self.selected_job_id = Some(ids[next_idx]);
+            }
+            Section::LibraryAll | Section::LibraryTranscripts => {
+                let ids: Vec<MediaId> = self.filtered_media().iter().map(|m| m.id).collect();
+                if ids.is_empty() {
+                    self.selected_media_id = None;
+                    return;
+                }
+                let next_idx = match self
+                    .selected_media_id
+                    .and_then(|id| ids.iter().position(|candidate| *candidate == id))
+                {
+                    Some(idx) if down => (idx + 1).min(ids.len() - 1),
+                    Some(idx) => idx.saturating_sub(1),
+                    None => 0,
+                };
+                self.selected_media_id = Some(ids[next_idx]);
+            }
+            Section::Tools => {}
         }
-        if self.selected_media_id.is_none()
-            || !self
-                .selected_media_id
-                .is_some_and(|id| self.media.iter().any(|item| item.id == id))
-        {
-            self.selected_media_id = self.media.first().map(|item| item.id);
+    }
+
+    pub(crate) fn ensure_selection(&mut self) {
+        match self.section {
+            Section::QueueActive | Section::QueueCompleted | Section::QueueFailed => {
+                let visible_ids: Vec<JobId> = self.filtered_jobs().iter().map(|j| j.id).collect();
+                if !self
+                    .selected_job_id
+                    .is_some_and(|id| visible_ids.contains(&id))
+                {
+                    self.selected_job_id = visible_ids.first().copied();
+                }
+            }
+            Section::LibraryAll | Section::LibraryTranscripts => {
+                let visible_ids: Vec<MediaId> =
+                    self.filtered_media().iter().map(|m| m.id).collect();
+                if !self
+                    .selected_media_id
+                    .is_some_and(|id| visible_ids.contains(&id))
+                {
+                    self.selected_media_id = visible_ids.first().copied();
+                }
+            }
+            Section::Tools => {}
         }
     }
 }

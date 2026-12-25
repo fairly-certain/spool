@@ -73,6 +73,7 @@ pub(crate) enum BackendCommand {
     },
     CancelJob(JobId),
     RetryJob(JobId),
+    DeleteMedia(MediaId),
     OpenPath(String),
     RevealPath(String),
     RefreshTools,
@@ -300,6 +301,24 @@ fn run_worker(
                     }
                 }
             }
+            BackendCommand::DeleteMedia(media_id) => match store.delete_media(media_id) {
+                Ok(deleted) => {
+                    if let Ok(snapshot) = load_snapshot(&store) {
+                        drop(evt_tx.send(BackendEvent::Loaded(snapshot)));
+                    }
+                    let msg = if deleted {
+                        "Removed item from library."
+                    } else {
+                        "Media item was not found."
+                    };
+                    drop(evt_tx.send(BackendEvent::Notice(msg.to_owned())));
+                }
+                Err(err) => {
+                    drop(evt_tx.send(BackendEvent::Error(format!(
+                        "Could not delete media item: {err}"
+                    ))));
+                }
+            },
             BackendCommand::OpenPath(path) => {
                 open_or_reveal_path(&path, false, &evt_tx);
             }

@@ -67,3 +67,9 @@ pub(crate) static MOON: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M13.25 9.6A5.5 5.5 0 0 1 6.4 2.75A5.5 5.5 0 1 0 13.25 9.6Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" fill="none"/>"#,
 };
+
+pub(crate) static CLOSE: Icon = Icon {
+    name: "sp-close",
+    view: 16.0,
+    body: r#"<path d="M4.25 4.25L11.75 11.75M11.75 4.25L4.25 11.75" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
+};

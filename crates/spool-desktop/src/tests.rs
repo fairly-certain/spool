@@ -1,4 +1,4 @@
-//! Unit tests for `spool-desktop` fixture scenes, filtering, and preset selection.
+//! Unit tests for `spool-desktop` fixture scenes, filtering, selection, and preset pairing.
 
 use spool_protocol::{JobState, OutputFormat, Preset, ToolKind, VideoQuality};
 
@@ -24,10 +24,16 @@ fn queue_active_fixture_has_expected_counts_and_selection() {
     assert_eq!(progress.and_then(|p| p.percent), Some(64));
 
     assert_eq!(state.filtered_jobs().len(), 2);
-    state.section = Section::QueueCompleted;
+    state.set_section(Section::QueueCompleted);
     assert_eq!(state.filtered_jobs().len(), 1);
-    state.section = Section::QueueFailed;
+    assert_eq!(
+        state.selected_job().map(|j| j.state),
+        Some(JobState::Completed)
+    );
+
+    state.set_section(Section::QueueFailed);
     assert!(state.filtered_jobs().is_empty());
+    assert!(state.selected_job_id.is_none());
 }
 
 #[test]
@@ -44,16 +50,20 @@ fn library_transcript_fixture_filters_by_section_and_search() {
         Some(3)
     );
 
-    state.section = Section::LibraryTranscripts;
+    state.set_section(Section::LibraryTranscripts);
     assert_eq!(state.filtered_media().len(), 2);
 
     state.search_query = rune::TextEdit::new("bounded subprocesses");
+    state.ensure_selection();
     let matches = state.filtered_media();
     assert_eq!(matches.len(), 1);
     assert_eq!(matches[0].id, first_id);
+    assert_eq!(state.selected_media_id, Some(first_id));
 
     state.search_query = rune::TextEdit::new("no-such-phrase-xyz");
+    state.ensure_selection();
     assert!(state.filtered_media().is_empty());
+    assert!(state.selected_media_id.is_none());
 }
 
 #[test]
@@ -72,9 +82,10 @@ fn doctor_degraded_fixture_reports_ffmpeg_failure() {
 }
 
 #[test]
-fn quality_selection_round_trips() {
+fn quality_selection_round_trips_and_pairs_audio_format() {
     let mut state = scene_queue_active();
     assert_eq!(state.selected_quality, VideoQuality::Best);
+    assert_eq!(state.selected_format, OutputFormat::Mp4);
     assert_eq!(state.quality_index(), 0);
 
     state.set_quality_index(1);
@@ -94,17 +105,25 @@ fn quality_selection_round_trips() {
     assert_eq!(state.selected_quality, VideoQuality::Sd480p);
     assert_eq!(state.quality_index(), 4);
 
+    // Selecting Audio quality switches video format to M4A.
     state.set_quality_index(5);
     assert_eq!(state.selected_quality, VideoQuality::AudioOnly);
     assert_eq!(state.quality_index(), 5);
+    assert_eq!(state.selected_format, OutputFormat::M4a);
     assert_eq!(state.selected_preset, Preset::Audio);
 
+    // Selecting a video quality switches audio format back to MP4.
+    state.set_quality_by_label("1080p");
+    assert_eq!(state.selected_quality, VideoQuality::Fhd1080p);
+    assert_eq!(state.selected_format, OutputFormat::Mp4);
+    assert_eq!(state.selected_preset, Preset::Best);
+
     state.set_quality_index(99);
-    assert_eq!(state.selected_quality, VideoQuality::AudioOnly);
+    assert_eq!(state.selected_quality, VideoQuality::Fhd1080p);
 }
 
 #[test]
-fn format_selection_round_trips() {
+fn format_selection_round_trips_all_formats_and_pairs_quality() {
     let mut state = scene_queue_active();
     assert_eq!(state.selected_format, OutputFormat::Mp4);
     assert_eq!(state.format_index(), 1);
@@ -125,6 +144,7 @@ fn format_selection_round_trips() {
     state.set_format_index(4);
     assert_eq!(state.selected_format, OutputFormat::Mp3);
     assert_eq!(state.format_index(), 4);
+    assert_eq!(state.selected_quality, VideoQuality::AudioOnly);
     assert_eq!(state.selected_preset, Preset::Audio);
 
     state.set_format_index(5);
@@ -132,6 +152,35 @@ fn format_selection_round_trips() {
     assert_eq!(state.format_index(), 5);
     assert_eq!(state.selected_preset, Preset::Audio);
 
+    state.set_format_index(6);
+    assert_eq!(state.selected_format, OutputFormat::Wav);
+    assert_eq!(state.format_index(), 6);
+    assert_eq!(state.selected_preset, Preset::Audio);
+
+    state.set_format_index(7);
+    assert_eq!(state.selected_format, OutputFormat::Flac);
+    assert_eq!(state.format_index(), 7);
+    assert_eq!(state.selected_preset, Preset::Audio);
+
+    state.set_format_by_label("MP4");
+    assert_eq!(state.selected_format, OutputFormat::Mp4);
+    assert_eq!(state.selected_quality, VideoQuality::Best);
+    assert_eq!(state.selected_preset, Preset::Best);
+
     state.set_format_index(99);
-    assert_eq!(state.selected_format, OutputFormat::M4a);
+    assert_eq!(state.selected_format, OutputFormat::Mp4);
+}
+
+#[test]
+fn inspector_toggle_and_section_clears_notice() {
+    let mut state = scene_queue_active();
+    assert!(state.inspector_open);
+    state.toggle_inspector();
+    assert!(!state.inspector_open);
+    state.toggle_inspector();
+    assert!(state.inspector_open);
+
+    state.notice = Some("Transient notice".to_owned());
+    state.set_section(Section::QueueCompleted);
+    assert!(state.notice.is_none());
 }

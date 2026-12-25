@@ -15,10 +15,13 @@ use rune_kit::{Kit, StateColors};
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Metrics {
     pub(crate) sidebar_w: f32,
+    pub(crate) sidebar_top_mac: f32,
     pub(crate) window_w: f32,
     pub(crate) window_h: f32,
     pub(crate) topbar_h: f32,
     pub(crate) inspector_w: f32,
+    pub(crate) inspector_label_w: f32,
+    pub(crate) scroll_bottom_pad: f32,
     pub(crate) pad_outer: f32,
     pub(crate) pad_card: f32,
     pub(crate) pad_xs: f32,
@@ -40,6 +43,8 @@ pub(crate) struct Metrics {
     pub(crate) preset_w: f32,
     pub(crate) quality_w: f32,
     pub(crate) format_w: f32,
+    pub(crate) quality_select_w: f32,
+    pub(crate) format_select_w: f32,
     pub(crate) search_w: f32,
     pub(crate) tool_name_w: f32,
     pub(crate) tool_ver_w: f32,
@@ -55,10 +60,13 @@ pub(crate) struct Metrics {
 
 pub(crate) const METRICS: Metrics = Metrics {
     sidebar_w: 204.0,
+    sidebar_top_mac: 34.0,
     window_w: 1160.0,
     window_h: 740.0,
     topbar_h: 52.0,
-    inspector_w: 360.0,
+    inspector_w: 328.0,
+    inspector_label_w: 72.0,
+    scroll_bottom_pad: 32.0,
     pad_outer: 16.0,
     pad_card: 12.0,
     pad_xs: 4.0,
@@ -80,6 +88,8 @@ pub(crate) const METRICS: Metrics = Metrics {
     preset_w: 260.0,
     quality_w: 404.0,
     format_w: 396.0,
+    quality_select_w: 96.0,
+    format_select_w: 96.0,
     search_w: 260.0,
     tool_name_w: 96.0,
     tool_ver_w: 180.0,
@@ -89,7 +99,7 @@ pub(crate) const METRICS: Metrics = Metrics {
     icon_sm: 16.0,
     icon_brand: 20.0,
     radius_bar: 2.0,
-    min_window_w: 880.0,
+    min_window_w: 960.0,
     min_window_h: 560.0,
 };
 

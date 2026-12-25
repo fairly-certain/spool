@@ -6,13 +6,16 @@ use spool_protocol::ToolStatus;
 
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
-use crate::ui::{icons, status_pill};
+use crate::ui::{icons, scroll_pane, status_pill};
 
 pub(crate) fn view(state: &AppState, p: Paint) -> El {
     let header = row()
         .w_full()
         .items_center()
         .gap(METRICS.gap_sm)
+        .px(METRICS.pad_outer)
+        .pt(METRICS.pad_outer)
+        .pb(METRICS.gap_sm)
         .child(
             text(state.section.heading())
                 .font(p.page_title())
@@ -35,18 +38,10 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .key("tools-update-ytdlp-button"),
         );
 
-    let mut content = col()
-        .key("tools-pane")
-        .grow(1.0)
-        .h_full()
-        .min_w(0.0)
-        .min_h(0.0)
-        .padding(METRICS.pad_outer)
-        .gap(METRICS.gap_sm)
-        .child(header);
+    let mut rows = col().w_full().px(METRICS.pad_outer).gap(METRICS.gap_sm);
 
     if state.tools.is_empty() {
-        content = content.child(
+        rows = rows.child(
             col()
                 .w_full()
                 .padding(METRICS.pad_outer)
@@ -56,17 +51,24 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .child(
                     text("No tool checks recorded yet. Click Refresh to probe installed binaries.")
                         .font(p.k.ty.small)
-                        .color(p.muted()),
+                        .color(p.muted())
+                        .wrap(),
                 ),
         );
-        return content;
+    } else {
+        for tool in &state.tools {
+            rows = rows.child(tool_row(tool, p));
+        }
     }
 
-    for tool in &state.tools {
-        content = content.child(tool_row(tool, p));
-    }
-
-    content
+    col()
+        .key("tools-pane")
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(header)
+        .child(scroll_pane("tools-scroll-area", "tools-scroll", rows, p))
 }
 
 fn clean_version(raw: Option<&str>) -> &str {
@@ -127,6 +129,8 @@ fn tool_row(tool: &ToolStatus, p: Paint) -> El {
                     text(path)
                         .font(p.k.ty.mono)
                         .color(p.muted())
+                        .max_lines(1)
+                        .elide_head()
                         .grow(1.0)
                         .min_w(0.0),
                 )

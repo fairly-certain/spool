@@ -1,12 +1,14 @@
 //! Right inspector pane for selected job details or selected media transcript and clips.
 
-use rune::{El, col, icon, row, text};
+use rune::{El, HasPopup, PopupItem, PopupMenu, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, Divider};
 use spool_protocol::{ClipRecord, JobRecord, JobState, MediaRecord, TranscriptRecord};
 
 use crate::state::{AppState, Section, is_active_job};
 use crate::theme::{METRICS, Paint};
-use crate::ui::{format_bytes, format_duration, format_speed, format_timestamp_ms, icons, pill};
+use crate::ui::{
+    format_bytes, format_duration, format_speed, format_timestamp_ms, icons, pill, scroll_pane,
+};
 
 const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
     "Reveal in Finder"
@@ -15,40 +17,41 @@ const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
 };
 
 pub(crate) fn view(state: &AppState, p: Paint) -> El {
-    let mut pane = col()
-        .key("spool-inspector")
-        .w(METRICS.inspector_w)
-        .h_full()
-        .min_h(0.0)
-        .padding(METRICS.pad_outer)
-        .gap(METRICS.gap_md)
-        .fill(p.bg_base());
-
-    match state.section {
+    let body = match state.section {
         Section::QueueActive | Section::QueueCompleted | Section::QueueFailed => {
             if let Some(job) = state.selected_job() {
                 let progress = state.progress.get(&job.id);
-                pane = pane.child(job_inspector(job, progress, p));
+                job_inspector(job, progress, p)
             } else {
-                pane = pane.child(empty_inspector("Select a job to inspect details.", p));
+                empty_inspector("Select a job to inspect details.", p)
             }
         }
         Section::LibraryAll | Section::LibraryTranscripts => {
             if let Some(media) = state.selected_media() {
                 let transcript = state.transcripts.get(&media.id);
                 let clips = state.clips.get(&media.id).map(Vec::as_slice).unwrap_or(&[]);
-                pane = pane.child(media_inspector(media, transcript, clips, p));
+                media_inspector(media, transcript, clips, p)
             } else {
-                pane = pane.child(empty_inspector(
-                    "Select a media item to view its transcript and clips.",
-                    p,
-                ));
+                empty_inspector("Select a media item to view its transcript and clips.", p)
             }
         }
-        Section::Tools => {}
-    }
+        Section::Tools => el(),
+    };
 
-    pane
+    let content = col().w_full().padding(METRICS.pad_outer).child(body);
+
+    col()
+        .key("spool-inspector")
+        .w(METRICS.inspector_w)
+        .h_full()
+        .min_h(0.0)
+        .fill(p.bg_base())
+        .child(scroll_pane(
+            "inspector-scroll-area",
+            "inspector-scroll",
+            content,
+            p,
+        ))
 }
 
 fn empty_inspector(message: &str, p: Paint) -> El {
@@ -81,27 +84,27 @@ fn job_inspector(
                 .w_full(),
         )
         .child(Divider::horizontal().build(p.k))
-        .child(kv_row("State", job.state.as_str(), p))
-        .child(kv_row("Preset", job.preset.as_str(), p))
-        .child(kv_row("Source", &provenance, p));
+        .child(kv_row("State", job.state.as_str(), false, p))
+        .child(kv_row("Preset", job.preset.as_str(), false, p))
+        .child(kv_row("Source", &provenance, false, p));
 
     if let Some(ev) = progress {
         if let Some(pct) = ev.percent {
-            content = content.child(kv_row("Progress", &format!("{pct}%"), p));
+            content = content.child(kv_row("Progress", &format!("{pct}%"), false, p));
         }
         if let Some(speed) = ev.speed_bytes_per_sec {
-            content = content.child(kv_row("Speed", &format_speed(speed), p));
+            content = content.child(kv_row("Speed", &format_speed(speed), false, p));
         }
         if let Some(eta) = ev.eta_seconds {
-            content = content.child(kv_row("ETA", &format!("{eta}s"), p));
+            content = content.child(kv_row("ETA", &format!("{eta}s"), false, p));
         }
         if let Some(msg) = &ev.message {
-            content = content.child(kv_row("Stream", msg, p));
+            content = content.child(kv_row("Stream", msg, false, p));
         }
     }
 
     if let Some(output) = &job.output_path {
-        content = content.child(kv_row("Output", output, p));
+        content = content.child(kv_row("Output", output, true, p));
     }
     if let Some(err) = &job.error {
         let danger = p.danger_colors();
@@ -189,7 +192,7 @@ fn media_inspector(
                 ),
         )
         .child(Divider::horizontal().build(p.k))
-        .child(kv_row("Saved to", &media.file_path, p))
+        .child(kv_row("Saved to", &media.file_path, true, p))
         .child(
             row()
                 .w_full()
@@ -229,6 +232,7 @@ fn media_inspector(
                 format_duration(clip.end_seconds)
             );
             let clip_path = clip.file_path.clone();
+            let clip_path_menu = clip.file_path.clone();
             let clip_name = std::path::Path::new(&clip.file_path)
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -240,17 +244,39 @@ fn media_inspector(
                     .padding(METRICS.pad_sm)
                     .radius(p.k.radius.sm)
                     .fill(p.bg_subtle())
+                    .hover_fill(p.bg_elevated())
                     .border(METRICS.border_w, p.border())
                     .items_center()
                     .gap(METRICS.gap_sm)
-                    .on_press(move |s: &mut AppState, _tx: &mut rune::Tx| {
-                        s.reveal_path(clip_path.clone());
+                    .has_popup(HasPopup::Menu)
+                    .on_press(move |s: &mut AppState, _tx: &mut Tx| {
+                        s.open_path(clip_path.clone());
+                    })
+                    .on_secondary_press(move |_s: &mut AppState, at, tx: &mut Tx| {
+                        let menu = PopupMenu::new()
+                            .item(PopupItem::new("open", "Open"))
+                            .item(PopupItem::new("reveal", REVEAL_LABEL))
+                            .item(PopupItem::new("copy-path", "Copy Path"));
+                        let path_pick = clip_path_menu.clone();
+                        tx.popup_menu(menu, at, move |st: &mut AppState, picked, tx: &mut Tx| {
+                            match picked {
+                                Some("open") => st.open_path(path_pick.clone()),
+                                Some("reveal") => st.reveal_path(path_pick.clone()),
+                                Some("copy-path") => {
+                                    tx.copy(&path_pick);
+                                    st.notice = Some("Path copied to clipboard.".to_owned());
+                                }
+                                _ => {}
+                            }
+                        });
                     })
                     .child(pill(&range_label, p.bg_base(), p.text(), p))
                     .child(
                         text(clip_name)
                             .font(p.k.ty.small)
                             .color(p.muted())
+                            .max_lines(1)
+                            .elide_head()
                             .grow(1.0)
                             .min_w(0.0),
                     ),
@@ -309,8 +335,9 @@ fn copy_path_button(path: String, key: &'static str, p: Paint) -> El {
         .gap(METRICS.gap_xs)
         .radius(p.k.radius.sm)
         .fill(p.bg_subtle())
+        .hover_fill(p.bg_elevated())
         .border(METRICS.border_w, p.border())
-        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
             tx.copy(&path);
             s.notice = Some("Path copied to clipboard.".to_owned());
         })
@@ -318,23 +345,31 @@ fn copy_path_button(path: String, key: &'static str, p: Paint) -> El {
         .child(text("Copy Path").font(p.k.ty.small_medium).color(p.text()))
 }
 
-fn kv_row(label: &str, value: &str, p: Paint) -> El {
+fn kv_row(label: &str, value: &str, elide_path: bool, p: Paint) -> El {
+    let val = if elide_path {
+        text(value)
+            .font(p.k.ty.mono)
+            .color(p.text())
+            .max_lines(1)
+            .elide_head()
+            .grow(1.0)
+            .min_w(0.0)
+    } else {
+        text(value)
+            .font(p.k.ty.mono)
+            .color(p.text())
+            .wrap()
+            .grow(1.0)
+            .min_w(0.0)
+    };
     row()
         .w_full()
-        .items_center()
         .gap(METRICS.gap_sm)
         .child(
             text(label)
                 .font(p.label())
                 .color(p.muted())
-                .w(METRICS.tool_name_w),
+                .w(METRICS.inspector_label_w),
         )
-        .child(
-            text(value)
-                .font(p.k.ty.mono)
-                .color(p.text())
-                .wrap()
-                .grow(1.0)
-                .min_w(0.0),
-        )
+        .child(val)
 }
