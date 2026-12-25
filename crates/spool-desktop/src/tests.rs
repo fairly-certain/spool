@@ -1,6 +1,6 @@
 //! Unit tests for `spool-desktop` fixture scenes, filtering, and preset selection.
 
-use spool_protocol::{JobState, Preset, ToolKind};
+use spool_protocol::{JobState, OutputFormat, Preset, ToolKind, VideoQuality};
 
 use crate::fixtures::{scene_doctor_degraded, scene_library_transcript, scene_queue_active};
 use crate::state::Section;
@@ -72,21 +72,66 @@ fn doctor_degraded_fixture_reports_ffmpeg_failure() {
 }
 
 #[test]
-fn preset_selection_round_trips() {
+fn quality_selection_round_trips() {
     let mut state = scene_queue_active();
+    assert_eq!(state.selected_quality, VideoQuality::Best);
+    assert_eq!(state.quality_index(), 0);
+
+    state.set_quality_index(1);
+    assert_eq!(state.selected_quality, VideoQuality::Uhd4k);
+    assert_eq!(state.quality_index(), 1);
     assert_eq!(state.selected_preset, Preset::Best);
-    assert_eq!(state.preset_index(), 0);
 
-    state.set_preset_index(1);
-    assert_eq!(state.selected_preset, Preset::Video1080p);
-    assert_eq!(state.preset_index(), 1);
+    state.set_quality_index(2);
+    assert_eq!(state.selected_quality, VideoQuality::Fhd1080p);
+    assert_eq!(state.quality_index(), 2);
 
-    state.set_preset_index(2);
+    state.set_quality_index(3);
+    assert_eq!(state.selected_quality, VideoQuality::Hd720p);
+    assert_eq!(state.quality_index(), 3);
+
+    state.set_quality_index(4);
+    assert_eq!(state.selected_quality, VideoQuality::Sd480p);
+    assert_eq!(state.quality_index(), 4);
+
+    state.set_quality_index(5);
+    assert_eq!(state.selected_quality, VideoQuality::AudioOnly);
+    assert_eq!(state.quality_index(), 5);
     assert_eq!(state.selected_preset, Preset::Audio);
 
-    state.set_preset_index(3);
-    assert_eq!(state.selected_preset, Preset::SubsOnly);
+    state.set_quality_index(99);
+    assert_eq!(state.selected_quality, VideoQuality::AudioOnly);
+}
 
-    state.set_preset_index(99);
-    assert_eq!(state.selected_preset, Preset::SubsOnly);
+#[test]
+fn format_selection_round_trips() {
+    let mut state = scene_queue_active();
+    assert_eq!(state.selected_format, OutputFormat::Mp4);
+    assert_eq!(state.format_index(), 1);
+
+    state.set_format_index(0);
+    assert_eq!(state.selected_format, OutputFormat::Auto);
+    assert_eq!(state.format_index(), 0);
+    assert_eq!(state.selected_preset, Preset::Best);
+
+    state.set_format_index(2);
+    assert_eq!(state.selected_format, OutputFormat::Mkv);
+    assert_eq!(state.format_index(), 2);
+
+    state.set_format_index(3);
+    assert_eq!(state.selected_format, OutputFormat::Webm);
+    assert_eq!(state.format_index(), 3);
+
+    state.set_format_index(4);
+    assert_eq!(state.selected_format, OutputFormat::Mp3);
+    assert_eq!(state.format_index(), 4);
+    assert_eq!(state.selected_preset, Preset::Audio);
+
+    state.set_format_index(5);
+    assert_eq!(state.selected_format, OutputFormat::M4a);
+    assert_eq!(state.format_index(), 5);
+    assert_eq!(state.selected_preset, Preset::Audio);
+
+    state.set_format_index(99);
+    assert_eq!(state.selected_format, OutputFormat::M4a);
 }

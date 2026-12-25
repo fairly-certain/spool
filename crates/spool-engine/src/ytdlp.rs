@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 use spool_protocol::{
-    Chapter, FormatDescriptor, JobId, JobState, MediaProbe, PlaylistEntry, Preset, ProgressEvent,
-    ToolKind,
+    Chapter, FormatDescriptor, JobId, JobState, MediaProbe, OutputFormat, PlaylistEntry, Preset,
+    ProgressEvent, ToolKind, VideoQuality,
 };
 use url::Url;
 
@@ -156,6 +156,133 @@ pub fn build_grab_args(
         clip,
         deno_path.map(|path| (ToolKind::Deno, path)),
     )
+}
+
+/// Builds `yt-dlp` format selection and post-processing arguments for a preset,
+/// optional quality ceiling, and optional output container/audio format.
+#[must_use]
+pub fn build_format_args(
+    preset: Preset,
+    quality: Option<VideoQuality>,
+    output_format: Option<OutputFormat>,
+) -> Vec<String> {
+    if preset == Preset::SubsOnly {
+        return vec![
+            "--skip-download".to_owned(),
+            "--write-sub".to_owned(),
+            "--write-auto-sub".to_owned(),
+        ];
+    }
+
+    let wants_audio = output_format.is_some_and(OutputFormat::is_audio)
+        || quality == Some(VideoQuality::AudioOnly)
+        || preset == Preset::Audio;
+
+    if wants_audio {
+        let mut args = vec![
+            "-f".to_owned(),
+            "bestaudio/best".to_owned(),
+            "-x".to_owned(),
+        ];
+        if let Some(fmt) = output_format.filter(|f| f.is_audio()) {
+            args.push("--audio-format".to_owned());
+            args.push(fmt.as_str().to_owned());
+            args.push("--audio-quality".to_owned());
+            args.push("0".to_owned());
+        }
+        return args;
+    }
+
+    let max_height = match quality {
+        Some(VideoQuality::Uhd4k) => Some(2160),
+        Some(VideoQuality::Fhd1080p) => Some(1080),
+        Some(VideoQuality::Hd720p) => Some(720),
+        Some(VideoQuality::Sd480p) => Some(480),
+        Some(VideoQuality::Best | VideoQuality::AudioOnly) => None,
+        None if preset == Preset::Video1080p => Some(1080),
+        None => None,
+    };
+
+    let mut args = Vec::new();
+    match output_format {
+        Some(OutputFormat::Mp4) => {
+            let selector = match max_height {
+                Some(h) => {
+                    format!(
+                        "bv*[height<={h}][ext=mp4]+ba[ext=m4a]/bv*[height<={h}]+ba/b[height<={h}]/b"
+                    )
+                }
+                None => "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b".to_owned(),
+            };
+            args.push("-f".to_owned());
+            args.push(selector);
+            args.push("--merge-output-format".to_owned());
+            args.push("mp4".to_owned());
+        }
+        Some(fmt @ (OutputFormat::Mkv | OutputFormat::Webm)) => {
+            let selector = match max_height {
+                Some(h) => format!("bv*[height<={h}]+ba/b[height<={h}]/b"),
+                None => "bv*+ba/b".to_owned(),
+            };
+            args.push("-f".to_owned());
+            args.push(selector);
+            args.push("--merge-output-format".to_owned());
+            args.push(fmt.as_str().to_owned());
+        }
+        _ => {
+            let selector = match max_height {
+                Some(h) => format!("bv*[height<={h}]+ba/b[height<={h}]/b"),
+                None => "bv*+ba/b".to_owned(),
+            };
+            args.push("-f".to_owned());
+            args.push(selector);
+        }
+    }
+    args
+}
+
+/// Builds arguments for downloading a URL with `yt-dlp` including explicit quality,
+/// output format, JS runtime, `ffmpeg` location, and proxy routing.
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit inputs keep the builder stateless and easy to test"
+)]
+pub fn build_grab_args_full(
+    url: &Url,
+    preset: Preset,
+    quality: Option<VideoQuality>,
+    output_format: Option<OutputFormat>,
+    output_dir: &Path,
+    clip: Option<(u64, u64)>,
+    js_runtime: Option<(ToolKind, &Path)>,
+    ffmpeg_path: Option<&Path>,
+    proxy: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        "--no-playlist".to_owned(),
+        "--newline".to_owned(),
+        "--progress-template".to_owned(),
+        PROGRESS_TEMPLATE.to_owned(),
+        "-P".to_owned(),
+        output_dir.display().to_string(),
+    ];
+
+    if let Some((tool, path)) = js_runtime {
+        args.push("--js-runtimes".to_owned());
+        args.push(format!("{}:{}", tool.binary_name(), path.display()));
+    }
+
+    args.extend(build_format_args(preset, quality, output_format));
+
+    if let Some((start_sec, end_sec)) = clip {
+        args.push("--download-sections".to_owned());
+        args.push(format!("*{start_sec}-{end_sec}"));
+    }
+
+    args.push("--".to_owned());
+    args.push(url.as_str().to_owned());
+    with_ffmpeg_location(with_proxy_arg(args, proxy), ffmpeg_path)
 }
 
 /// Builds arguments for downloading a URL with `yt-dlp` and an explicit JS runtime.
@@ -569,6 +696,65 @@ where
             proxy,
         ),
         ffmpeg_path,
+    );
+    let insert_at = args.len().saturating_sub(2);
+    args.insert(insert_at, "--no-simulate".to_owned());
+    args.insert(insert_at + 1, "--print".to_owned());
+    args.insert(insert_at + 2, "after_move:filepath".to_owned());
+
+    let spec = CommandSpec {
+        program: yt_dlp.to_path_buf(),
+        args,
+        cwd: None,
+        timeout,
+        max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
+        max_stderr_bytes: DEFAULT_MAX_STDERR_BYTES,
+    };
+
+    let output = run_command_streaming(&spec, cancel, |line| {
+        if let Some(event) = parse_progress_line(job_id, line) {
+            on_progress(event);
+        }
+    })?;
+    let file_path = parse_filepath_from_stdout(&output.stdout);
+    Ok(GrabResult { output, file_path })
+}
+
+/// Runs `yt-dlp` to download `url` with explicit quality, output format, JS runtime,
+/// `ffmpeg` location, and optional `--proxy` route.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit inputs keep the runner stateless and easy to test without a builder"
+)]
+pub fn grab_url_full<F>(
+    yt_dlp: &Path,
+    job_id: JobId,
+    url: &Url,
+    preset: Preset,
+    quality: Option<VideoQuality>,
+    output_format: Option<OutputFormat>,
+    output_dir: &Path,
+    clip: Option<(u64, u64)>,
+    js_runtime: Option<(ToolKind, &Path)>,
+    ffmpeg_path: Option<&Path>,
+    proxy: Option<&str>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    mut on_progress: F,
+) -> Result<GrabResult, EngineError>
+where
+    F: FnMut(ProgressEvent),
+{
+    let mut args = build_grab_args_full(
+        url,
+        preset,
+        quality,
+        output_format,
+        output_dir,
+        clip,
+        js_runtime,
+        ffmpeg_path,
+        proxy,
     );
     let insert_at = args.len().saturating_sub(2);
     args.insert(insert_at, "--no-simulate".to_owned());
@@ -1056,5 +1242,90 @@ not json at all
                 },
             ]
         );
+    }
+
+    #[test]
+    fn build_format_args_handles_quality_and_output_format() {
+        assert_eq!(
+            build_format_args(
+                Preset::Best,
+                Some(VideoQuality::Fhd1080p),
+                Some(OutputFormat::Mp4)
+            ),
+            vec![
+                "-f",
+                "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b",
+                "--merge-output-format",
+                "mp4",
+            ]
+        );
+
+        assert_eq!(
+            build_format_args(
+                Preset::Best,
+                Some(VideoQuality::Hd720p),
+                Some(OutputFormat::Mkv)
+            ),
+            vec![
+                "-f",
+                "bv*[height<=720]+ba/b[height<=720]/b",
+                "--merge-output-format",
+                "mkv",
+            ]
+        );
+
+        assert_eq!(
+            build_format_args(Preset::Best, None, Some(OutputFormat::Mp3)),
+            vec![
+                "-f",
+                "bestaudio/best",
+                "-x",
+                "--audio-format",
+                "mp3",
+                "--audio-quality",
+                "0",
+            ]
+        );
+
+        assert_eq!(
+            build_format_args(
+                Preset::Best,
+                Some(VideoQuality::Uhd4k),
+                Some(OutputFormat::Auto)
+            ),
+            vec!["-f", "bv*[height<=2160]+ba/b[height<=2160]/b"]
+        );
+
+        assert_eq!(
+            build_format_args(
+                Preset::SubsOnly,
+                Some(VideoQuality::Fhd1080p),
+                Some(OutputFormat::Mp4)
+            ),
+            vec!["--skip-download", "--write-sub", "--write-auto-sub"]
+        );
+    }
+
+    #[test]
+    fn build_grab_args_full_places_double_dash_before_url() {
+        let url = Url::parse("https://example.com/watch?v=full").unwrap();
+        let args = build_grab_args_full(
+            &url,
+            Preset::Best,
+            Some(VideoQuality::Fhd1080p),
+            Some(OutputFormat::Mp4),
+            Path::new("/tmp/out"),
+            Some((5, 20)),
+            Some((ToolKind::Deno, Path::new("/opt/homebrew/bin/deno"))),
+            Some(Path::new("/opt/homebrew/bin/ffmpeg")),
+            Some("http://127.0.0.1:8080"),
+        );
+        assert!(args.contains(&"--merge-output-format".to_owned()));
+        assert!(args.contains(&"mp4".to_owned()));
+        assert!(args.contains(&"--proxy".to_owned()));
+        assert!(args.contains(&"--ffmpeg-location".to_owned()));
+        let len = args.len();
+        assert_eq!(args[len - 2], "--");
+        assert_eq!(args[len - 1], url.as_str());
     }
 }

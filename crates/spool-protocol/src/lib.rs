@@ -220,6 +220,128 @@ impl Preset {
     }
 }
 
+/// Explicit video or audio quality selection for a media download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VideoQuality {
+    Best,
+    Uhd4k,
+    Fhd1080p,
+    Hd720p,
+    Sd480p,
+    AudioOnly,
+}
+
+impl VideoQuality {
+    /// Returns the stable CLI/storage string for this quality.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Best => "best",
+            Self::Uhd4k => "4k",
+            Self::Fhd1080p => "1080p",
+            Self::Hd720p => "720p",
+            Self::Sd480p => "480p",
+            Self::AudioOnly => "audio",
+        }
+    }
+
+    /// Returns the human-readable label for this quality.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Best => "Best",
+            Self::Uhd4k => "4K",
+            Self::Fhd1080p => "1080p",
+            Self::Hd720p => "720p",
+            Self::Sd480p => "480p",
+            Self::AudioOnly => "Audio",
+        }
+    }
+
+    /// Parses a quality string (including `"2160p"` and `"audio-only"` aliases).
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "best" => Some(Self::Best),
+            "4k" | "2160p" => Some(Self::Uhd4k),
+            "1080p" => Some(Self::Fhd1080p),
+            "720p" => Some(Self::Hd720p),
+            "480p" => Some(Self::Sd480p),
+            "audio" | "audio-only" => Some(Self::AudioOnly),
+            _ => None,
+        }
+    }
+}
+
+/// Target output file container or audio format for a media download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OutputFormat {
+    Auto,
+    Mp4,
+    Mkv,
+    Webm,
+    Mp3,
+    M4a,
+    Wav,
+    Flac,
+}
+
+impl OutputFormat {
+    /// Returns the stable CLI/storage string for this output format.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Mp4 => "mp4",
+            Self::Mkv => "mkv",
+            Self::Webm => "webm",
+            Self::Mp3 => "mp3",
+            Self::M4a => "m4a",
+            Self::Wav => "wav",
+            Self::Flac => "flac",
+        }
+    }
+
+    /// Returns the human-readable label for this output format.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Mp4 => "MP4",
+            Self::Mkv => "MKV",
+            Self::Webm => "WebM",
+            Self::Mp3 => "MP3",
+            Self::M4a => "M4A",
+            Self::Wav => "WAV",
+            Self::Flac => "FLAC",
+        }
+    }
+
+    /// Returns `true` when this format extracts an audio-only file.
+    #[must_use]
+    pub const fn is_audio(self) -> bool {
+        matches!(self, Self::Mp3 | Self::M4a | Self::Wav | Self::Flac)
+    }
+
+    /// Parses an output format string into an [`OutputFormat`].
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "mp4" => Some(Self::Mp4),
+            "mkv" => Some(Self::Mkv),
+            "webm" => Some(Self::Webm),
+            "mp3" => Some(Self::Mp3),
+            "m4a" => Some(Self::M4a),
+            "wav" => Some(Self::Wav),
+            "flac" => Some(Self::Flac),
+            _ => None,
+        }
+    }
+}
+
 /// External CLI tools supervised by `spool-engine`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -487,6 +609,62 @@ mod tests {
             assert_eq!(json, Some(format!("\"{}\"", preset.as_str())));
         }
         assert_eq!(Preset::parse("4k"), None);
+    }
+
+    #[test]
+    fn video_quality_round_trips_and_aliases() {
+        let all = [
+            (VideoQuality::Best, "best", "Best"),
+            (VideoQuality::Uhd4k, "4k", "4K"),
+            (VideoQuality::Fhd1080p, "1080p", "1080p"),
+            (VideoQuality::Hd720p, "720p", "720p"),
+            (VideoQuality::Sd480p, "480p", "480p"),
+            (VideoQuality::AudioOnly, "audio", "Audio"),
+        ];
+        for (quality, expected_str, expected_label) in all {
+            assert_eq!(quality.as_str(), expected_str);
+            assert_eq!(quality.label(), expected_label);
+            assert_eq!(VideoQuality::parse(expected_str), Some(quality));
+            let json = serde_json::to_string(&quality).ok();
+            assert!(json.is_some());
+            if let Some(raw) = json {
+                let decoded: Result<VideoQuality, _> = serde_json::from_str(&raw);
+                assert_eq!(decoded.ok(), Some(quality));
+            }
+        }
+        assert_eq!(VideoQuality::parse("2160p"), Some(VideoQuality::Uhd4k));
+        assert_eq!(
+            VideoQuality::parse("audio-only"),
+            Some(VideoQuality::AudioOnly)
+        );
+        assert_eq!(VideoQuality::parse("144p"), None);
+    }
+
+    #[test]
+    fn output_format_round_trips_and_is_audio() {
+        let all = [
+            (OutputFormat::Auto, "auto", "Auto", false),
+            (OutputFormat::Mp4, "mp4", "MP4", false),
+            (OutputFormat::Mkv, "mkv", "MKV", false),
+            (OutputFormat::Webm, "webm", "WebM", false),
+            (OutputFormat::Mp3, "mp3", "MP3", true),
+            (OutputFormat::M4a, "m4a", "M4A", true),
+            (OutputFormat::Wav, "wav", "WAV", true),
+            (OutputFormat::Flac, "flac", "FLAC", true),
+        ];
+        for (fmt, expected_str, expected_label, is_audio) in all {
+            assert_eq!(fmt.as_str(), expected_str);
+            assert_eq!(fmt.label(), expected_label);
+            assert_eq!(fmt.is_audio(), is_audio);
+            assert_eq!(OutputFormat::parse(expected_str), Some(fmt));
+            let json = serde_json::to_string(&fmt).ok();
+            assert_eq!(json, Some(format!("\"{expected_str}\"")));
+            if let Some(raw) = json {
+                let decoded: Result<OutputFormat, _> = serde_json::from_str(&raw);
+                assert_eq!(decoded.ok(), Some(fmt));
+            }
+        }
+        assert_eq!(OutputFormat::parse("avi"), None);
     }
 
     #[test]

@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use rune::{ColorScheme, TextEdit};
 use spool_protocol::{
-    ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord, Preset, ProgressEvent,
-    ToolStatus, TranscriptRecord,
+    ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord, OutputFormat, Preset,
+    ProgressEvent, ToolStatus, TranscriptRecord, VideoQuality,
 };
 
 use crate::backend::{BackendCommand, BackendEvent, BackendHandle};
@@ -47,12 +47,24 @@ impl Section {
     }
 }
 
-/// Presets exposed in the top bar segmented control.
-pub(crate) const PRESET_OPTIONS: [(Preset, &str); 4] = [
-    (Preset::Best, "Best"),
-    (Preset::Video1080p, "1080p"),
-    (Preset::Audio, "Audio"),
-    (Preset::SubsOnly, "Subs"),
+/// Video/audio quality options exposed in the top bar segmented control.
+pub(crate) const QUALITY_OPTIONS: [(VideoQuality, &str); 6] = [
+    (VideoQuality::Best, "Best"),
+    (VideoQuality::Uhd4k, "4K"),
+    (VideoQuality::Fhd1080p, "1080p"),
+    (VideoQuality::Hd720p, "720p"),
+    (VideoQuality::Sd480p, "480p"),
+    (VideoQuality::AudioOnly, "Audio"),
+];
+
+/// Output file format options exposed in the top bar segmented control.
+pub(crate) const FORMAT_OPTIONS: [(OutputFormat, &str); 6] = [
+    (OutputFormat::Auto, "Auto"),
+    (OutputFormat::Mp4, "MP4"),
+    (OutputFormat::Mkv, "MKV"),
+    (OutputFormat::Webm, "WebM"),
+    (OutputFormat::Mp3, "MP3"),
+    (OutputFormat::M4a, "M4A"),
 ];
 
 /// Full desktop UI state.
@@ -61,6 +73,8 @@ pub(crate) struct AppState {
     pub(crate) section: Section,
     pub(crate) url_input: TextEdit,
     pub(crate) selected_preset: Preset,
+    pub(crate) selected_quality: VideoQuality,
+    pub(crate) selected_format: OutputFormat,
     pub(crate) search_query: TextEdit,
     pub(crate) jobs: Vec<JobRecord>,
     pub(crate) media: Vec<MediaRecord>,
@@ -82,6 +96,8 @@ impl Default for AppState {
             section: Section::QueueActive,
             url_input: TextEdit::default(),
             selected_preset: Preset::Best,
+            selected_quality: VideoQuality::Best,
+            selected_format: OutputFormat::Mp4,
             search_query: TextEdit::default(),
             jobs: Vec::new(),
             media: Vec::new(),
@@ -151,22 +167,6 @@ impl AppState {
         true
     }
 
-    /// Sets the selected preset from the segmented control index.
-    pub(crate) fn set_preset_index(&mut self, idx: usize) {
-        if let Some((preset, _)) = PRESET_OPTIONS.get(idx) {
-            self.selected_preset = *preset;
-        }
-    }
-
-    /// Returns the active index for the top-bar preset segmented control.
-    #[must_use]
-    pub(crate) fn preset_index(&self) -> usize {
-        PRESET_OPTIONS
-            .iter()
-            .position(|(preset, _)| *preset == self.selected_preset)
-            .unwrap_or(0)
-    }
-
     /// Toggles between dark and light appearance.
     pub(crate) fn toggle_theme(&mut self, currently_dark: bool) {
         self.appearance = if currently_dark {
@@ -176,7 +176,51 @@ impl AppState {
         };
     }
 
-    /// Submits the current URL input and preset to the background worker.
+    /// Sets the selected quality from the segmented control index and syncs `selected_preset`.
+    pub(crate) fn set_quality_index(&mut self, idx: usize) {
+        if let Some((quality, _)) = QUALITY_OPTIONS.get(idx) {
+            self.selected_quality = *quality;
+            self.sync_preset();
+        }
+    }
+
+    /// Returns the active index for the top-bar quality segmented control.
+    #[must_use]
+    pub(crate) fn quality_index(&self) -> usize {
+        QUALITY_OPTIONS
+            .iter()
+            .position(|(quality, _)| *quality == self.selected_quality)
+            .unwrap_or(0)
+    }
+
+    /// Sets the selected output format from the segmented control index and syncs `selected_preset`.
+    pub(crate) fn set_format_index(&mut self, idx: usize) {
+        if let Some((format, _)) = FORMAT_OPTIONS.get(idx) {
+            self.selected_format = *format;
+            self.sync_preset();
+        }
+    }
+
+    /// Returns the active index for the top-bar output format segmented control.
+    #[must_use]
+    pub(crate) fn format_index(&self) -> usize {
+        FORMAT_OPTIONS
+            .iter()
+            .position(|(format, _)| *format == self.selected_format)
+            .unwrap_or(0)
+    }
+
+    fn sync_preset(&mut self) {
+        self.selected_preset = if self.selected_format.is_audio()
+            || self.selected_quality == VideoQuality::AudioOnly
+        {
+            Preset::Audio
+        } else {
+            Preset::Best
+        };
+    }
+
+    /// Submits the current URL input, quality, and output format to the background worker.
     pub(crate) fn submit_grab(&mut self) {
         let trimmed = self.url_input.text.trim().to_owned();
         if trimmed.is_empty() {
@@ -188,6 +232,8 @@ impl AppState {
             backend.send(BackendCommand::Grab {
                 url: trimmed,
                 preset: self.selected_preset,
+                quality: self.selected_quality,
+                output_format: self.selected_format,
             });
             self.url_input = TextEdit::default();
             self.section = Section::QueueActive;

@@ -4,10 +4,12 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 
 use serde_json::{Value, json};
-use spool_protocol::{JobId, JobState, MediaId, Preset, SubscriptionId};
+use spool_protocol::{
+    JobId, JobState, MediaId, OutputFormat, Preset, SubscriptionId, VideoQuality,
+};
 use uuid::Uuid;
 
-use crate::ops::{SpoolOps, TranscriptFormat};
+use crate::ops::{GrabRequest, SpoolOps, TranscriptFormat};
 
 const MAX_LINE_BYTES: u64 = 16 * 1024 * 1024;
 const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2024-11-05"];
@@ -218,6 +220,18 @@ fn call_grab(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
         Some(raw) => Preset::parse(raw).ok_or_else(|| format!("invalid preset '{raw}'"))?,
         None => Preset::Best,
     };
+    let quality = match opt_str(args, "quality") {
+        Some(raw) => {
+            Some(VideoQuality::parse(raw).ok_or_else(|| format!("invalid quality '{raw}'"))?)
+        }
+        None => None,
+    };
+    let output_format = match opt_str(args, "format") {
+        Some(raw) => {
+            Some(OutputFormat::parse(raw).ok_or_else(|| format!("invalid format '{raw}'"))?)
+        }
+        None => None,
+    };
     let clip = match (opt_str(args, "clip_from"), opt_str(args, "clip_to")) {
         (Some(from), Some(to)) => Some((from, to)),
         (None, None) => None,
@@ -228,7 +242,15 @@ fn call_grab(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
     let output_dir = opt_str(args, "output_dir").map(Path::new);
     let route = opt_str(args, "route");
     let outcome = ops
-        .grab(url, preset, clip, output_dir, route)
+        .grab(GrabRequest {
+            url,
+            preset,
+            quality,
+            output_format,
+            clip,
+            output_dir,
+            route,
+        })
         .map_err(|e| e.to_string())?;
     serde_json::to_value(outcome).map_err(|e| e.to_string())
 }
@@ -524,6 +546,16 @@ fn tool_definitions() -> Value {
                         "type": "string",
                         "enum": ["best", "video1080p", "audio", "subs-only", "clip"],
                         "description": "Download preset (default: best)."
+                    },
+                    "quality": {
+                        "type": "string",
+                        "enum": ["best", "4k", "1080p", "720p", "480p", "audio"],
+                        "description": "Optional quality ceiling."
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["auto", "mp4", "mkv", "webm", "mp3", "m4a", "wav", "flac"],
+                        "description": "Optional output container or audio format."
                     },
                     "clip_from": { "type": "string", "description": "Optional start timestamp (SS, MM:SS, or HH:MM:SS)." },
                     "clip_to": { "type": "string", "description": "Optional end timestamp (SS, MM:SS, or HH:MM:SS)." },

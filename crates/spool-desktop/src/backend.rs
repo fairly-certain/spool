@@ -15,10 +15,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use spool_core::validate_media_url;
-use spool_engine::{ToolDoctor, grab_url_routed_with_js_runtime, probe_url_routed};
+use spool_engine::{ToolDoctor, grab_url_full, probe_url_routed};
 use spool_protocol::{
-    ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord, Preset, ProgressEvent, ToolKind,
-    ToolStatus, TranscriptRecord,
+    ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord, OutputFormat, Preset,
+    ProgressEvent, ToolKind, ToolStatus, TranscriptRecord, VideoQuality,
 };
 use spool_store::SpoolStore;
 
@@ -65,7 +65,12 @@ pub(crate) struct StoreSnapshot {
 #[derive(Debug)]
 pub(crate) enum BackendCommand {
     ReloadAll,
-    Grab { url: String, preset: Preset },
+    Grab {
+        url: String,
+        preset: Preset,
+        quality: VideoQuality,
+        output_format: OutputFormat,
+    },
     CancelJob(JobId),
     RetryJob(JobId),
     OpenPath(String),
@@ -225,13 +230,22 @@ fn run_worker(
                     drop(evt_tx.send(BackendEvent::Error(format!("yt-dlp update failed: {err}"))));
                 }
             },
-            BackendCommand::Grab { url, preset } => {
+            BackendCommand::Grab {
+                url,
+                preset,
+                quality,
+                output_format,
+            } => {
                 handle_grab(
                     &store,
                     &doctor,
                     &paths,
-                    &url,
-                    preset,
+                    GrabRequest {
+                        raw_url: &url,
+                        preset,
+                        quality: Some(quality),
+                        output_format: Some(output_format),
+                    },
                     &evt_tx,
                     &cancel_flags,
                 );
@@ -265,8 +279,12 @@ fn run_worker(
                                 &store,
                                 &doctor,
                                 &paths,
-                                &job.url,
-                                job.preset,
+                                GrabRequest {
+                                    raw_url: &job.url,
+                                    preset: job.preset,
+                                    quality: None,
+                                    output_format: None,
+                                },
                                 &evt_tx,
                                 &cancel_flags,
                             );
@@ -293,15 +311,27 @@ fn run_worker(
     }
 }
 
+struct GrabRequest<'a> {
+    raw_url: &'a str,
+    preset: Preset,
+    quality: Option<VideoQuality>,
+    output_format: Option<OutputFormat>,
+}
+
 fn handle_grab(
     store: &SpoolStore,
     doctor: &ToolDoctor,
     paths: &SpoolPaths,
-    raw_url: &str,
-    preset: Preset,
+    req: GrabRequest<'_>,
     evt_tx: &Sender<BackendEvent>,
     cancel_flags: &Arc<std::sync::Mutex<HashMap<JobId, Arc<AtomicBool>>>>,
 ) {
+    let GrabRequest {
+        raw_url,
+        preset,
+        quality,
+        output_format,
+    } = req;
     let url = match validate_media_url(raw_url) {
         Ok(url) => url,
         Err(err) => {
@@ -382,11 +412,13 @@ fn handle_grab(
 
     drop(store.transition_job(job_id, JobState::Downloading, None, None, None, now_ms()));
     let progress_tx = evt_tx.clone();
-    let result = grab_url_routed_with_js_runtime(
+    let result = grab_url_full(
         &yt_dlp,
         job_id,
         &url,
         preset,
+        quality,
+        output_format,
         &paths.library_dir,
         None,
         js_runtime

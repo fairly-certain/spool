@@ -12,9 +12,9 @@ use spool_core::{
 };
 use spool_engine::{EngineError, FrameExtractOptions, ToolDoctor};
 use spool_protocol::{
-    ClipId, ClipRecord, JobId, JobRecord, JobState, MediaId, MediaProbe, MediaRecord,
+    ClipId, ClipRecord, JobId, JobRecord, JobState, MediaId, MediaProbe, MediaRecord, OutputFormat,
     PlaylistEntry, Preset, SubscriptionId, SubscriptionRecord, ToolKind, ToolStatus,
-    TranscriptSegment,
+    TranscriptSegment, VideoQuality,
 };
 use spool_store::{SpoolStore, StoreError};
 use uuid::Uuid;
@@ -73,6 +73,18 @@ impl TranscriptFormat {
             _ => None,
         }
     }
+}
+
+/// Parameters for [`SpoolOps::grab`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GrabRequest<'a> {
+    pub url: &'a str,
+    pub preset: Preset,
+    pub quality: Option<VideoQuality>,
+    pub output_format: Option<OutputFormat>,
+    pub clip: Option<(&'a str, &'a str)>,
+    pub output_dir: Option<&'a Path>,
+    pub route: Option<&'a str>,
 }
 
 /// Result returned by [`SpoolOps::grab`].
@@ -289,17 +301,10 @@ impl SpoolOps {
     }
 
     /// Queues, probes, downloads, and records a media item in SQLite.
-    pub(crate) fn grab(
-        &self,
-        raw_url: &str,
-        preset: Preset,
-        clip: Option<(&str, &str)>,
-        output_dir: Option<&Path>,
-        route: Option<&str>,
-    ) -> Result<GrabOutcome, OpsError> {
-        let url = validate_media_url(raw_url)?;
-        let proxy = resolve_proxy(route)?;
-        let clip_range = match clip {
+    pub(crate) fn grab(&self, req: GrabRequest<'_>) -> Result<GrabOutcome, OpsError> {
+        let url = validate_media_url(req.url)?;
+        let proxy = resolve_proxy(req.route)?;
+        let clip_range = match req.clip {
             Some((from_raw, to_raw)) => {
                 let start = parse_timestamp_seconds(from_raw)?;
                 let end = parse_timestamp_seconds(to_raw)?;
@@ -315,7 +320,7 @@ impl SpoolOps {
         let initial_job = JobRecord {
             id: job_id,
             url: url.as_str().to_owned(),
-            preset,
+            preset: req.preset,
             state: JobState::Queued,
             source_agent: self.agent.clone(),
             media_id: None,
@@ -354,7 +359,7 @@ impl SpoolOps {
             .flatten()
             .map(PathBuf::from);
 
-        let target_dir = output_dir.unwrap_or(&self.paths.library_dir);
+        let target_dir = req.output_dir.unwrap_or(&self.paths.library_dir);
         if let Err(err) = fs::create_dir_all(target_dir) {
             let msg = format!(
                 "failed to create output directory '{}': {err}",
@@ -387,11 +392,13 @@ impl SpoolOps {
             self.store
                 .transition_job(job_id, JobState::Downloading, None, None, None, now_ms())?;
 
-        let grab_result = match spool_engine::grab_url_routed_with_js_runtime(
+        let grab_result = match spool_engine::grab_url_full(
             &yt_dlp,
             job_id,
             &url,
-            preset,
+            req.preset,
+            req.quality,
+            req.output_format,
             target_dir,
             clip_range,
             js_runtime
@@ -412,7 +419,7 @@ impl SpoolOps {
         };
 
         let file_path_str = grab_result.file_path.map(|p| p.display().to_string());
-        let media = if preset == Preset::SubsOnly {
+        let media = if req.preset == Preset::SubsOnly {
             None
         } else if let Some(ref path_str) = file_path_str {
             let size_bytes = fs::metadata(path_str).map(|m| m.len()).unwrap_or(0);
@@ -831,7 +838,15 @@ impl SpoolOps {
             let mut grabbed = Vec::new();
             if grab {
                 for entry in &new_entries {
-                    let outcome = self.grab(&entry.url, sub.preset, None, None, route)?;
+                    let outcome = self.grab(GrabRequest {
+                        url: &entry.url,
+                        preset: sub.preset,
+                        quality: None,
+                        output_format: None,
+                        clip: None,
+                        output_dir: None,
+                        route,
+                    })?;
                     grabbed.push(outcome.file_path.unwrap_or_else(|| entry.url.clone()));
                 }
             }

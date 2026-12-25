@@ -11,11 +11,13 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use spool_engine::ToolDoctor;
-use spool_protocol::{JobId, JobState, MediaId, Preset, SubscriptionId};
+use spool_protocol::{
+    JobId, JobState, MediaId, OutputFormat, Preset, SubscriptionId, VideoQuality,
+};
 use spool_store::SpoolStore;
 use uuid::Uuid;
 
-use crate::ops::{OpsError, SpoolOps, TranscriptFormat, parse_range};
+use crate::ops::{GrabRequest, OpsError, SpoolOps, TranscriptFormat, parse_range};
 use crate::paths::SpoolPaths;
 
 #[derive(Debug, Parser)]
@@ -59,6 +61,12 @@ enum Command {
         url: Option<String>,
         #[arg(long, value_enum, default_value_t = PresetArg::Best)]
         preset: PresetArg,
+        /// Explicit quality ceiling (best, 4k, 1080p, 720p, 480p, audio).
+        #[arg(long, value_enum)]
+        quality: Option<VideoQualityArg>,
+        /// Target output container or audio format (auto, mp4, mkv, webm, mp3, m4a, wav, flac).
+        #[arg(long, value_enum)]
+        format: Option<OutputFormatArg>,
         /// Optional timestamp range to download (START-END).
         #[arg(long)]
         clip: Option<String>,
@@ -175,6 +183,60 @@ impl From<PresetArg> for Preset {
             PresetArg::Audio => Self::Audio,
             PresetArg::SubsOnly => Self::SubsOnly,
             PresetArg::Clip => Self::Clip,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum VideoQualityArg {
+    Best,
+    #[value(name = "4k")]
+    Uhd4k,
+    #[value(name = "1080p")]
+    Fhd1080p,
+    #[value(name = "720p")]
+    Hd720p,
+    #[value(name = "480p")]
+    Sd480p,
+    Audio,
+}
+
+impl From<VideoQualityArg> for VideoQuality {
+    fn from(value: VideoQualityArg) -> Self {
+        match value {
+            VideoQualityArg::Best => Self::Best,
+            VideoQualityArg::Uhd4k => Self::Uhd4k,
+            VideoQualityArg::Fhd1080p => Self::Fhd1080p,
+            VideoQualityArg::Hd720p => Self::Hd720p,
+            VideoQualityArg::Sd480p => Self::Sd480p,
+            VideoQualityArg::Audio => Self::AudioOnly,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum OutputFormatArg {
+    Auto,
+    Mp4,
+    Mkv,
+    Webm,
+    Mp3,
+    M4a,
+    Wav,
+    Flac,
+}
+
+impl From<OutputFormatArg> for OutputFormat {
+    fn from(value: OutputFormatArg) -> Self {
+        match value {
+            OutputFormatArg::Auto => Self::Auto,
+            OutputFormatArg::Mp4 => Self::Mp4,
+            OutputFormatArg::Mkv => Self::Mkv,
+            OutputFormatArg::Webm => Self::Webm,
+            OutputFormatArg::Mp3 => Self::Mp3,
+            OutputFormatArg::M4a => Self::M4a,
+            OutputFormatArg::Wav => Self::Wav,
+            OutputFormatArg::Flac => Self::Flac,
         }
     }
 }
@@ -334,6 +396,8 @@ fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
         Command::Grab {
             url,
             preset,
+            quality,
+            format,
             clip,
             output_dir,
             route,
@@ -367,13 +431,15 @@ fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
             }
 
             let clip_pair = clip.as_deref().map(parse_range).transpose()?;
-            let outcome = ops.grab(
-                &resolved_url,
-                (*preset).into(),
-                clip_pair,
-                output_dir.as_deref(),
-                route.as_deref(),
-            )?;
+            let outcome = ops.grab(GrabRequest {
+                url: &resolved_url,
+                preset: (*preset).into(),
+                quality: quality.map(Into::into),
+                output_format: format.map(Into::into),
+                clip: clip_pair,
+                output_dir: output_dir.as_deref(),
+                route: route.as_deref(),
+            })?;
             if *to_shelf && let Some(ref file_path) = outcome.file_path {
                 ops.send_text_to_shelf(file_path, "Spool Download")?;
             }
