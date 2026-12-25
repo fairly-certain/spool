@@ -1,5 +1,6 @@
 //! Shared application operations backing both the `spool` CLI and stdio MCP server.
 
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,8 +12,9 @@ use spool_core::{
 };
 use spool_engine::{EngineError, FrameExtractOptions, ToolDoctor};
 use spool_protocol::{
-    ClipId, ClipRecord, JobId, JobRecord, JobState, MediaId, MediaProbe, MediaRecord, Preset,
-    ToolKind, ToolStatus, TranscriptSegment,
+    ClipId, ClipRecord, JobId, JobRecord, JobState, MediaId, MediaProbe, MediaRecord,
+    PlaylistEntry, Preset, SubscriptionId, SubscriptionRecord, ToolKind, ToolStatus,
+    TranscriptSegment,
 };
 use spool_store::{SpoolStore, StoreError};
 use uuid::Uuid;
@@ -129,6 +131,68 @@ pub(crate) struct DoctorOutcome {
     pub update: Option<DoctorUpdateOutcome>,
 }
 
+/// Per-subscription poll summary in [`SubPollReport`].
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SubPollItem {
+    pub subscription_id: SubscriptionId,
+    pub url: String,
+    pub title: Option<String>,
+    pub new_entries: Vec<PlaylistEntry>,
+    pub skipped_existing: usize,
+    pub grabbed: Vec<String>,
+}
+
+/// Result returned by [`SpoolOps::subs_poll`].
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SubPollReport {
+    pub polled: usize,
+    pub items: Vec<SubPollItem>,
+}
+
+/// Best-effort Unix socket ping telling a running `Spool.app` to reload its store snapshot.
+#[cfg(unix)]
+pub(crate) fn notify_desktop(paths: &SpoolPaths) {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    let sock_path = paths.data_dir.join("spool.sock");
+    let Ok(mut stream) = UnixStream::connect(&sock_path) else {
+        return;
+    };
+    drop(stream.set_nonblocking(true));
+    drop(stream.write_all(b"reload\n"));
+}
+
+#[cfg(not(unix))]
+pub(crate) fn notify_desktop(_paths: &SpoolPaths) {}
+
+fn find_suite_bin(name: &str) -> Result<PathBuf, OpsError> {
+    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let local_bin = PathBuf::from(home).join(".local").join("bin").join(name);
+        if local_bin.is_file() {
+            return Ok(local_bin);
+        }
+    }
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(OpsError::NotFound(format!(
+        "'{name}' binary not found in ~/.local/bin or PATH"
+    )))
+}
+
+fn resolve_proxy(route: Option<&str>) -> Result<Option<String>, OpsError> {
+    match route {
+        Some(raw) => Ok(Some(spool_engine::resolve_route_proxy(raw)?)),
+        None => Ok(None),
+    }
+}
+
 /// Stateful coordinator owning the SQLite store, tool doctor, resolved paths, and optional agent name.
 #[derive(Debug)]
 pub(crate) struct SpoolOps {
@@ -183,11 +247,45 @@ impl SpoolOps {
     }
 
     /// Probes metadata for a URL without downloading media.
-    pub(crate) fn probe(&self, raw_url: &str) -> Result<MediaProbe, OpsError> {
+    pub(crate) fn probe(&self, raw_url: &str, route: Option<&str>) -> Result<MediaProbe, OpsError> {
         let url = validate_media_url(raw_url)?;
+        let proxy = resolve_proxy(route)?;
         self.audit("probe", url.as_str());
         let yt_dlp = self.require_tool(ToolKind::YtDlp)?;
-        Ok(spool_engine::probe_url(&yt_dlp, &url, PROBE_TIMEOUT, None)?)
+        Ok(spool_engine::probe_url_routed(
+            &yt_dlp,
+            &url,
+            proxy.as_deref(),
+            PROBE_TIMEOUT,
+            None,
+        )?)
+    }
+
+    /// Reads the most recent HTTP(S) URL from Shelf.
+    pub(crate) fn read_url_from_shelf(&self) -> Result<String, OpsError> {
+        let shelf_bin = find_suite_bin("shelf")?;
+        Ok(spool_engine::read_url_from_shelf(&shelf_bin)?)
+    }
+
+    /// Sends text or a downloaded filepath to Shelf.
+    pub(crate) fn send_text_to_shelf(&self, text: &str, label: &str) -> Result<(), OpsError> {
+        let shelf_bin = find_suite_bin("shelf")?;
+        Ok(spool_engine::send_text_to_shelf(&shelf_bin, text, label)?)
+    }
+
+    /// Offloads a grab to a remote provider via `sw`.
+    pub(crate) fn grab_offload(
+        &self,
+        raw_url: &str,
+        preset: Preset,
+        provider: &str,
+    ) -> Result<String, OpsError> {
+        let url = validate_media_url(raw_url)?;
+        self.audit("grab.offload", url.as_str());
+        let sw_bin = find_suite_bin("sw")?;
+        Ok(spool_engine::run_offload_grab(
+            &sw_bin, provider, &url, preset,
+        )?)
     }
 
     /// Queues, probes, downloads, and records a media item in SQLite.
@@ -197,8 +295,10 @@ impl SpoolOps {
         preset: Preset,
         clip: Option<(&str, &str)>,
         output_dir: Option<&Path>,
+        route: Option<&str>,
     ) -> Result<GrabOutcome, OpsError> {
         let url = validate_media_url(raw_url)?;
+        let proxy = resolve_proxy(route)?;
         let clip_range = match clip {
             Some((from_raw, to_raw)) => {
                 let start = parse_timestamp_seconds(from_raw)?;
@@ -262,7 +362,13 @@ impl SpoolOps {
             .store
             .transition_job(job_id, JobState::Probing, None, None, None, now_ms())?;
 
-        let probe = match spool_engine::probe_url(&yt_dlp, &url, PROBE_TIMEOUT, None) {
+        let probe = match spool_engine::probe_url_routed(
+            &yt_dlp,
+            &url,
+            proxy.as_deref(),
+            PROBE_TIMEOUT,
+            None,
+        ) {
             Ok(p) => p,
             Err(err) => {
                 let msg = err.to_string();
@@ -275,7 +381,7 @@ impl SpoolOps {
             self.store
                 .transition_job(job_id, JobState::Downloading, None, None, None, now_ms())?;
 
-        let grab_result = match spool_engine::grab_url_with_output(
+        let grab_result = match spool_engine::grab_url_routed(
             &yt_dlp,
             job_id,
             &url,
@@ -283,6 +389,7 @@ impl SpoolOps {
             target_dir,
             clip_range,
             deno.as_deref(),
+            proxy.as_deref(),
             GRAB_TIMEOUT,
             None,
             |_event| {},
@@ -325,6 +432,8 @@ impl SpoolOps {
             None,
             now_ms(),
         )?;
+
+        notify_desktop(&self.paths);
 
         Ok(GrabOutcome {
             job,
@@ -470,6 +579,8 @@ impl SpoolOps {
             self.store.insert_clip(&clip)?;
         }
 
+        notify_desktop(&self.paths);
+
         Ok(clip)
     }
 
@@ -560,17 +671,21 @@ impl SpoolOps {
     /// Transitions a job to `cancelled`.
     pub(crate) fn queue_cancel(&self, job_id: JobId) -> Result<JobRecord, OpsError> {
         self.audit("queue.cancel", &job_id.to_string());
-        Ok(self
-            .store
-            .transition_job(job_id, JobState::Cancelled, None, None, None, now_ms())?)
+        let job =
+            self.store
+                .transition_job(job_id, JobState::Cancelled, None, None, None, now_ms())?;
+        notify_desktop(&self.paths);
+        Ok(job)
     }
 
     /// Transitions a failed or cancelled job back to `queued`.
     pub(crate) fn queue_retry(&self, job_id: JobId) -> Result<JobRecord, OpsError> {
         self.audit("queue.retry", &job_id.to_string());
-        Ok(self
-            .store
-            .transition_job(job_id, JobState::Queued, None, None, None, now_ms())?)
+        let job =
+            self.store
+                .transition_job(job_id, JobState::Queued, None, None, None, now_ms())?;
+        notify_desktop(&self.paths);
+        Ok(job)
     }
 
     /// Lists media items in the local library ordered newest first.
@@ -611,7 +726,123 @@ impl SpoolOps {
     /// Removes a media item and cascades to its transcripts and clips.
     pub(crate) fn library_rm(&self, media_id: MediaId) -> Result<bool, OpsError> {
         self.audit("library.rm", &media_id.to_string());
-        Ok(self.store.delete_media(media_id)?)
+        let removed = self.store.delete_media(media_id)?;
+        if removed {
+            notify_desktop(&self.paths);
+        }
+        Ok(removed)
+    }
+
+    /// Adds a channel or playlist subscription to SQLite.
+    pub(crate) fn subs_add(
+        &self,
+        raw_url: &str,
+        preset: Preset,
+        title: Option<&str>,
+    ) -> Result<SubscriptionRecord, OpsError> {
+        let url = validate_media_url(raw_url)?;
+        self.audit("subs.add", url.as_str());
+        let record = SubscriptionRecord {
+            id: SubscriptionId::new(),
+            url: url.as_str().to_owned(),
+            title: title.and_then(|t| {
+                let trimmed = t.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            }),
+            preset,
+            last_checked_ms: None,
+            created_at_ms: now_ms(),
+        };
+        self.store.insert_subscription(&record)?;
+        notify_desktop(&self.paths);
+        Ok(record)
+    }
+
+    /// Lists all configured subscriptions ordered newest first.
+    pub(crate) fn subs_list(&self) -> Result<Vec<SubscriptionRecord>, OpsError> {
+        Ok(self.store.list_subscriptions()?)
+    }
+
+    /// Removes a subscription by ID.
+    pub(crate) fn subs_rm(&self, id: SubscriptionId) -> Result<bool, OpsError> {
+        self.audit("subs.rm", &id.to_string());
+        let removed = self.store.delete_subscription(id)?;
+        if removed {
+            notify_desktop(&self.paths);
+        }
+        Ok(removed)
+    }
+
+    /// Polls every subscription for unseen entries and optionally grabs them.
+    pub(crate) fn subs_poll(
+        &self,
+        limit: usize,
+        route: Option<&str>,
+        grab: bool,
+    ) -> Result<SubPollReport, OpsError> {
+        let proxy = resolve_proxy(route)?;
+        let subs = self.store.list_subscriptions()?;
+        self.audit("subs.poll", &format!("count={}", subs.len()));
+        if subs.is_empty() {
+            return Ok(SubPollReport {
+                polled: 0,
+                items: Vec::new(),
+            });
+        }
+
+        let yt_dlp = self.require_tool(ToolKind::YtDlp)?;
+        let mut items = Vec::with_capacity(subs.len());
+
+        for sub in subs {
+            let sub_url = validate_media_url(&sub.url)?;
+            let entries = spool_engine::list_playlist_entries(
+                &yt_dlp,
+                &sub_url,
+                limit,
+                proxy.as_deref(),
+                None,
+            )?;
+
+            let mut new_entries = Vec::new();
+            let mut skipped_existing = 0usize;
+            for entry in entries {
+                if self.store.has_media_url(&entry.url)? {
+                    skipped_existing += 1;
+                } else {
+                    new_entries.push(entry);
+                }
+            }
+
+            let mut grabbed = Vec::new();
+            if grab {
+                for entry in &new_entries {
+                    let outcome = self.grab(&entry.url, sub.preset, None, None, route)?;
+                    grabbed.push(outcome.file_path.unwrap_or_else(|| entry.url.clone()));
+                }
+            }
+
+            self.store.mark_subscription_checked(sub.id, now_ms())?;
+
+            items.push(SubPollItem {
+                subscription_id: sub.id,
+                url: sub.url,
+                title: sub.title,
+                new_entries,
+                skipped_existing,
+                grabbed,
+            });
+        }
+
+        notify_desktop(&self.paths);
+
+        Ok(SubPollReport {
+            polled: items.len(),
+            items,
+        })
     }
 
     /// Runs tool health checks (and optional `yt-dlp` update/install) and persists results.

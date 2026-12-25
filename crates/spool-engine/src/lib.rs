@@ -8,15 +8,18 @@ use thiserror::Error;
 pub mod doctor;
 pub mod ffmpeg;
 pub mod process;
+pub mod seams;
 pub mod ytdlp;
 
 pub use doctor::{ToolDoctor, ToolProbeReport, default_spool_bin_dir};
 pub use ffmpeg::{FrameExtractOptions, clip_media, extract_frames};
 pub use process::{CommandOutput, CommandSpec, run_command, run_command_streaming};
+pub use seams::{read_url_from_shelf, resolve_route_proxy, run_offload_grab, send_text_to_shelf};
 pub use ytdlp::{
-    FetchedSubtitles, GrabResult, PROGRESS_TEMPLATE, build_subtitle_args, fetch_subtitles,
-    grab_url, grab_url_with_output, parse_filepath_from_stdout, parse_probe_json,
-    parse_progress_line, probe_url,
+    FetchedSubtitles, GrabResult, PROGRESS_TEMPLATE, build_playlist_args, build_subtitle_args,
+    fetch_subtitles, grab_url, grab_url_routed, grab_url_with_output, list_playlist_entries,
+    parse_filepath_from_stdout, parse_playlist_ndjson, parse_probe_json, parse_progress_line,
+    probe_url, probe_url_routed, with_proxy_arg,
 };
 
 /// Engine errors returned by `spool-engine`.

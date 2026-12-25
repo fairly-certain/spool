@@ -8,7 +8,8 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use spool_protocol::{
     AgentAuditEntry, ClipId, ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord, Preset,
-    ToolKind, ToolStatus, TranscriptRecord, TranscriptSearchHit, TranscriptSegment,
+    SubscriptionId, SubscriptionRecord, ToolKind, ToolStatus, TranscriptRecord,
+    TranscriptSearchHit, TranscriptSegment,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -611,6 +612,74 @@ impl SpoolStore {
         }
         Ok(results)
     }
+
+    /// Inserts a new channel or playlist subscription.
+    pub fn insert_subscription(&self, sub: &SubscriptionRecord) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO subscriptions (id, url, title, preset, last_checked_ms, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                sub.id.to_string(),
+                sub.url,
+                sub.title,
+                sub.preset.as_str(),
+                sub.last_checked_ms,
+                sub.created_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Lists all subscriptions ordered from newest to oldest.
+    pub fn list_subscriptions(&self) -> Result<Vec<SubscriptionRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, url, title, preset, last_checked_ms, created_at_ms
+             FROM subscriptions
+             ORDER BY created_at_ms DESC, rowid DESC",
+        )?;
+        let rows = stmt.query_map([], read_subscription_row)?;
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(row??);
+        }
+        Ok(results)
+    }
+
+    /// Deletes a subscription by ID. Returns `true` when a row was deleted.
+    pub fn delete_subscription(&self, id: SubscriptionId) -> Result<bool, StoreError> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM subscriptions WHERE id = ?1", [id.to_string()])?;
+        Ok(affected > 0)
+    }
+
+    /// Updates `last_checked_ms` for an existing subscription.
+    pub fn mark_subscription_checked(
+        &self,
+        id: SubscriptionId,
+        checked_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE subscriptions SET last_checked_ms = ?1 WHERE id = ?2",
+            params![checked_at_ms, id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Returns `true` if `url` already exists in `media_items` or in a non-failed,
+    /// non-cancelled `jobs` row so subscription polling avoids duplicate grabs.
+    pub fn has_media_url(&self, url: &str) -> Result<bool, StoreError> {
+        let exists: i64 = self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM media_items WHERE url = ?1
+                UNION ALL
+                SELECT 1 FROM jobs WHERE url = ?1 AND state NOT IN ('failed', 'cancelled')
+            )",
+            [url],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
+    }
 }
 
 fn sanitize_fts_query(raw: &str) -> Option<String> {
@@ -658,6 +727,10 @@ fn parse_media_id(raw: &str) -> Result<MediaId, StoreError> {
 
 fn parse_clip_id(raw: &str) -> Result<ClipId, StoreError> {
     Ok(ClipId(parse_uuid("clips.id", raw)?))
+}
+
+fn parse_subscription_id(raw: &str) -> Result<SubscriptionId, StoreError> {
+    Ok(SubscriptionId(parse_uuid("subscriptions.id", raw)?))
 }
 
 fn parse_job_state(raw: &str) -> Result<JobState, StoreError> {
@@ -797,6 +870,33 @@ fn read_tool_status_row(row: &Row<'_>) -> rusqlite::Result<Result<ToolStatus, St
             version,
             path,
             error,
+        })
+    })())
+}
+
+fn read_subscription_row(
+    row: &Row<'_>,
+) -> rusqlite::Result<Result<SubscriptionRecord, StoreError>> {
+    let id_raw: String = row.get(0)?;
+    let url: String = row.get(1)?;
+    let title: Option<String> = row.get(2)?;
+    let preset_raw: String = row.get(3)?;
+    let last_checked_ms: Option<i64> = row.get(4)?;
+    let created_at_ms: i64 = row.get(5)?;
+
+    Ok((|| {
+        let id = parse_subscription_id(&id_raw)?;
+        let preset = Preset::parse(&preset_raw).ok_or_else(|| StoreError::InvalidStoredValue {
+            column: "subscriptions.preset",
+            value: preset_raw.clone(),
+        })?;
+        Ok(SubscriptionRecord {
+            id,
+            url,
+            title,
+            preset,
+            last_checked_ms,
+            created_at_ms,
         })
     })())
 }
@@ -1089,5 +1189,66 @@ mod tests {
         durable::write_atomic(&target, br#"{"ok":true}"#).unwrap();
         let read_back = std::fs::read(&target).unwrap();
         assert_eq!(read_back, br#"{"ok":true}"#);
+    }
+
+    #[test]
+    fn subscription_crud_and_mark_checked() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let older = SubscriptionRecord {
+            id: SubscriptionId::new(),
+            url: "https://example.com/@older/videos".to_owned(),
+            title: Some("Older".to_owned()),
+            preset: Preset::Best,
+            last_checked_ms: None,
+            created_at_ms: 100,
+        };
+        let newer = SubscriptionRecord {
+            id: SubscriptionId::new(),
+            url: "https://example.com/@newer/videos".to_owned(),
+            title: None,
+            preset: Preset::Audio,
+            last_checked_ms: None,
+            created_at_ms: 200,
+        };
+        store.insert_subscription(&older).unwrap();
+        store.insert_subscription(&newer).unwrap();
+
+        let listed = store.list_subscriptions().unwrap();
+        assert_eq!(listed, vec![newer.clone(), older.clone()]);
+
+        store.mark_subscription_checked(older.id, 350).unwrap();
+        let after_check = store.list_subscriptions().unwrap();
+        assert_eq!(after_check[1].last_checked_ms, Some(350));
+
+        assert!(store.delete_subscription(newer.id).unwrap());
+        assert!(!store.delete_subscription(newer.id).unwrap());
+        assert_eq!(store.list_subscriptions().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn has_media_url_dedupes_media_and_active_jobs() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let media = sample_media("Saved", 100);
+        store.insert_media(&media).unwrap();
+        assert!(store.has_media_url(&media.url).unwrap());
+        assert!(!store.has_media_url("https://example.com/missing").unwrap());
+
+        let queued_url = "https://example.com/queued";
+        let mut queued = sample_job(JobState::Queued, 110);
+        queued_url.clone_into(&mut queued.url);
+        store.insert_job(&queued).unwrap();
+        assert!(store.has_media_url(queued_url).unwrap());
+
+        let failed_url = "https://example.com/failed";
+        let mut failed = sample_job(JobState::Failed, 120);
+        failed_url.clone_into(&mut failed.url);
+        store.insert_job(&failed).unwrap();
+        assert!(!store.has_media_url(failed_url).unwrap());
+
+        let cancelled_url = "https://example.com/cancelled";
+        let mut cancelled = sample_job(JobState::Cancelled, 130);
+        cancelled_url.clone_into(&mut cancelled.url);
+        store.insert_job(&cancelled).unwrap();
+        assert!(!store.has_media_url(cancelled_url).unwrap());
     }
 }

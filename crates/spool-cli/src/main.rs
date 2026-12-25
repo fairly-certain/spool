@@ -11,7 +11,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use spool_engine::ToolDoctor;
-use spool_protocol::{JobId, JobState, MediaId, Preset};
+use spool_protocol::{JobId, JobState, MediaId, Preset, SubscriptionId};
 use spool_store::SpoolStore;
 use uuid::Uuid;
 
@@ -47,10 +47,16 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Fetch metadata for a URL without downloading media.
-    Probe { url: String },
+    Probe {
+        url: String,
+        /// Optional proxy URL or named route (via SPOOL_ROUTE_<NAME>).
+        #[arg(long)]
+        route: Option<String>,
+    },
     /// Queue and run a media download.
     Grab {
-        url: String,
+        /// Media URL to download (optional when --from-shelf is set).
+        url: Option<String>,
         #[arg(long, value_enum, default_value_t = PresetArg::Best)]
         preset: PresetArg,
         /// Optional timestamp range to download (START-END).
@@ -59,6 +65,18 @@ enum Command {
         /// Optional output directory override.
         #[arg(long)]
         output_dir: Option<PathBuf>,
+        /// Optional proxy URL or named route (via SPOOL_ROUTE_<NAME>).
+        #[arg(long)]
+        route: Option<String>,
+        /// Read the most recent HTTP(S) URL from Shelf.
+        #[arg(long)]
+        from_shelf: bool,
+        /// Send the downloaded output path back to Shelf.
+        #[arg(long)]
+        to_shelf: bool,
+        /// Offload the grab to a remote provider via `sw`.
+        #[arg(long)]
+        offload: Option<String>,
     },
     /// Fetch or display a cleaned transcript.
     Transcript {
@@ -74,6 +92,9 @@ enum Command {
         /// Optional timestamp range filter (START-END).
         #[arg(long)]
         range: Option<String>,
+        /// Send the cleaned transcript text to Shelf.
+        #[arg(long)]
+        to_shelf: bool,
     },
     /// Cut a timestamp range into a standalone clip.
     Clip {
@@ -118,6 +139,11 @@ enum Command {
     Library {
         #[command(subcommand)]
         command: LibraryCommand,
+    },
+    /// Manage channel and playlist subscriptions.
+    Subs {
+        #[command(subcommand)]
+        command: SubsCommand,
     },
     /// Verify yt-dlp, deno/node, ffmpeg, and ffprobe health.
     Doctor {
@@ -206,6 +232,34 @@ enum LibraryCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum SubsCommand {
+    /// Subscribe to a channel or playlist URL.
+    Add {
+        url: String,
+        #[arg(long, value_enum, default_value_t = PresetArg::Best)]
+        preset: PresetArg,
+        /// Optional display title for the subscription.
+        #[arg(long)]
+        title: Option<String>,
+    },
+    /// List configured subscriptions.
+    List,
+    /// Remove a subscription by ID.
+    Rm { id: String },
+    /// Poll subscriptions for unseen entries.
+    Poll {
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// Optional proxy URL or named route (via SPOOL_ROUTE_<NAME>).
+        #[arg(long)]
+        route: Option<String>,
+        /// Download newly discovered entries immediately.
+        #[arg(long)]
+        grab: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum McpCommand {
     /// Run the stdio JSON-RPC 2.0 MCP server.
     Serve,
@@ -246,10 +300,16 @@ fn parse_media_id(raw: &str) -> Result<MediaId, OpsError> {
     Ok(MediaId(uuid))
 }
 
+fn parse_subscription_id(raw: &str) -> Result<SubscriptionId, OpsError> {
+    let uuid = Uuid::parse_str(raw.trim())
+        .map_err(|_| OpsError::InvalidArgument(format!("invalid subscription_id UUID '{raw}'")))?;
+    Ok(SubscriptionId(uuid))
+}
+
 fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
     match &cli.command {
-        Command::Probe { url } => {
-            let probe = ops.probe(url)?;
+        Command::Probe { url, route } => {
+            let probe = ops.probe(url, route.as_deref())?;
             if cli.json {
                 write_json_output(&probe)?;
             } else {
@@ -276,9 +336,47 @@ fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
             preset,
             clip,
             output_dir,
+            route,
+            from_shelf,
+            to_shelf,
+            offload,
         } => {
+            let resolved_url = match (url.as_deref(), *from_shelf) {
+                (Some(u), _) => u.to_owned(),
+                (None, true) => ops.read_url_from_shelf()?,
+                (None, false) => {
+                    return Err(OpsError::InvalidArgument(
+                        "missing URL; pass <URL> or --from-shelf".to_owned(),
+                    ));
+                }
+            };
+
+            if let Some(provider) = offload.as_deref() {
+                let remote_output = ops.grab_offload(&resolved_url, (*preset).into(), provider)?;
+                if cli.json {
+                    write_json_output(&serde_json::json!({
+                        "offload": true,
+                        "provider": provider,
+                        "url": resolved_url,
+                        "output": remote_output,
+                    }))?;
+                } else {
+                    write_line(remote_output.trim_end())?;
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+
             let clip_pair = clip.as_deref().map(parse_range).transpose()?;
-            let outcome = ops.grab(url, (*preset).into(), clip_pair, output_dir.as_deref())?;
+            let outcome = ops.grab(
+                &resolved_url,
+                (*preset).into(),
+                clip_pair,
+                output_dir.as_deref(),
+                route.as_deref(),
+            )?;
+            if *to_shelf && let Some(ref file_path) = outcome.file_path {
+                ops.send_text_to_shelf(file_path, "Spool Download")?;
+            }
             if cli.json {
                 write_json_output(&outcome)?;
             } else {
@@ -293,9 +391,13 @@ fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
             format,
             max_chars,
             range,
+            to_shelf,
         } => {
             let range_pair = range.as_deref().map(parse_range).transpose()?;
             let outcome = ops.transcript(target, lang, (*format).into(), *max_chars, range_pair)?;
+            if *to_shelf {
+                ops.send_text_to_shelf(&outcome.plain_text, "Spool Transcript")?;
+            }
             if cli.json {
                 write_json_output(&outcome)?;
             } else {
@@ -478,6 +580,85 @@ fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
                 } else {
                     ExitCode::FAILURE
                 })
+            }
+        },
+        Command::Subs { command } => match command {
+            SubsCommand::Add { url, preset, title } => {
+                let sub = ops.subs_add(url, (*preset).into(), title.as_deref())?;
+                if cli.json {
+                    write_json_output(&sub)?;
+                } else {
+                    let label = sub.title.as_deref().unwrap_or(&sub.url);
+                    write_line(&format!(
+                        "subscribed {} ({}) -> {}",
+                        sub.id,
+                        sub.preset.as_str(),
+                        label
+                    ))?;
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            SubsCommand::List => {
+                let subs = ops.subs_list()?;
+                if cli.json {
+                    write_json_output(&subs)?;
+                } else if subs.is_empty() {
+                    write_line("no subscriptions")?;
+                } else {
+                    let lines: Vec<String> = subs
+                        .iter()
+                        .map(|s| {
+                            let label = s.title.as_deref().unwrap_or("-");
+                            format!("{} {:<10} {} ({label})", s.id, s.preset.as_str(), s.url)
+                        })
+                        .collect();
+                    write_line(&lines.join("\n"))?;
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            SubsCommand::Rm { id } => {
+                let sub_id = parse_subscription_id(id)?;
+                let removed = ops.subs_rm(sub_id)?;
+                if cli.json {
+                    write_json_output(&serde_json::json!({
+                        "subscription_id": sub_id,
+                        "removed": removed,
+                    }))?;
+                } else if removed {
+                    write_line(&format!("removed {sub_id}"))?;
+                } else {
+                    write_line(&format!("not found: {sub_id}"))?;
+                }
+                Ok(if removed {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                })
+            }
+            SubsCommand::Poll { limit, route, grab } => {
+                let report = ops.subs_poll(*limit, route.as_deref(), *grab)?;
+                if cli.json {
+                    write_json_output(&report)?;
+                } else if report.items.is_empty() {
+                    write_line("no subscriptions to poll")?;
+                } else {
+                    let lines: Vec<String> = report
+                        .items
+                        .iter()
+                        .map(|item| {
+                            format!(
+                                "{} new={} skipped={} grabbed={} {}",
+                                item.subscription_id,
+                                item.new_entries.len(),
+                                item.skipped_existing,
+                                item.grabbed.len(),
+                                item.url
+                            )
+                        })
+                        .collect();
+                    write_line(&lines.join("\n"))?;
+                }
+                Ok(ExitCode::SUCCESS)
             }
         },
         Command::Doctor { update } => {

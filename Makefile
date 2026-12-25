@@ -1,6 +1,6 @@
 # Spool — Local-first, agent-native media grabber, transcript store, and clip engine (Fairly Certain).
 
-.PHONY: run build fmt fmt-fix clippy test pins path-deps tokens scripts-test check snap snap-all install-cli clean
+.PHONY: run build fmt fmt-fix clippy test pins path-deps tokens scripts-test check snap snap-all install-cli install install-dev clean
 
 UNAME_S := $(shell uname -s)
 CARGO ?= cargo
@@ -30,6 +30,7 @@ endif
 SCENE ?= queue-active
 THEME ?= dark
 SNAP_OUT ?= /tmp/spool-$(SCENE)-$(THEME).png
+INSTALL_DIR ?= /Applications
 
 run:
 	$(CARGO) run -p spool-desktop
@@ -80,6 +81,12 @@ install-cli:
 	mkdir -p "$(HOME)/.local/bin"
 	install -m 755 "$${CARGO_TARGET_DIR:-target}/release/spool" "$(HOME)/.local/bin/.spool.new"
 	mv -f "$(HOME)/.local/bin/.spool.new" "$(HOME)/.local/bin/spool"
+
+install:
+	$(DIST_CARGO_ENV) bash scripts/install-macos.sh --profile release --dir "$(INSTALL_DIR)" --open
+
+install-dev:
+	$(DIST_CARGO_ENV) bash scripts/install-macos.sh --profile dev --dir "$(INSTALL_DIR)" --open
 
 clean:
 	$(CARGO) clean

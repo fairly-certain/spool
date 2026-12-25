@@ -397,6 +397,25 @@ pub struct AgentAuditEntry {
     pub created_at_ms: i64,
 }
 
+/// Persistent channel or playlist subscription stored in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionRecord {
+    pub id: SubscriptionId,
+    pub url: String,
+    pub title: Option<String>,
+    pub preset: Preset,
+    pub last_checked_ms: Option<i64>,
+    pub created_at_ms: i64,
+}
+
+/// Single media entry returned by flat playlist or channel enumeration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaylistEntry {
+    pub id: String,
+    pub url: String,
+    pub title: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -663,6 +682,36 @@ mod tests {
                 .ok()
                 .and_then(|j| serde_json::from_str::<AgentAuditEntry>(&j).ok()),
             Some(audit)
+        );
+    }
+
+    #[test]
+    fn subscription_and_playlist_records_round_trip_json() {
+        let sub = SubscriptionRecord {
+            id: SubscriptionId::new(),
+            url: "https://example.com/@channel/videos".to_owned(),
+            title: Some("Example Channel".to_owned()),
+            preset: Preset::Audio,
+            last_checked_ms: Some(1_700_000_005_000),
+            created_at_ms: 1_700_000_000_000,
+        };
+        assert_eq!(
+            serde_json::to_string(&sub)
+                .ok()
+                .and_then(|j| serde_json::from_str::<SubscriptionRecord>(&j).ok()),
+            Some(sub)
+        );
+
+        let entry = PlaylistEntry {
+            id: "vid123".to_owned(),
+            url: "https://example.com/watch?v=vid123".to_owned(),
+            title: "Episode 1".to_owned(),
+        };
+        assert_eq!(
+            serde_json::to_string(&entry)
+                .ok()
+                .and_then(|j| serde_json::from_str::<PlaylistEntry>(&j).ok()),
+            Some(entry)
         );
     }
 }

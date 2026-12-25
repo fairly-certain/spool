@@ -4,7 +4,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 
 use serde_json::{Value, json};
-use spool_protocol::{JobId, JobState, MediaId, Preset};
+use spool_protocol::{JobId, JobState, MediaId, Preset, SubscriptionId};
 use uuid::Uuid;
 
 use crate::ops::{SpoolOps, TranscriptFormat};
@@ -192,6 +192,7 @@ fn handle_tools_call(ops: &mut SpoolOps, id: Value, params: &Value) -> Value {
         "spool_frames" => call_frames(ops, args),
         "spool_queue" => call_queue(ops, args),
         "spool_library" => call_library(ops, args),
+        "spool_subs" => call_subs(ops, args),
         "spool_doctor" => call_doctor(ops, args),
         other => {
             return jsonrpc_error(id, ERR_INVALID_PARAMS, &format!("unknown tool: {other}"));
@@ -206,7 +207,8 @@ fn handle_tools_call(ops: &mut SpoolOps, id: Value, params: &Value) -> Value {
 
 fn call_probe(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
     let url = req_str(args, "url")?;
-    let probe = ops.probe(url).map_err(|e| e.to_string())?;
+    let route = opt_str(args, "route");
+    let probe = ops.probe(url, route).map_err(|e| e.to_string())?;
     serde_json::to_value(probe).map_err(|e| e.to_string())
 }
 
@@ -224,8 +226,9 @@ fn call_grab(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
         }
     };
     let output_dir = opt_str(args, "output_dir").map(Path::new);
+    let route = opt_str(args, "route");
     let outcome = ops
-        .grab(url, preset, clip, output_dir)
+        .grab(url, preset, clip, output_dir, route)
         .map_err(|e| e.to_string())?;
     serde_json::to_value(outcome).map_err(|e| e.to_string())
 }
@@ -359,6 +362,45 @@ fn call_library(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
     }
 }
 
+fn call_subs(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
+    let action = req_str(args, "action")?;
+    match action {
+        "add" => {
+            let url = req_str(args, "url")?;
+            let preset = match opt_str(args, "preset") {
+                Some(raw) => Preset::parse(raw).ok_or_else(|| format!("invalid preset '{raw}'"))?,
+                None => Preset::Best,
+            };
+            let title = opt_str(args, "title");
+            let sub = ops
+                .subs_add(url, preset, title)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(sub).map_err(|e| e.to_string())
+        }
+        "list" => {
+            let subs = ops.subs_list().map_err(|e| e.to_string())?;
+            serde_json::to_value(subs).map_err(|e| e.to_string())
+        }
+        "rm" => {
+            let sub_id = parse_subscription_id_arg(args)?;
+            let removed = ops.subs_rm(sub_id).map_err(|e| e.to_string())?;
+            Ok(json!({ "subscription_id": sub_id, "removed": removed }))
+        }
+        "poll" => {
+            let limit = opt_usize(args, "limit")?.unwrap_or(10);
+            let route = opt_str(args, "route");
+            let grab = args.get("grab").and_then(Value::as_bool).unwrap_or(false);
+            let report = ops
+                .subs_poll(limit, route, grab)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
+        other => Err(format!(
+            "invalid subs action '{other}' (expected add, list, rm, or poll)"
+        )),
+    }
+}
+
 fn call_doctor(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
     let update = args.get("update").and_then(Value::as_bool).unwrap_or(false);
     let outcome = ops.doctor(update).map_err(|e| e.to_string())?;
@@ -409,6 +451,12 @@ fn parse_media_id_arg(args: &Value) -> Result<MediaId, String> {
     let raw = req_str(args, "media_id")?;
     let uuid = Uuid::parse_str(raw).map_err(|_| format!("invalid media_id UUID '{raw}'"))?;
     Ok(MediaId(uuid))
+}
+
+fn parse_subscription_id_arg(args: &Value) -> Result<SubscriptionId, String> {
+    let raw = req_str(args, "subscription_id")?;
+    let uuid = Uuid::parse_str(raw).map_err(|_| format!("invalid subscription_id UUID '{raw}'"))?;
+    Ok(SubscriptionId(uuid))
 }
 
 fn jsonrpc_ok(id: Value, result: Value) -> Value {
@@ -585,6 +633,33 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "spool_subs",
+            "description": "Manage channel and playlist subscriptions and poll for unseen entries.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["add", "list", "rm", "poll"],
+                        "description": "Subscription operation to perform."
+                    },
+                    "url": { "type": "string", "description": "Channel or playlist URL (required for add)." },
+                    "preset": {
+                        "type": "string",
+                        "enum": ["best", "video1080p", "audio", "subs-only"],
+                        "description": "Download preset for the subscription (default: best)."
+                    },
+                    "title": { "type": "string", "description": "Optional display title for add." },
+                    "subscription_id": { "type": "string", "description": "Subscription UUID (required for rm)." },
+                    "limit": { "type": "integer", "minimum": 1, "description": "Maximum playlist entries per subscription when polling (default: 10)." },
+                    "grab": { "type": "boolean", "description": "Download newly discovered entries during poll." },
+                    "route": { "type": "string", "description": "Optional proxy URL or named route for polling/grabbing." }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "spool_doctor",
             "description": "Check yt-dlp, deno, node, ffmpeg, and ffprobe health and optionally update yt-dlp nightly.",
             "inputSchema": {
@@ -680,9 +755,97 @@ mod tests {
                 "spool_frames",
                 "spool_queue",
                 "spool_library",
+                "spool_subs",
                 "spool_doctor",
             ]
         );
+    }
+
+    #[test]
+    fn mcp_subs_add_list_and_rm() {
+        let mut ops = make_test_ops();
+        let added = run_rpc(
+            &mut ops,
+            &[json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "spool_subs",
+                    "arguments": {
+                        "action": "add",
+                        "url": "https://example.com/@channel",
+                        "preset": "audio",
+                        "title": "Example Channel"
+                    }
+                }
+            })],
+        );
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0]["result"]["isError"], false);
+        let sub_val: Value =
+            serde_json::from_str(added[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let sub_id = sub_val["id"].as_str().unwrap().to_owned();
+        assert_eq!(sub_val["preset"], "audio");
+        assert_eq!(sub_val["title"], "Example Channel");
+
+        let listed_and_removed = run_rpc(
+            &mut ops,
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_subs",
+                        "arguments": { "action": "list" }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_subs",
+                        "arguments": { "action": "rm", "subscription_id": sub_id }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_subs",
+                        "arguments": { "action": "list" }
+                    }
+                }),
+            ],
+        );
+        assert_eq!(listed_and_removed.len(), 3);
+        let list_before: Value = serde_json::from_str(
+            listed_and_removed[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list_before.as_array().unwrap().len(), 1);
+
+        let rm_res: Value = serde_json::from_str(
+            listed_and_removed[1]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rm_res["removed"], true);
+
+        let list_after: Value = serde_json::from_str(
+            listed_and_removed[2]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list_after.as_array().unwrap().len(), 0);
     }
 
     #[test]

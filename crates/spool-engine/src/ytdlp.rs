@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use spool_protocol::{
-    Chapter, FormatDescriptor, JobId, JobState, MediaProbe, Preset, ProgressEvent,
+    Chapter, FormatDescriptor, JobId, JobState, MediaProbe, PlaylistEntry, Preset, ProgressEvent,
 };
 use url::Url;
 
@@ -19,6 +19,7 @@ use crate::process::{
 
 const PROGRESS_PREFIX: &str = "spool-progress:";
 const SUBTITLE_TIMEOUT: Duration = Duration::from_secs(120);
+const PLAYLIST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Subtitle payload returned by [`fetch_subtitles`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +38,79 @@ pub struct GrabResult {
 
 /// Deterministic `yt-dlp --progress-template` format parsed by [`parse_progress_line`].
 pub const PROGRESS_TEMPLATE: &str = "spool-progress:%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s";
+
+/// Inserts `--proxy <proxy>` before the `--` separator when `proxy` is `Some` and non-empty.
+#[must_use]
+pub fn with_proxy_arg(mut args: Vec<String>, proxy: Option<&str>) -> Vec<String> {
+    let Some(proxy) = proxy.map(str::trim).filter(|p| !p.is_empty()) else {
+        return args;
+    };
+    let insert_at = args
+        .iter()
+        .rposition(|arg| arg == "--")
+        .unwrap_or(args.len());
+    args.insert(insert_at, "--proxy".to_owned());
+    args.insert(insert_at + 1, proxy.to_owned());
+    args
+}
+
+/// Builds arguments for flat playlist or channel enumeration with `yt-dlp`.
+#[must_use]
+pub fn build_playlist_args(url: &Url, limit: usize, proxy: Option<&str>) -> Vec<String> {
+    let args = vec![
+        "--flat-playlist".to_owned(),
+        "--dump-json".to_owned(),
+        "--no-warnings".to_owned(),
+        "--playlist-end".to_owned(),
+        limit.to_string(),
+        "--".to_owned(),
+        url.as_str().to_owned(),
+    ];
+    with_proxy_arg(args, proxy)
+}
+
+/// Parses NDJSON output from `yt-dlp --flat-playlist --dump-json` into [`PlaylistEntry`] items.
+#[must_use]
+pub fn parse_playlist_ndjson(raw: &str) -> Vec<PlaylistEntry> {
+    let mut entries = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(url) = str_field(&value, "webpage_url").or_else(|| str_field(&value, "url"))
+        else {
+            continue;
+        };
+        let id = str_field(&value, "id").unwrap_or_else(|| url.clone());
+        let title = str_field(&value, "title").unwrap_or_else(|| id.clone());
+        entries.push(PlaylistEntry { id, url, title });
+    }
+    entries
+}
+
+/// Lists entries from a playlist or channel URL without downloading media.
+pub fn list_playlist_entries(
+    yt_dlp_path: &Path,
+    url: &Url,
+    limit: usize,
+    proxy: Option<&str>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<PlaylistEntry>, EngineError> {
+    let spec = CommandSpec {
+        program: yt_dlp_path.to_path_buf(),
+        args: build_playlist_args(url, limit, proxy),
+        cwd: None,
+        timeout: PLAYLIST_TIMEOUT,
+        max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
+        max_stderr_bytes: DEFAULT_MAX_STDERR_BYTES,
+    };
+    let output = run_command(&spec, cancel)?;
+    Ok(parse_playlist_ndjson(&output.stdout))
+}
 
 /// Builds arguments for probing a URL with `yt-dlp --dump-json`.
 #[must_use]
@@ -284,9 +358,20 @@ pub fn probe_url(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Result<MediaProbe, EngineError> {
+    probe_url_routed(yt_dlp, url, None, timeout, cancel)
+}
+
+/// Runs `yt-dlp --dump-json` for `url` with an optional `--proxy` route.
+pub fn probe_url_routed(
+    yt_dlp: &Path,
+    url: &Url,
+    proxy: Option<&str>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<MediaProbe, EngineError> {
     let spec = CommandSpec {
         program: yt_dlp.to_path_buf(),
-        args: build_probe_args(url),
+        args: with_proxy_arg(build_probe_args(url), proxy),
         cwd: None,
         timeout,
         max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
@@ -348,12 +433,52 @@ pub fn grab_url_with_output<F>(
     deno_path: Option<&Path>,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
+    on_progress: F,
+) -> Result<GrabResult, EngineError>
+where
+    F: FnMut(ProgressEvent),
+{
+    grab_url_routed(
+        yt_dlp,
+        job_id,
+        url,
+        preset,
+        output_dir,
+        clip,
+        deno_path,
+        None,
+        timeout,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Runs `yt-dlp` to download `url` with an optional `--proxy` route, prints the final filepath
+/// after post-processing, and emits parsed [`ProgressEvent`] updates.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit inputs keep the runner stateless and easy to test without a builder"
+)]
+pub fn grab_url_routed<F>(
+    yt_dlp: &Path,
+    job_id: JobId,
+    url: &Url,
+    preset: Preset,
+    output_dir: &Path,
+    clip: Option<(u64, u64)>,
+    deno_path: Option<&Path>,
+    proxy: Option<&str>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
     mut on_progress: F,
 ) -> Result<GrabResult, EngineError>
 where
     F: FnMut(ProgressEvent),
 {
-    let mut args = build_grab_args(url, preset, output_dir, clip, deno_path);
+    let mut args = with_proxy_arg(
+        build_grab_args(url, preset, output_dir, clip, deno_path),
+        proxy,
+    );
     let insert_at = args.len().saturating_sub(2);
     args.insert(insert_at, "--no-simulate".to_owned());
     args.insert(insert_at + 1, "--print".to_owned());
@@ -724,4 +849,66 @@ spool-progress:finished|1024|1024|NA|NA|NA
 
     #[cfg(unix)]
     use tempfile::TempDir;
+
+    #[test]
+    fn with_proxy_arg_inserts_before_double_dash() {
+        let url = Url::parse("https://example.com/watch?v=1").unwrap();
+        let base = build_probe_args(&url);
+        assert_eq!(with_proxy_arg(base.clone(), None), base);
+        assert_eq!(with_proxy_arg(base.clone(), Some("   ")), base);
+
+        let routed = with_proxy_arg(base, Some("socks5h://127.0.0.1:1080"));
+        let len = routed.len();
+        assert_eq!(routed[len - 4], "--proxy");
+        assert_eq!(routed[len - 3], "socks5h://127.0.0.1:1080");
+        assert_eq!(routed[len - 2], "--");
+        assert_eq!(routed[len - 1], url.as_str());
+    }
+
+    #[test]
+    fn build_playlist_args_sets_flat_playlist_limit_and_optional_proxy() {
+        let url = Url::parse("https://example.com/@chan/videos").unwrap();
+        let args = build_playlist_args(&url, 15, Some("http://127.0.0.1:8080"));
+        assert_eq!(
+            args,
+            vec![
+                "--flat-playlist",
+                "--dump-json",
+                "--no-warnings",
+                "--playlist-end",
+                "15",
+                "--proxy",
+                "http://127.0.0.1:8080",
+                "--",
+                "https://example.com/@chan/videos",
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_playlist_ndjson_handles_blank_lines_and_fallbacks() {
+        let raw = r#"
+{"id":"a1","webpage_url":"https://example.com/watch?v=a1","title":"First"}
+
+{"id":"b2","url":"https://example.com/watch?v=b2"}
+not json at all
+{"title":"missing url"}
+"#;
+        let entries = parse_playlist_ndjson(raw);
+        assert_eq!(
+            entries,
+            vec![
+                PlaylistEntry {
+                    id: "a1".to_owned(),
+                    url: "https://example.com/watch?v=a1".to_owned(),
+                    title: "First".to_owned(),
+                },
+                PlaylistEntry {
+                    id: "b2".to_owned(),
+                    url: "https://example.com/watch?v=b2".to_owned(),
+                    title: "b2".to_owned(),
+                },
+            ]
+        );
+    }
 }
