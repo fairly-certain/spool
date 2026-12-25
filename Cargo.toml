@@ -1,0 +1,100 @@
+# Spool — Fairly Certain local-first, agent-native media grabber, transcript store, and clip engine.
+#
+# Virtual workspace: root `Cargo.toml` owns profiles, lints, and dependency pins so every crate
+# stays strictly layered and zero GUI/Rune dependencies leak into `spool-cli`.
+
+[workspace]
+resolver = "3"
+members = [
+    "crates/spool-protocol",
+    "crates/spool-core",
+    "crates/spool-store",
+    "crates/spool-engine",
+    "crates/spool-cli",
+    "crates/spool-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+publish = false
+
+# Line tables keep file:line backtraces while shrinking dev/test build artefacts.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 2
+
+# Procedural macros and `cc` run only inside the compiler, never in a dev binary. The "*" table
+# above outranks `[profile.dev.build-override]`, so without these lines they compile at
+# opt-level 2 too.
+[profile.dev.package]
+cc.opt-level = 0
+clap_derive.opt-level = 0
+proc-macro2.opt-level = 0
+quote.opt-level = 0
+serde_derive.opt-level = 0
+syn.opt-level = 0
+thiserror-impl.opt-level = 0
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 16
+
+[workspace.dependencies]
+spool-protocol = { path = "crates/spool-protocol" }
+spool-core = { path = "crates/spool-core" }
+
+# Exact Rune rev shared with `somewhere-desktop` so Ohm's shared build cache
+# (`~/.cache/ohm-build-dir`) reuses compiled Rune artefacts directly.
+rune = { git = "https://github.com/fairly-certain/rune.git", rev = "968adec00a36a934288e23beab679680ed643423", features = ["tooling"] }
+rune-kit = { git = "https://github.com/fairly-certain/rune.git", rev = "968adec00a36a934288e23beab679680ed643423", default-features = false }
+rune-theme-opencode = { git = "https://github.com/fairly-certain/rune.git", rev = "968adec00a36a934288e23beab679680ed643423" }
+
+clap = { version = "4", features = ["derive"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+url = "2"
+uuid = { version = "1", features = ["v7", "serde"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+print_stdout = "deny"
+undocumented_unsafe_blocks = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+let_underscore_must_use = "deny"
+mem_forget = "deny"
+large_stack_arrays = "deny"
+needless_collect = "deny"
+manual_memcpy = "deny"
+inefficient_to_string = "deny"
+unnecessary_mut_passed = "deny"
+trivially_copy_pass_by_ref = "deny"
+mutex_atomic = "deny"
+rc_mutex = "deny"
+redundant_clone = "deny"
+cloned_instead_of_copied = "deny"
+flat_map_option = "deny"
+unnecessary_join = "deny"
+collection_is_never_read = "deny"
+zero_sized_map_values = "deny"
+or_fun_call = "deny"

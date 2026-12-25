@@ -1,0 +1,27 @@
+# Workspace clippy configuration. Tests may unwrap (a panic is the failure report); library and
+# binary crates may not.
+#
+# This is the single workspace clippy.toml: a member's own file would replace this one, not merge.
+allow-unwrap-in-tests = true
+
+# Static defect guards matching the Fairly Certain workspace conventions.
+# Owning modules carry `#[expect(clippy::disallowed_methods, reason = "home(<class>): <why>")]`.
+disallowed-methods = [
+    # time: take a Clock so logic, job state, and timeout tests stay deterministic
+    { path = "std::thread::sleep", reason = "take a Clock or schedule via Rune/runtime timers" },
+    { path = "std::time::Instant::now", reason = "take a Clock in core/store/engine logic" },
+    { path = "std::time::SystemTime::now", reason = "take a Clock in core/store/engine logic" },
+    # files: route writes through spool_store::durable atomic helpers
+    { path = "std::fs::write", reason = "write atomically through spool_store::durable" },
+    { path = "std::fs::rename", reason = "write atomically through spool_store::durable" },
+    { path = "std::fs::copy", reason = "write atomically through spool_store::durable" },
+    { path = "std::fs::File::create", reason = "write atomically through spool_store::durable" },
+    { path = "std::fs::OpenOptions::open", reason = "write atomically through spool_store::durable" },
+    # sqlite: open through spool_store so WAL, FTS5, and busy timeouts are always applied
+    { path = "rusqlite::Connection::open", reason = "open SQLite through spool_store", allow-invalid = true },
+    { path = "rusqlite::Connection::open_with_flags", reason = "open SQLite through spool_store", allow-invalid = true },
+    # process & unowned threads
+    { path = "std::process::Command::new", reason = "isolate subprocess execution in spool_engine" },
+    { path = "std::thread::spawn", reason = "name the owner that joins or stops this thread" },
+    { path = "std::thread::Builder::spawn", reason = "name the owner that joins or stops this thread" },
+]

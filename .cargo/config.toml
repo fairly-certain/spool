@@ -1,0 +1,10 @@
+# Link x86_64 Linux stock builds with `mold` for faster incremental links while keeping cache
+# keys clean. Local `RUSTUP_TOOLCHAIN=ohm` dev goals override RUSTFLAGS in Makefile.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+
+# SQLite counts its memory use under one lock for the whole process, so stores on several threads
+# wait for each other at every allocation. Nothing here reads the count. SQLite recommends this
+# setting. It also turns off SQLite's soft heap limit, which Spool does not use.
+[env]
+LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"

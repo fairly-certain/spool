@@ -1,0 +1,7 @@
+/target/
+.DS_Store
+
+# Local runtime state and downloaded media should never be committed.
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
