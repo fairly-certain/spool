@@ -1,40 +1,225 @@
 //! Semantic design tokens and layout metrics for `spool-desktop`.
 //!
-//! All colours and typography come from `rune-theme-opencode`'s `Kit` data
-//! layer. View modules never introduce raw colour literals or off-scale spacing
-//! numbers (enforced by `scripts/check-design-tokens.py`).
+//! All colours, typography, radii, and elevation come from `rune-theme-opencode`'s
+//! `Kit` data layer so light/dark adaptation and accessibility contrast stay
+//! centralised. View modules never introduce raw colour literals or off-scale
+//! spacing numbers (enforced by `scripts/check-design-tokens.py`).
 
-use rune_kit::Kit;
+use std::sync::LazyLock;
+
+use rune::{Color, TextStyle};
+use rune_kit::{Kit, StateColors};
 
 /// 4 pt spatial scale and named structural dimensions.
-#[derive(Debug, Clone, Copy)]
 #[allow(dead_code)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Metrics {
     pub(crate) sidebar_w: f32,
     pub(crate) window_w: f32,
     pub(crate) window_h: f32,
+    pub(crate) topbar_h: f32,
+    pub(crate) inspector_w: f32,
     pub(crate) pad_outer: f32,
+    pub(crate) pad_card: f32,
+    pub(crate) pad_xs: f32,
+    pub(crate) pad_sm: f32,
+    pub(crate) pad_pill_x: f32,
+    pub(crate) pad_pill_y: f32,
     pub(crate) gap_xs: f32,
     pub(crate) gap_sm: f32,
     pub(crate) gap_md: f32,
     pub(crate) row_h: f32,
     pub(crate) nav_row_h: f32,
+    pub(crate) dot_size: f32,
+    pub(crate) progress_h: f32,
+    pub(crate) border_w: f32,
+    pub(crate) radius_sm: f32,
+    pub(crate) radius_md: f32,
+    pub(crate) radius_pill: f32,
+    pub(crate) url_input_w: f32,
+    pub(crate) preset_w: f32,
+    pub(crate) search_w: f32,
+    pub(crate) tool_name_w: f32,
+    pub(crate) tool_ver_w: f32,
+    pub(crate) timestamp_w: f32,
+    pub(crate) accent_bar_w: f32,
+    pub(crate) min_window_w: f32,
+    pub(crate) min_window_h: f32,
 }
 
 pub(crate) const METRICS: Metrics = Metrics {
     sidebar_w: 204.0,
-    window_w: 1120.0,
-    window_h: 720.0,
+    window_w: 1160.0,
+    window_h: 740.0,
+    topbar_h: 52.0,
+    inspector_w: 360.0,
     pad_outer: 16.0,
+    pad_card: 12.0,
+    pad_xs: 4.0,
+    pad_sm: 8.0,
+    pad_pill_x: 8.0,
+    pad_pill_y: 2.0,
     gap_xs: 4.0,
     gap_sm: 8.0,
     gap_md: 16.0,
-    row_h: 30.0,
+    row_h: 44.0,
     nav_row_h: 32.0,
+    dot_size: 8.0,
+    progress_h: 4.0,
+    border_w: 1.0,
+    radius_sm: 4.0,
+    radius_md: 8.0,
+    radius_pill: 999.0,
+    url_input_w: 420.0,
+    preset_w: 260.0,
+    search_w: 260.0,
+    tool_name_w: 96.0,
+    tool_ver_w: 180.0,
+    timestamp_w: 56.0,
+    accent_bar_w: 3.0,
+    min_window_w: 880.0,
+    min_window_h: 560.0,
 };
 
-/// Returns a cloned `rune-theme-opencode` [`Kit`] for the given theme polarity.
-#[must_use]
-pub(crate) fn kit(dark: bool) -> Kit {
-    rune_theme_opencode::kit(dark).clone()
+/// Resolved theme tokens for a single frame.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Paint {
+    pub(crate) k: &'static Kit,
+    pub(crate) dark: bool,
+}
+
+impl Paint {
+    #[must_use]
+    pub(crate) fn new(dark: bool) -> Self {
+        Self {
+            k: themed_kit(dark),
+            dark,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn bg_shell(self) -> Color {
+        self.k.c.bg_deep
+    }
+
+    #[must_use]
+    pub(crate) fn bg_base(self) -> Color {
+        self.k.c.bg_base
+    }
+
+    #[must_use]
+    pub(crate) fn bg_surface(self) -> Color {
+        self.k.c.layer_01
+    }
+
+    #[must_use]
+    pub(crate) fn bg_elevated(self) -> Color {
+        self.k.c.layer_02
+    }
+
+    #[must_use]
+    pub(crate) fn text(self) -> Color {
+        self.k.c.text_base
+    }
+
+    #[must_use]
+    pub(crate) fn muted(self) -> Color {
+        self.k.c.text_muted
+    }
+
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) fn border(self) -> Color {
+        self.k.c.border_muted
+    }
+
+    #[must_use]
+    pub(crate) fn accent(self) -> Color {
+        rune_theme_opencode::scale("amber", self.dark, 9)
+    }
+
+    fn status(self, mut colors: StateColors) -> StateColors {
+        let luminance = colors.fg.luminance();
+        if !self.dark && luminance > 0.13 {
+            colors.fg = colors.fg.mix(Color::BLACK, 1.0 - 0.13 / luminance);
+        }
+        colors
+    }
+
+    #[must_use]
+    pub(crate) fn success_colors(self) -> StateColors {
+        self.status(self.k.c.success)
+    }
+
+    #[must_use]
+    pub(crate) fn warning_colors(self) -> StateColors {
+        self.status(self.k.c.warning)
+    }
+
+    #[must_use]
+    pub(crate) fn danger_colors(self) -> StateColors {
+        self.status(self.k.c.danger)
+    }
+
+    #[must_use]
+    pub(crate) fn info_colors(self) -> StateColors {
+        self.status(self.k.c.info)
+    }
+
+    #[must_use]
+    pub(crate) fn page_title(self) -> TextStyle {
+        TextStyle {
+            size: 18.0,
+            tracking: -0.2,
+            ..self.k.ty.body_medium
+        }
+        .lh(24.0)
+    }
+
+    #[must_use]
+    pub(crate) fn detail_title(self) -> TextStyle {
+        TextStyle {
+            size: 15.0,
+            tracking: -0.1,
+            ..self.k.ty.body_medium
+        }
+        .lh(20.0)
+    }
+
+    #[must_use]
+    pub(crate) fn card_title(self) -> TextStyle {
+        self.k.ty.ui_medium
+    }
+
+    #[must_use]
+    pub(crate) fn label(self) -> TextStyle {
+        self.k.ty.small_medium
+    }
+
+    #[must_use]
+    pub(crate) fn progress_ratio(percent: Option<u8>) -> f32 {
+        let pct = f32::from(percent.unwrap_or(0).min(100));
+        (pct / 100.0).clamp(0.0, 1.0)
+    }
+}
+
+fn themed_kit(dark: bool) -> &'static Kit {
+    static DARK: LazyLock<Kit> = LazyLock::new(|| build_kit(true));
+    static LIGHT: LazyLock<Kit> = LazyLock::new(|| build_kit(false));
+    if dark { &DARK } else { &LIGHT }
+}
+
+fn build_kit(dark: bool) -> Kit {
+    use rune::theme::hex;
+    let mut k = rune_theme_opencode::kit(dark).clone();
+    if dark {
+        k.c.bg_contrast = hex("#f2f2f4").unwrap_or(Color::WHITE);
+        k.c.text_contrast = hex("#141416").unwrap_or(Color::BLACK);
+        k.c.icon_contrast = hex("#141416").unwrap_or(Color::BLACK);
+        k.c.contrast_hover = Color::BLACK.alpha(0.09);
+        k.c.contrast_pressed = Color::BLACK.alpha(0.17);
+        k.c.bg_button_neutral = hex("#2c2c32").unwrap_or(k.c.bg_button_neutral);
+        k.c.danger.fg = hex("#ff8a86").unwrap_or(k.c.danger.fg);
+    }
+    k
 }

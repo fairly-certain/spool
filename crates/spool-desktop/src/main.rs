@@ -1,57 +1,45 @@
 //! Spool Desktop — native GPU-rendered desktop app built on Rune.
+//!
+//! Run interactively against the local Spool SQLite store and `spool.sock`:
+//!   `cargo run -p spool-desktop`
+//!
+//! Render headless fixture scenes without touching disk, network, or threads:
+//!   `cargo run -p spool-desktop -- --list-scenes`
+//!   `cargo run -p spool-desktop -- --snap /tmp/spool.png --scene queue-active --theme dark`
 
+mod backend;
+mod fixtures;
+mod state;
+#[cfg(test)]
+mod tests;
 mod theme;
+mod ui;
 
-use rune::{App, AppSpec, ColorScheme, Cx, El, KeyboardDispatch, PointerDispatch, col, text};
+use rune::{App, AppSpec, KeyboardDispatch, PointerDispatch};
 
-use crate::theme::{METRICS, kit};
-
-#[derive(Debug, Clone)]
-struct AppState {
-    appearance: ColorScheme,
-    status: &'static str,
-}
-
-impl Default for AppState {
-    fn default() -> Self {
-        Self {
-            appearance: ColorScheme::System,
-            status: "Phase 0 scaffold ready.",
-        }
-    }
-}
-
-fn is_dark(state: &AppState, cx: &Cx<AppState>) -> bool {
-    match state.appearance {
-        ColorScheme::Dark => true,
-        ColorScheme::Light => false,
-        ColorScheme::System => cx.system_dark(),
-    }
-}
-
-fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
-    let k = kit(is_dark(state, cx));
-    col()
-        .key("spool-root")
-        .w_full()
-        .h_full()
-        .padding(METRICS.pad_outer)
-        .gap(METRICS.gap_sm)
-        .fill(k.c.bg_base)
-        .child(text("Spool").font(k.ty.ui).color(k.c.text_base))
-        .child(text(state.status).font(k.ty.small).color(k.c.text_muted))
-}
+use crate::state::AppState;
+use crate::theme::METRICS;
 
 fn main() {
     let mut spec = AppSpec::new(
         "Spool",
         (METRICS.window_w, METRICS.window_h),
         AppState::default,
-        view,
+        ui::view,
     );
-    spec.min_size = Some((860.0, 560.0));
+    spec.min_size = Some((METRICS.min_window_w, METRICS.min_window_h));
+    spec.poll = Some(AppState::poll_backend);
     spec.fonts = rune_theme_opencode::FONTS;
     spec.families = rune_theme_opencode::FAMILIES;
+    spec.scenes = &[
+        ("queue-active", |s| *s = fixtures::scene_queue_active()),
+        ("library-transcript", |s| {
+            *s = fixtures::scene_library_transcript();
+        }),
+        ("doctor-degraded", |s| {
+            *s = fixtures::scene_doctor_degraded();
+        }),
+    ];
 
     if rune::is_headless() {
         rune::run(spec);
@@ -61,5 +49,5 @@ fn main() {
     let app = App::new(spec)
         .keyboard_dispatch(KeyboardDispatch::Immediate)
         .pointer_dispatch(PointerDispatch::Immediate);
-    app.init(AppState::default).run();
+    app.init(AppState::new_live).run();
 }

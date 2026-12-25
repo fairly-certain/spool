@@ -10,6 +10,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+spool-protocol.workspace = true
+spool-core.workspace = true
+spool-store.workspace = true
+spool-engine.workspace = true
 rune.workspace = true
 rune-kit.workspace = true
 rune-theme-opencode.workspace = true

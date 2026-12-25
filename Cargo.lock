@@ -1411,6 +1411,10 @@ dependencies = [
  "rune",
  "rune-kit",
  "rune-theme-opencode",
+ "spool-core",
+ "spool-engine",
+ "spool-protocol",
+ "spool-store",
 ]
 
 [[package]]

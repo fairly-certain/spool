@@ -1,6 +1,6 @@
 # Spool — Local-first, agent-native media grabber, transcript store, and clip engine (Fairly Certain).
 
-.PHONY: run build fmt fmt-fix clippy test pins path-deps tokens scripts-test check snap install-cli clean
+.PHONY: run build fmt fmt-fix clippy test pins path-deps tokens scripts-test check snap snap-all install-cli clean
 
 UNAME_S := $(shell uname -s)
 CARGO ?= cargo
@@ -9,7 +9,7 @@ DIST_CARGO_ENV := env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR
 # Auto-wire Ohm's shared build directory and bundled wild linker on Linux x86_64 ONLY for pure
 # local development goals. Stock Rust, release/install, clean, and mixed invocations stay isolated
 # from Ohm env vars.
-OHM_DEV_GOALS := run build fmt fmt-fix clippy test pins path-deps tokens scripts-test check snap
+OHM_DEV_GOALS := run build fmt fmt-fix clippy test pins path-deps tokens scripts-test check snap snap-all
 ifeq ($(RUSTUP_TOOLCHAIN),ohm)
 ifneq ($(strip $(MAKECMDGOALS)),)
 ifeq ($(filter-out $(OHM_DEV_GOALS),$(MAKECMDGOALS)),)
@@ -27,7 +27,7 @@ endif
 export RUST_MIN_STACK ?= 8388608
 endif
 
-SCENE ?= default
+SCENE ?= queue-active
 THEME ?= dark
 SNAP_OUT ?= /tmp/spool-$(SCENE)-$(THEME).png
 
@@ -66,6 +66,14 @@ check: pins path-deps tokens scripts-test fmt clippy test
 
 snap:
 	$(CARGO) run -p spool-desktop -- --snap "$(SNAP_OUT)" --scene "$(SCENE)" --theme "$(THEME)"
+
+snap-all:
+	mkdir -p /tmp/spool-snaps
+	for scene in queue-active library-transcript doctor-degraded; do \
+		for theme in dark light; do \
+			$(CARGO) run -p spool-desktop -- --snap "/tmp/spool-snaps/spool-$$scene-$$theme.png" --scene "$$scene" --theme "$$theme" || exit 1; \
+		done; \
+	done
 
 install-cli:
 	$(DIST_CARGO_ENV) $(CARGO) build --release -p spool-cli
