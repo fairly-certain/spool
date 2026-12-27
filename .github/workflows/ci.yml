@@ -20,7 +20,7 @@ env:
 jobs:
   check-linux:
     name: check (linux)
-    runs-on: ubuntu-latest
+    runs-on: coreload-fast-4core-4thread-16gb
     timeout-minutes: 25
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
@@ -79,7 +79,7 @@ jobs:
 
   check-macos:
     name: check (macos)
-    runs-on: macos-latest
+    runs-on: groundbox-macos-6vcpu
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -106,7 +106,7 @@ jobs:
 
   deny:
     name: cargo-deny
-    runs-on: ubuntu-latest
+    runs-on: coreload-lite-4vcpu-8gb
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

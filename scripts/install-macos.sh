@@ -170,7 +170,7 @@ ${ICON_PLIST_ENTRY}  <key>CFBundleIdentifier</key>
   <key>CFBundleVersion</key>
   <string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key>
-  <string>14.0</string>
+  <string>26.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>
