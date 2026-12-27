@@ -19,6 +19,9 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
+description = "Local-first, agent-native media grabber, subtitle/transcript store, and clip/frame engine for macOS and Linux"
+repository = "https://github.com/fairly-certain/spool"
+homepage = "https://fairlycertain.dev"
 publish = false
 
 # Line tables keep file:line backtraces while shrinking dev/test build artefacts.

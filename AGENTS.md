@@ -2,7 +2,7 @@
 
 ## Shared Working Tree & Orientation
 - Run `git rev-parse --show-toplevel && git status -sb` before editing. Stage only explicit paths you touched; never run `git add -A`, `git stash`, or revert another agent's dirty files.
-- Internal roadmaps and phase plans live outside this repository at `../fairly-certain-internal/products/spool/README.md`. Reference the phase in commits (`feat(phase-1): ...`, `fix(phase-1): ...`).
+- Start with `README.md` for architecture, install, and CLI/MCP usage, then inspect the relevant workspace crate. Reference the scope or phase in commits (for example, `feat(engine): ...`, `fix(cli): ...`).
 - Never commit downloaded media, local SQLite databases, or private user payloads into Git.
 
 ## Crate Boundaries (Strict DAG)

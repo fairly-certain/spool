@@ -1,7 +1,13 @@
 /target/
 .DS_Store
+.ruff_cache/
 
 # Local runtime state and downloaded media should never be committed.
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+*.mp4
+*.mkv
+*.webm
+*.m4a
+*.mp3

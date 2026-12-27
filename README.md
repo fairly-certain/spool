@@ -1,29 +1,153 @@
-# Spool
+<p align="center">
+  <img src="assets/brand/spool-icon.svg" alt="Spool icon" width="84" height="84">
+</p>
 
-Local-first, agent-native media grabber, subtitle/transcript store, and clip/frame engine for macOS and Linux.
+<h1 align="center">Spool</h1>
 
-Spool owns the queue, SQLite WAL + FTS5 library, cleaned transcripts, timestamp clipping, keyframe extraction, CLI/MCP API, and native Rune desktop app. Site extraction and media muxing are delegated to upstream `yt-dlp`, `deno`/`node`, and `ffmpeg`/`ffprobe` as supervised subprocesses.
+<p align="center">
+  <strong>Local-first, agent-native media grabber, subtitle/transcript store, and clip/frame engine for macOS and Linux.</strong><br>
+  Built in Rust with <a href="https://github.com/fairly-certain/rune">Anomaly Rune</a> · Part of the <a href="https://fairlycertain.dev">Fairly Certain</a> suite.
+</p>
 
-## Workspace Layout
+<p align="center">
+  <a href="https://github.com/fairly-certain/spool/actions/workflows/ci.yml"><img src="https://github.com/fairly-certain/spool/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2B2E33.svg" alt="Licence: Apache-2.0"></a>
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-2B2E33.svg" alt="Platform: macOS | Linux">
+  <img src="https://img.shields.io/badge/rust-1.100%2B-2B2E33.svg" alt="Rust 1.100+">
+</p>
 
-- `crates/spool-protocol`: wire and storage contract types (zero OS, UI, SQLite, or async deps).
-- `crates/spool-core`: URL validation, presets, job state transitions, and VTT/SRT rolling-caption cleaner.
-- `crates/spool-store`: SQLite WAL + FTS5 library, job records, cleaned transcripts, and durable file helpers.
-- `crates/spool-engine`: supervised `yt-dlp`, `ffmpeg`, `ffprobe`, and `deno` runner plus tool health checks (`doctor`).
-- `crates/spool-cli`: `spool` CLI and `spool mcp serve` stdio MCP server (zero Rune/GUI deps).
-- `crates/spool-desktop`: native Rune desktop UI (`rune-kit` + `rune-theme-opencode`).
+> [!NOTE]
+> **Early alpha software.** Spool is in active development and is currently tailored to the author's own workflows while being made more general. Expect rough edges and breaking changes. Feedback and issues are welcome.
 
-## Development
+Spool owns the download queue, SQLite WAL + FTS5 library, cleaned transcripts, timestamp clipping, keyframe extraction, CLI/MCP API, and native Rune desktop app. Site extraction and media muxing are delegated to upstream `yt-dlp`, `bun`/`deno`/`node`, and `ffmpeg`/`ffprobe` as supervised subprocesses.
+
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/queue-active-dark.png" alt="Spool native desktop active queue showing live download progress, speed, ETA, codec metadata, and pause/cancel controls" width="900">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/library-transcript-dark.png" alt="Spool media library and transcript inspector showing FTS5 search, clips, timestamped transcript, and GPU-resized thumbnails" width="900">
+</p>
+
+<details>
+<summary>Tool health view (light theme)</summary>
+
+<p align="center">
+  <img src="docs/screenshots/doctor-degraded-light.png" alt="Spool tool health view reporting a failing ffmpeg binary alongside healthy yt-dlp, bun, and ffprobe plus browser session cookie settings" width="900">
+</p>
+
+</details>
+
+## What it does
+
+### Native desktop app (`spool-desktop`)
+
+- **Concurrent download queue**: 3-worker download pool with live byte, speed, and ETA progress, pause/resume, and queue clear/remove controls.
+- **Format & quality controls**: pick quality ceilings (`Best`, `4K`, `1080p`, `720p`, `480p`, `Audio`) and target containers or audio formats (`Auto`, `MP4`, `MKV`, `WebM`, `MP3`, `M4A`, `WAV`, `FLAC`).
+- **Library, transcripts, and clips**: GPU-resized video thumbnails, off-thread SQLite FTS5 search across titles and transcripts, in-app transcript copy/refresh, and direct clip creation.
+- **Subscriptions & sessions**: Subscriptions tab with 4-worker parallel polling, plus optional Browser Session Cookies for Chrome, Brave, Firefox, Safari, and Edge (no credentials are stored in Spool).
+- **Light and dark themes**: built with `rune-kit` and `rune-theme-opencode`, receiving live CLI updates over a local `0600` Unix socket (`spool.sock`).
+
+### Media & transcript engine (`spool-engine`)
+
+- **Single-pass `yt-dlp` grabs**: uses `-N 4` concurrent fragments and `--buffer-size 16K`, prefers the unpacked PyInstaller onedir bundle (`yt-dlp-bundle/yt-dlp_macos`) on macOS for fast startup, and selects a compatible JS runtime (`bun` 1.0–1.3.*, then `deno`, then `node`, falling back to `bun`).
+- **Deterministic clips & frames**: `ffmpeg` stream-copy clipping with `-movflags +faststart` for ISO BMFF containers (`mp4`, `m4a`, `m4v`, `mov`), `-protocol_whitelist file`, and bounded-parallel keyframe input seeking (up to 4 workers) for sparse intervals and explicit timestamps.
+- **Cleaned transcripts**: normalises VTT/SRT rolling captions into plain text, timestamped segments, or structured JSON stored in SQLite FTS5.
+
+### Agent-native CLI & MCP server (`spool-cli`)
+
+Every CLI command accepts `--json` for machine-readable output, `--data-dir` / `--library-dir` overrides, and `--agent <name>` for audit logging in `agent_audit`.
 
 ```sh
-RUSTUP_TOOLCHAIN=ohm make check   # pins, path-deps, tokens, scripts-test, fmt, clippy, test
-make build                        # build all workspace crates
-make install-cli                  # install release `spool` binary to ~/.local/bin/spool
-make snap                         # render a headless desktop scene snapshot
+spool doctor --update                                  # check tools and update managed yt-dlp nightly
+spool probe https://example.com/watch?v=123 --json     # inspect metadata, formats, and subtitle languages
+spool grab URL1 URL2 --concurrency 3 --quality 1080p   # concurrent multi-URL grab
+spool transcript <media-id-or-url> --format timestamped
+spool clip <media-id-or-path> --from 01:15 --to 02:30
+spool frames <media-id-or-path> --every 20 --max-frames 8
+spool library search "sqlite wal" --json
+spool subs poll --limit 10 --grab
 ```
 
-Release and install builds use stock Rust `1.100.0` (see `rust-toolchain.toml`).
+`spool mcp serve` runs a newline-delimited JSON-RPC 2.0 stdio MCP server exposing 9 tools: `spool_probe`, `spool_grab`, `spool_transcript`, `spool_clip`, `spool_frames`, `spool_queue`, `spool_library`, `spool_subs`, and `spool_doctor`.
+
+Register it in any MCP-compatible client:
+
+```json
+{
+  "mcpServers": {
+    "spool": {
+      "command": "spool",
+      "args": ["mcp", "serve"]
+    }
+  }
+}
+```
+
+### Optional suite seams
+
+All cross-tool integrations are opt-in and off by default:
+
+- `--from-shelf`: read the most recent HTTP(S) URL from [Shelf](https://github.com/fairly-certain/shelf) when grabbing.
+- `--to-shelf`: send downloaded file paths (`grab`) or cleaned transcript text (`transcript`) back to Shelf.
+- `--route <proxy-or-name>`: pass an explicit proxy URL or named route resolved from `SPOOL_ROUTE_<UPPER_ALNUM>`.
+- `--offload <provider>`: delegate a grab to a remote provider via `sw`.
+
+## Install
+
+### Prerequisites
+
+- **Rust**: `1.100.0` or newer (selected automatically by [`rust-toolchain.toml`](rust-toolchain.toml)).
+- **Media tools**: `ffmpeg` and `ffprobe` on `PATH`.
+- **`yt-dlp`**: managed automatically via `spool doctor --update` (uses the unpacked onedir bundle on macOS), or install your own on `PATH`.
+- **JS runtime**: `bun`, `deno`, or `node` (needed by `yt-dlp` for site challenges).
+- **Linux GUI build dependencies**: `libxkbcommon-dev`, `libwayland-dev`, `libx11-dev`, `pkg-config`, and `libssl-dev`.
+
+### Build and install
+
+```sh
+git clone https://github.com/fairly-certain/spool.git
+cd spool
+
+# macOS: builds Spool.app and ~/.local/bin/spool (ad-hoc signed)
+bash scripts/install-macos.sh --profile release --dir /Applications
+
+# Linux: builds ~/.local/bin/spool-desktop, ~/.local/bin/spool, and desktop entry
+bash scripts/install-linux.sh --profile release
+
+# CLI only (zero Rune/GUI dependencies)
+cargo install --path crates/spool-cli
+```
+
+On macOS, `install-macos.sh` ad-hoc signs `Spool.app` (`codesign --force --deep --sign -`) and verifies the bundle before swapping it into place. You can also run `make install` (picks the right platform script and opens the app on macOS) or `make install-cli`.
+
+## Development & Architecture
+
+Spool enforces a strict workspace crate DAG with `unsafe_code = "forbid"` across every crate:
+
+| Path | Role |
+| :--- | :--- |
+| `crates/spool-protocol` | Pure wire and storage contract types (`JobId`, `MediaId`, `JobState`, `ProgressEvent`, `Preset`, `ToolHealth`). Zero OS, UI, SQLite, or async deps. |
+| `crates/spool-core` | URL validation, presets, job state transitions, and deterministic VTT/SRT rolling-caption cleaner. Depends only on `spool-protocol`. |
+| `crates/spool-store` | SQLite WAL + FTS5 library, jobs, transcripts, clips, audit log, and atomic file helpers (`spool_store::durable`). Depends only on `spool-protocol`. |
+| `crates/spool-engine` | Supervised `yt-dlp`, `ffmpeg`, `ffprobe`, and JS runtime execution plus `ToolDoctor` health checks. Depends on `spool-protocol` and `spool-core`. |
+| `crates/spool-cli` | `spool` CLI and `spool mcp serve` stdio MCP server. Zero Rune/GUI deps. |
+| `crates/spool-desktop` | Native Anomaly Rune desktop UI (`rune-kit` + `rune-theme-opencode`). |
+
+Common commands:
+
+```sh
+make hooks      # enable .githooks/pre-commit
+make check      # pins, path-deps, tokens, boundaries, hygiene, scripts-test, ast-grep, ruff, shellcheck, fmt, clippy, test
+make deny       # cargo-deny licence, advisory, ban, and source checks
+make planted    # verify clippy.toml disallowed-methods guards still fire
+make snap-all   # render headless dark/light scene snapshots to /tmp/spool-snaps
+```
+
+See [AGENTS.md](AGENTS.md) for guardrail rules and [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 
 ## Licence
 
-Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE).
