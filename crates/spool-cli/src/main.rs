@@ -23,6 +23,7 @@ use crate::paths::SpoolPaths;
 #[derive(Debug, Parser)]
 #[command(
     name = "spool",
+    version,
     about = "Local-first media grabber, transcript store, and clip engine"
 )]
 struct Cli {
@@ -58,10 +59,13 @@ enum Command {
         #[arg(long, value_enum, default_value_t = BrowserCookiesArg::None)]
         cookies_from_browser: BrowserCookiesArg,
     },
-    /// Queue and run a media download.
+    /// Queue and run one or more media downloads.
     Grab {
-        /// Media URL to download (optional when --from-shelf is set).
-        url: Option<String>,
+        /// Media URL(s) to download (optional when --from-shelf is set).
+        urls: Vec<String>,
+        /// Maximum concurrent downloads when multiple URLs are passed.
+        #[arg(long, default_value_t = 3)]
+        concurrency: usize,
         #[arg(long, value_enum, default_value_t = PresetArg::Best)]
         preset: PresetArg,
         /// Explicit quality ceiling (best, 4k, 1080p, 720p, 480p, audio).
@@ -438,7 +442,8 @@ fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Grab {
-            url,
+            urls,
+            concurrency,
             preset,
             quality,
             format,
@@ -450,52 +455,163 @@ fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
             to_shelf,
             offload,
         } => {
-            let resolved_url = match (url.as_deref(), *from_shelf) {
-                (Some(u), _) => u.to_owned(),
-                (None, true) => ops.read_url_from_shelf()?,
-                (None, false) => {
-                    return Err(OpsError::InvalidArgument(
-                        "missing URL; pass <URL> or --from-shelf".to_owned(),
-                    ));
-                }
+            if *concurrency == 0 {
+                return Err(OpsError::InvalidArgument(
+                    "--concurrency must be at least 1".to_owned(),
+                ));
+            }
+            let resolved_urls = if !urls.is_empty() {
+                urls.clone()
+            } else if *from_shelf {
+                vec![ops.read_url_from_shelf()?]
+            } else {
+                return Err(OpsError::InvalidArgument(
+                    "missing URL; pass <URL>... or --from-shelf".to_owned(),
+                ));
             };
 
             if let Some(provider) = offload.as_deref() {
-                let remote_output = ops.grab_offload(&resolved_url, (*preset).into(), provider)?;
+                if resolved_urls.len() == 1 {
+                    let resolved_url = &resolved_urls[0];
+                    let remote_output =
+                        ops.grab_offload(resolved_url, (*preset).into(), provider)?;
+                    if cli.json {
+                        write_json_output(&serde_json::json!({
+                            "offload": true,
+                            "provider": provider,
+                            "url": resolved_url,
+                            "output": remote_output,
+                        }))?;
+                    } else {
+                        write_line(remote_output.trim_end())?;
+                    }
+                    return Ok(ExitCode::SUCCESS);
+                }
+
+                let mut results = Vec::with_capacity(resolved_urls.len());
+                let mut any_failed = false;
+                for resolved_url in &resolved_urls {
+                    match ops.grab_offload(resolved_url, (*preset).into(), provider) {
+                        Ok(remote_output) => {
+                            if !cli.json {
+                                write_line(remote_output.trim_end())?;
+                            }
+                            results.push(serde_json::json!({
+                                "url": resolved_url,
+                                "ok": true,
+                                "output": remote_output,
+                            }));
+                        }
+                        Err(err) => {
+                            any_failed = true;
+                            if !cli.json {
+                                eprintln!("spool: {resolved_url}: {err}");
+                            }
+                            results.push(serde_json::json!({
+                                "url": resolved_url,
+                                "ok": false,
+                                "error": err.to_string(),
+                            }));
+                        }
+                    }
+                }
                 if cli.json {
                     write_json_output(&serde_json::json!({
                         "offload": true,
                         "provider": provider,
-                        "url": resolved_url,
-                        "output": remote_output,
+                        "results": results,
                     }))?;
+                }
+                return Ok(if any_failed {
+                    ExitCode::FAILURE
                 } else {
-                    write_line(remote_output.trim_end())?;
+                    ExitCode::SUCCESS
+                });
+            }
+
+            let clip_pair = clip.as_deref().map(parse_range).transpose()?;
+            if resolved_urls.len() == 1 {
+                let outcome = ops.grab(GrabRequest {
+                    url: &resolved_urls[0],
+                    preset: (*preset).into(),
+                    quality: quality.map(Into::into),
+                    output_format: format.map(Into::into),
+                    clip: clip_pair,
+                    output_dir: output_dir.as_deref(),
+                    route: route.as_deref(),
+                    cookies: (*cookies_from_browser).into(),
+                })?;
+                if *to_shelf && let Some(ref file_path) = outcome.file_path {
+                    ops.send_text_to_shelf(file_path, "Spool Download")?;
+                }
+                if cli.json {
+                    write_json_output(&outcome)?;
+                } else {
+                    let path = outcome.file_path.as_deref().unwrap_or("-");
+                    write_line(&format!("job {} completed -> {path}", outcome.job.id))?;
                 }
                 return Ok(ExitCode::SUCCESS);
             }
 
-            let clip_pair = clip.as_deref().map(parse_range).transpose()?;
-            let outcome = ops.grab(GrabRequest {
-                url: &resolved_url,
-                preset: (*preset).into(),
-                quality: quality.map(Into::into),
-                output_format: format.map(Into::into),
-                clip: clip_pair,
-                output_dir: output_dir.as_deref(),
-                route: route.as_deref(),
-                cookies: (*cookies_from_browser).into(),
-            })?;
-            if *to_shelf && let Some(ref file_path) = outcome.file_path {
-                ops.send_text_to_shelf(file_path, "Spool Download")?;
+            let batch = ops.grab_batch(
+                &resolved_urls,
+                (*preset).into(),
+                quality.map(Into::into),
+                format.map(Into::into),
+                clip_pair,
+                output_dir.as_deref(),
+                route.as_deref(),
+                (*cookies_from_browser).into(),
+                *concurrency,
+            )?;
+            let mut completed_paths = Vec::new();
+            let mut json_results = Vec::with_capacity(batch.len());
+            let mut any_failed = false;
+            for (url, res) in batch {
+                match res {
+                    Ok(outcome) => {
+                        if let Some(ref file_path) = outcome.file_path {
+                            completed_paths.push(file_path.clone());
+                        }
+                        if !cli.json {
+                            let path = outcome.file_path.as_deref().unwrap_or("-");
+                            write_line(&format!("job {} completed -> {path}", outcome.job.id))?;
+                        }
+                        json_results.push(serde_json::json!({
+                            "url": url,
+                            "ok": true,
+                            "job": outcome.job,
+                            "media": outcome.media,
+                            "file_path": outcome.file_path,
+                            "probe": outcome.probe,
+                        }));
+                    }
+                    Err(err) => {
+                        any_failed = true;
+                        if !cli.json {
+                            eprintln!("spool: {url}: {err}");
+                        }
+                        json_results.push(serde_json::json!({
+                            "url": url,
+                            "ok": false,
+                            "error": err.to_string(),
+                        }));
+                    }
+                }
+            }
+            if *to_shelf && !completed_paths.is_empty() {
+                ops.send_text_to_shelf(&completed_paths.join("\n"), "Spool Downloads")?;
             }
             if cli.json {
-                write_json_output(&outcome)?;
-            } else {
-                let path = outcome.file_path.as_deref().unwrap_or("-");
-                write_line(&format!("job {} completed -> {path}", outcome.job.id))?;
+                write_json_output(&serde_json::json!({
+                    "results": json_results,
+                }))?;
             }
-            Ok(ExitCode::SUCCESS)
+            Ok(if any_failed {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            })
         }
         Command::Transcript {
             target,
@@ -907,5 +1023,43 @@ fn emit_error(cli: &Cli, err: &OpsError) {
         }
     } else {
         eprintln!("spool: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::error::ErrorKind;
+
+    use super::*;
+
+    #[test]
+    fn cli_supports_version_flag() {
+        let err = Cli::try_parse_from(["spool", "--version"]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DisplayVersion);
+
+        let short_err = Cli::try_parse_from(["spool", "-V"]).unwrap_err();
+        assert_eq!(short_err.kind(), ErrorKind::DisplayVersion);
+    }
+
+    #[test]
+    fn cli_grab_accepts_multiple_urls_and_concurrency() {
+        let cli = Cli::try_parse_from([
+            "spool",
+            "grab",
+            "https://example.com/1",
+            "https://example.com/2",
+            "--concurrency",
+            "4",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Grab {
+                urls, concurrency, ..
+            } => {
+                assert_eq!(urls, vec!["https://example.com/1", "https://example.com/2"]);
+                assert_eq!(concurrency, 4);
+            }
+            other => panic!("expected Grab command, got {other:?}"),
+        }
     }
 }

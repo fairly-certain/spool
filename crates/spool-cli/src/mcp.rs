@@ -2,6 +2,7 @@
 
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use serde_json::{Value, json};
 use spool_protocol::{
@@ -12,6 +13,8 @@ use uuid::Uuid;
 use crate::ops::{GrabRequest, SpoolOps, TranscriptFormat};
 
 const MAX_LINE_BYTES: u64 = 16 * 1024 * 1024;
+const DEFAULT_MCP_TRANSCRIPT_MAX_CHARS: usize = 24_000;
+const MAX_MCP_LIMIT: usize = 100;
 const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-11-25";
 
@@ -20,14 +23,26 @@ const ERR_INVALID_REQUEST: i32 = -32600;
 const ERR_METHOD_NOT_FOUND: i32 = -32601;
 const ERR_INVALID_PARAMS: i32 = -32602;
 
+enum CallError {
+    InvalidParams(String),
+    Tool(String),
+}
+
+impl From<String> for CallError {
+    fn from(message: String) -> Self {
+        Self::Tool(message)
+    }
+}
+
 /// Runs the newline-delimited JSON-RPC 2.0 MCP loop until EOF.
 pub(crate) fn serve_stdio<R: BufRead, W: Write>(
     ops: &mut SpoolOps,
     mut reader: R,
     mut writer: W,
 ) -> io::Result<()> {
+    let mut buf = Vec::new();
     loop {
-        let mut buf = Vec::new();
+        buf.clear();
         let bytes_read = reader
             .by_ref()
             .take(MAX_LINE_BYTES + 1)
@@ -213,7 +228,8 @@ fn handle_tools_call(ops: &mut SpoolOps, id: Value, params: &Value) -> Value {
 
     match result {
         Ok(payload) => tool_ok(id, &payload),
-        Err(message) => tool_err(id, &message),
+        Err(CallError::InvalidParams(message)) => jsonrpc_error(id, ERR_INVALID_PARAMS, &message),
+        Err(CallError::Tool(message)) => tool_err(id, &message),
     }
 }
 
@@ -228,15 +244,15 @@ fn parse_cookies_arg(args: &Value) -> Result<BrowserCookies, String> {
     }
 }
 
-fn call_probe(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
+fn call_probe(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
     let url = req_str(args, "url")?;
     let route = opt_str(args, "route")?;
     let cookies = parse_cookies_arg(args)?;
     let probe = ops.probe(url, route, cookies).map_err(|e| e.to_string())?;
-    serde_json::to_value(probe).map_err(|e| e.to_string())
+    Ok(serde_json::to_value(probe).map_err(|e| e.to_string())?)
 }
 
-fn call_grab(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
+fn call_grab(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
     let url = req_str(args, "url")?;
     let preset = match opt_str(args, "preset")? {
         Some(raw) => Preset::parse(raw).ok_or_else(|| format!("invalid preset '{raw}'"))?,
@@ -258,7 +274,9 @@ fn call_grab(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
         (Some(from), Some(to)) => Some((from, to)),
         (None, None) => None,
         _ => {
-            return Err("both clip_from and clip_to must be provided together".to_owned());
+            return Err("both clip_from and clip_to must be provided together"
+                .to_owned()
+                .into());
         }
     };
     let output_dir = opt_str(args, "output_dir")?.map(Path::new);
@@ -276,10 +294,10 @@ fn call_grab(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
             cookies,
         })
         .map_err(|e| e.to_string())?;
-    serde_json::to_value(outcome).map_err(|e| e.to_string())
+    Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
 }
 
-fn call_transcript(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
+fn call_transcript(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
     let target = req_str(args, "target")?;
     let language = opt_str(args, "language")?.unwrap_or("en");
     let format = match opt_str(args, "format")? {
@@ -288,22 +306,34 @@ fn call_transcript(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
         }
         None => TranscriptFormat::Text,
     };
-    let max_chars = opt_usize(args, "max_chars")?;
+    let max_chars = opt_usize(args, "max_chars")?.or(Some(DEFAULT_MCP_TRANSCRIPT_MAX_CHARS));
     let range = match (opt_str(args, "range_from")?, opt_str(args, "range_to")?) {
         (Some(from), Some(to)) => Some((from, to)),
         (None, None) => None,
         _ => {
-            return Err("both range_from and range_to must be provided together".to_owned());
+            return Err("both range_from and range_to must be provided together"
+                .to_owned()
+                .into());
         }
     };
     let cookies = parse_cookies_arg(args)?;
     let outcome = ops
         .transcript(target, language, format, max_chars, range, cookies)
         .map_err(|e| e.to_string())?;
-    serde_json::to_value(outcome).map_err(|e| e.to_string())
+    let returned_chars = outcome.formatted.chars().count();
+    Ok(json!({
+        "media_id": outcome.media_id,
+        "language": outcome.language,
+        "format": outcome.format,
+        "total_chars": outcome.total_chars,
+        "returned_chars": returned_chars,
+        "truncated": outcome.truncated,
+        "segment_count": outcome.segments.len(),
+        "text": outcome.formatted,
+    }))
 }
 
-fn call_clip(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
+fn call_clip(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
     let target = req_str(args, "target")?;
     let from = req_str(args, "from")?;
     let to = req_str(args, "to")?;
@@ -311,10 +341,10 @@ fn call_clip(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
     let clip = ops
         .clip(target, from, to, output)
         .map_err(|e| e.to_string())?;
-    serde_json::to_value(clip).map_err(|e| e.to_string())
+    Ok(serde_json::to_value(clip).map_err(|e| e.to_string())?)
 }
 
-fn call_frames(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
+fn call_frames(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
     let target = req_str(args, "target")?;
     let every_seconds = opt_u64(args, "every_seconds")?;
     let timestamps = match args.get("timestamps") {
@@ -327,7 +357,7 @@ fn call_frames(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
                     .ok_or_else(|| "timestamps entries must be strings".to_owned())
             })
             .collect::<Result<Vec<_>, _>>()?,
-        Some(_) => return Err("timestamps must be an array of strings".to_owned()),
+        Some(_) => return Err("timestamps must be an array of strings".to_owned().into()),
     };
     let max_frames = opt_usize(args, "max_frames")?.unwrap_or(12);
     let width_u64 = opt_u64(args, "width")?.unwrap_or(1280);
@@ -344,10 +374,10 @@ fn call_frames(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
             output_dir,
         )
         .map_err(|e| e.to_string())?;
-    serde_json::to_value(outcome).map_err(|e| e.to_string())
+    Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
 }
 
-fn call_queue(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
+fn call_queue(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
     let action = req_str(args, "action")?;
     match action {
         "list" => {
@@ -357,19 +387,19 @@ fn call_queue(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
                 }
                 None => None,
             };
-            let limit = opt_usize(args, "limit")?.unwrap_or(20);
+            let limit = opt_usize(args, "limit")?.unwrap_or(20).min(MAX_MCP_LIMIT);
             let jobs = ops.queue_list(state, limit).map_err(|e| e.to_string())?;
-            serde_json::to_value(jobs).map_err(|e| e.to_string())
+            Ok(serde_json::to_value(jobs).map_err(|e| e.to_string())?)
         }
         "cancel" => {
             let job_id = parse_job_id_arg(args)?;
             let job = ops.queue_cancel(job_id).map_err(|e| e.to_string())?;
-            serde_json::to_value(job).map_err(|e| e.to_string())
+            Ok(serde_json::to_value(job).map_err(|e| e.to_string())?)
         }
         "retry" => {
             let job_id = parse_job_id_arg(args)?;
             let job = ops.queue_retry(job_id).map_err(|e| e.to_string())?;
-            serde_json::to_value(job).map_err(|e| e.to_string())
+            Ok(serde_json::to_value(job).map_err(|e| e.to_string())?)
         }
         "rm" => {
             let job_id = parse_job_id_arg(args)?;
@@ -388,30 +418,31 @@ fn call_queue(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
         }
         other => Err(format!(
             "invalid queue action '{other}' (expected list, cancel, retry, rm, or clear)"
-        )),
+        )
+        .into()),
     }
 }
 
-fn call_library(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
+fn call_library(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
     let action = req_str(args, "action")?;
     match action {
         "list" => {
-            let limit = opt_usize(args, "limit")?.unwrap_or(20);
+            let limit = opt_usize(args, "limit")?.unwrap_or(20).min(MAX_MCP_LIMIT);
             let items = ops.library_list(limit).map_err(|e| e.to_string())?;
-            serde_json::to_value(items).map_err(|e| e.to_string())
+            Ok(serde_json::to_value(items).map_err(|e| e.to_string())?)
         }
         "search" => {
             let query = req_str(args, "query")?;
-            let limit = opt_usize(args, "limit")?.unwrap_or(20);
+            let limit = opt_usize(args, "limit")?.unwrap_or(20).min(MAX_MCP_LIMIT);
             let hits = ops
                 .library_search(query, limit)
                 .map_err(|e| e.to_string())?;
-            serde_json::to_value(hits).map_err(|e| e.to_string())
+            Ok(serde_json::to_value(hits).map_err(|e| e.to_string())?)
         }
         "show" => {
             let media_id = parse_media_id_arg(args)?;
             let outcome = ops.library_show(media_id).map_err(|e| e.to_string())?;
-            serde_json::to_value(outcome).map_err(|e| e.to_string())
+            Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
         }
         "rm" => {
             let media_id = parse_media_id_arg(args)?;
@@ -420,11 +451,12 @@ fn call_library(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
         }
         other => Err(format!(
             "invalid library action '{other}' (expected list, search, show, or rm)"
-        )),
+        )
+        .into()),
     }
 }
 
-fn call_subs(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
+fn call_subs(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
     let action = req_str(args, "action")?;
     match action {
         "add" => {
@@ -437,11 +469,11 @@ fn call_subs(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
             let sub = ops
                 .subs_add(url, preset, title)
                 .map_err(|e| e.to_string())?;
-            serde_json::to_value(sub).map_err(|e| e.to_string())
+            Ok(serde_json::to_value(sub).map_err(|e| e.to_string())?)
         }
         "list" => {
             let subs = ops.subs_list().map_err(|e| e.to_string())?;
-            serde_json::to_value(subs).map_err(|e| e.to_string())
+            Ok(serde_json::to_value(subs).map_err(|e| e.to_string())?)
         }
         "rm" => {
             let sub_id = parse_subscription_id_arg(args)?;
@@ -455,18 +487,18 @@ fn call_subs(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
             let report = ops
                 .subs_poll(limit, route, grab)
                 .map_err(|e| e.to_string())?;
-            serde_json::to_value(report).map_err(|e| e.to_string())
+            Ok(serde_json::to_value(report).map_err(|e| e.to_string())?)
         }
-        other => Err(format!(
-            "invalid subs action '{other}' (expected add, list, rm, or poll)"
-        )),
+        other => {
+            Err(format!("invalid subs action '{other}' (expected add, list, rm, or poll)").into())
+        }
     }
 }
 
-fn call_doctor(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
+fn call_doctor(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
     let update = opt_bool(args, "update")?.unwrap_or(false);
     let outcome = ops.doctor(update).map_err(|e| e.to_string())?;
-    serde_json::to_value(outcome).map_err(|e| e.to_string())
+    Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
 }
 
 fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -496,23 +528,32 @@ fn opt_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
     }
 }
 
-fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>, String> {
+fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>, CallError> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(val) => val
-            .as_u64()
-            .map(Some)
-            .ok_or_else(|| format!("parameter '{key}' must be a non-negative integer")),
+        Some(val) => {
+            let n = val.as_u64().ok_or_else(|| {
+                CallError::InvalidParams(format!(
+                    "parameter '{key}' must be a non-negative integer"
+                ))
+            })?;
+            if n < 1 {
+                return Err(CallError::InvalidParams(format!(
+                    "parameter '{key}' must be at least 1"
+                )));
+            }
+            Ok(Some(n))
+        }
     }
 }
 
-fn opt_usize(args: &Value, key: &str) -> Result<Option<usize>, String> {
+fn opt_usize(args: &Value, key: &str) -> Result<Option<usize>, CallError> {
     let Some(val) = opt_u64(args, key)? else {
         return Ok(None);
     };
     usize::try_from(val)
         .map(Some)
-        .map_err(|_| format!("parameter '{key}' exceeds usize range"))
+        .map_err(|_| CallError::InvalidParams(format!("parameter '{key}' exceeds usize range")))
 }
 
 fn parse_job_id_arg(args: &Value) -> Result<JobId, String> {
@@ -553,7 +594,7 @@ fn jsonrpc_error(id: Value, code: i32, message: &str) -> Value {
 }
 
 fn tool_ok(id: Value, payload: &Value) -> Value {
-    let text = serde_json::to_string_pretty(payload).unwrap_or_else(|_| payload.to_string());
+    let text = serde_json::to_string(payload).unwrap_or_else(|_| payload.to_string());
     jsonrpc_ok(
         id,
         json!({
@@ -573,8 +614,10 @@ fn tool_err(id: Value, message: &str) -> Value {
     )
 }
 
-fn tool_definitions() -> Value {
-    json!([
+fn tool_definitions() -> &'static Value {
+    static DEFS: OnceLock<Value> = OnceLock::new();
+    DEFS.get_or_init(|| {
+        json!([
         {
             "name": "spool_probe",
             "description": "Fetch metadata, chapters, formats, and available subtitle languages for a media URL without downloading it.",
@@ -772,6 +815,7 @@ fn tool_definitions() -> Value {
             }
         }
     ])
+    })
 }
 
 #[cfg(test)]
@@ -1246,5 +1290,184 @@ mod tests {
         assert_eq!(responses[1]["error"]["code"], ERR_INVALID_PARAMS);
         assert_eq!(responses[2]["result"]["isError"], true);
         assert_eq!(responses[3]["result"]["isError"], true);
+    }
+
+    #[test]
+    fn mcp_transcript_bounds_payload_size() {
+        let mut ops = make_test_ops();
+        let media_id = MediaId::new();
+        let segments: Vec<TranscriptSegment> = (0..1_000)
+            .map(|i| TranscriptSegment {
+                start_ms: i * 1_000,
+                end_ms: (i + 1) * 1_000,
+                text: format!("Line {i:04}: this is a repeated transcript sentence for bounding."),
+            })
+            .collect();
+        let plain_text = segments
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        ops.store
+            .insert_media(&MediaRecord {
+                id: media_id,
+                url: "https://example.com/watch?v=long".to_owned(),
+                title: "Long Video".to_owned(),
+                uploader: None,
+                duration_seconds: Some(1_000),
+                file_path: "/tmp/long.mp4".to_owned(),
+                codec: None,
+                size_bytes: 100,
+                thumbnail_path: None,
+                created_at_ms: 1_700_000_000_000,
+            })
+            .unwrap();
+        ops.store
+            .upsert_transcript(&TranscriptRecord {
+                media_id,
+                language: "en".to_owned(),
+                plain_text,
+                segments,
+                created_at_ms: 1_700_000_000_000,
+            })
+            .unwrap();
+
+        let responses = run_rpc(
+            &mut ops,
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_transcript",
+                        "arguments": {
+                            "target": media_id.to_string(),
+                            "max_chars": 120
+                        }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_transcript",
+                        "arguments": {
+                            "target": media_id.to_string()
+                        }
+                    }
+                }),
+            ],
+        );
+
+        let explicit: Value = serde_json::from_str(
+            responses[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(explicit.get("plain_text").is_none());
+        assert!(explicit.get("segments").is_none());
+        assert_eq!(explicit["truncated"], true);
+        assert_eq!(explicit["returned_chars"], 120);
+        assert_eq!(explicit["segment_count"], 1_000);
+        assert_eq!(explicit["text"].as_str().unwrap().chars().count(), 120);
+
+        let defaulted: Value = serde_json::from_str(
+            responses[1]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(defaulted.get("plain_text").is_none());
+        assert!(defaulted.get("segments").is_none());
+        assert_eq!(defaulted["truncated"], true);
+        assert_eq!(
+            defaulted["returned_chars"].as_u64().unwrap(),
+            DEFAULT_MCP_TRANSCRIPT_MAX_CHARS as u64
+        );
+    }
+
+    #[test]
+    fn mcp_rejects_zero_for_minimum_one_fields() {
+        let mut ops = make_test_ops();
+        let responses = run_rpc(
+            &mut ops,
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_queue",
+                        "arguments": { "action": "list", "limit": 0 }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_library",
+                        "arguments": { "action": "list", "limit": 0 }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_transcript",
+                        "arguments": { "target": "https://example.com/v", "max_chars": 0 }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_frames",
+                        "arguments": { "target": "/tmp/a.mp4", "every_seconds": 0 }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_frames",
+                        "arguments": { "target": "/tmp/a.mp4", "max_frames": 0 }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_frames",
+                        "arguments": { "target": "/tmp/a.mp4", "width": 0 }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_subs",
+                        "arguments": { "action": "poll", "limit": 0 }
+                    }
+                }),
+            ],
+        );
+
+        for (i, resp) in responses.iter().enumerate() {
+            assert_eq!(
+                resp["error"]["code"],
+                ERR_INVALID_PARAMS,
+                "case {} expected -32602, got {resp}",
+                i + 1
+            );
+        }
     }
 }

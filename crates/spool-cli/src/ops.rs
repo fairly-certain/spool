@@ -3,6 +3,8 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -10,7 +12,7 @@ use spool_core::{
     CoreError, clean_subtitles, parse_timestamp_seconds, sanitize_filename, validate_clip_range,
     validate_media_url,
 };
-use spool_engine::{EngineError, FrameExtractOptions, ToolDoctor};
+use spool_engine::{EngineError, FrameExtractOptions, InlineMediaMeta, ToolDoctor};
 use spool_protocol::{
     BrowserCookies, ClipId, ClipRecord, JobId, JobRecord, JobState, MediaId, MediaProbe,
     MediaRecord, OutputFormat, PlaylistEntry, Preset, SubscriptionId, SubscriptionRecord, ToolKind,
@@ -24,6 +26,32 @@ use crate::paths::SpoolPaths;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const GRAB_TIMEOUT: Duration = Duration::from_secs(3_600);
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(600);
+const MAX_POLL_WORKERS: usize = 4;
+
+static NEXT_INFO_DIR: AtomicU64 = AtomicU64::new(0);
+
+struct TempInfoDir {
+    path: PathBuf,
+}
+
+impl TempInfoDir {
+    fn create() -> std::io::Result<Self> {
+        let seq = NEXT_INFO_DIR.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!("spool-info-{}-{seq}", std::process::id()));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempInfoDir {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.path));
+    }
+}
 
 /// Wall-clock timestamp helper isolated to satisfy `clippy::disallowed_methods`.
 #[expect(
@@ -96,6 +124,9 @@ pub(crate) struct GrabOutcome {
     pub file_path: Option<String>,
     pub probe: Option<MediaProbe>,
 }
+
+/// Per-URL outcome entry returned by [`SpoolOps::grab_batch`].
+pub(crate) type GrabBatchItem = (String, Result<GrabOutcome, OpsError>);
 
 /// Result returned by [`SpoolOps::transcript`].
 #[derive(Debug, Clone, Serialize)]
@@ -225,6 +256,7 @@ pub(crate) struct SpoolOps {
     pub(crate) doctor: ToolDoctor,
     pub(crate) paths: SpoolPaths,
     pub(crate) agent: Option<String>,
+    resolved_js_runtime: OnceLock<Option<(ToolKind, PathBuf)>>,
 }
 
 impl SpoolOps {
@@ -246,7 +278,15 @@ impl SpoolOps {
                     Some(trimmed.to_owned())
                 }
             }),
+            resolved_js_runtime: OnceLock::new(),
         }
+    }
+
+    fn resolve_js_runtime(&self) -> Option<(ToolKind, &Path)> {
+        self.resolved_js_runtime
+            .get_or_init(|| self.doctor.resolve_js_runtime())
+            .as_ref()
+            .map(|(tool, path)| (*tool, path.as_path()))
     }
 
     fn audit(&self, action: &str, target: &str) {
@@ -319,8 +359,130 @@ impl SpoolOps {
         )?)
     }
 
-    /// Queues, probes, downloads, and records a media item in SQLite.
+    /// Queues, downloads, and records a media item in SQLite using a single `yt-dlp` pass.
     pub(crate) fn grab(&self, req: GrabRequest<'_>) -> Result<GrabOutcome, OpsError> {
+        let yt_dlp = self.require_tool(ToolKind::YtDlp);
+        let js_runtime = self.resolve_js_runtime();
+        let ffmpeg_path = self.doctor.resolve_binary(ToolKind::Ffmpeg);
+        self.grab_with_tools(req, yt_dlp, js_runtime, ffmpeg_path.as_deref())
+    }
+
+    /// Runs multiple grabs concurrently with bounded parallelism, sharing resolved tool paths.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors GrabRequest fields across a URL slice and concurrency bound"
+    )]
+    pub(crate) fn grab_batch(
+        &self,
+        urls: &[String],
+        preset: Preset,
+        quality: Option<VideoQuality>,
+        output_format: Option<OutputFormat>,
+        clip: Option<(&str, &str)>,
+        output_dir: Option<&Path>,
+        route: Option<&str>,
+        cookies: BrowserCookies,
+        concurrency: usize,
+    ) -> Result<Vec<GrabBatchItem>, OpsError> {
+        if urls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let worker_count = concurrency.max(1).min(urls.len());
+        let yt_dlp = self.require_tool(ToolKind::YtDlp)?;
+        let js_runtime_owned = self
+            .resolve_js_runtime()
+            .map(|(tool, path)| (tool, path.to_path_buf()));
+        let ffmpeg_path = self.doctor.resolve_binary(ToolKind::Ffmpeg);
+        let next_idx = AtomicUsize::new(0);
+
+        let batches = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..worker_count)
+                .map(|_| {
+                    let yt_dlp = &yt_dlp;
+                    let js_runtime_owned = &js_runtime_owned;
+                    let ffmpeg_path = &ffmpeg_path;
+                    let paths = &self.paths;
+                    let agent = &self.agent;
+                    let next_idx = &next_idx;
+                    scope.spawn(move || -> Vec<(usize, Result<GrabOutcome, OpsError>)> {
+                        let mut local = Vec::new();
+                        let worker_ops = SpoolStore::open(&paths.db_path).map(|store| {
+                            let doctor = ToolDoctor::standard();
+                            SpoolOps::new(store, doctor, paths.clone(), agent.clone())
+                        });
+                        let js_runtime = js_runtime_owned
+                            .as_ref()
+                            .map(|(tool, path)| (*tool, path.as_path()));
+                        loop {
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= urls.len() {
+                                break;
+                            }
+                            let res = match &worker_ops {
+                                Ok(ops) => ops.grab_with_tools(
+                                    GrabRequest {
+                                        url: &urls[idx],
+                                        preset,
+                                        quality,
+                                        output_format,
+                                        clip,
+                                        output_dir,
+                                        route,
+                                        cookies,
+                                    },
+                                    Ok(yt_dlp.clone()),
+                                    js_runtime,
+                                    ffmpeg_path.as_deref(),
+                                ),
+                                Err(err) => Err(OpsError::InvalidArgument(format!(
+                                    "failed to open store for worker: {err}"
+                                ))),
+                            };
+                            local.push((idx, res));
+                        }
+                        local
+                    })
+                })
+                .collect();
+
+            let mut all = Vec::with_capacity(handles.len());
+            for handle in handles {
+                if let Ok(local) = handle.join() {
+                    all.push(local);
+                }
+            }
+            all
+        });
+
+        let mut ordered: Vec<Option<Result<GrabOutcome, OpsError>>> =
+            (0..urls.len()).map(|_| None).collect();
+        for local in batches {
+            for (idx, res) in local {
+                if let Some(slot) = ordered.get_mut(idx) {
+                    *slot = Some(res);
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(urls.len());
+        for (url, slot) in urls.iter().zip(ordered) {
+            let res = slot.unwrap_or_else(|| {
+                Err(OpsError::InvalidArgument(
+                    "grab worker did not return a result".to_owned(),
+                ))
+            });
+            out.push((url.clone(), res));
+        }
+        Ok(out)
+    }
+
+    fn grab_with_tools(
+        &self,
+        req: GrabRequest<'_>,
+        yt_dlp_res: Result<PathBuf, OpsError>,
+        js_runtime: Option<(ToolKind, &Path)>,
+        ffmpeg_path: Option<&Path>,
+    ) -> Result<GrabOutcome, OpsError> {
         let url = validate_media_url(req.url)?;
         let proxy = resolve_proxy(req.route)?;
         let clip_range = match req.clip {
@@ -370,20 +532,13 @@ impl SpoolOps {
             }
         };
 
-        let yt_dlp = match self.require_tool(ToolKind::YtDlp) {
+        let yt_dlp = match yt_dlp_res {
             Ok(path) => path,
             Err(err) => {
                 fail_job(&err.to_string());
                 return Err(err);
             }
         };
-        let js_runtime = self.doctor.resolve_js_runtime();
-        let ffmpeg_status = self.doctor.probe_one(ToolKind::Ffmpeg);
-        let ffmpeg_path = ffmpeg_status
-            .available
-            .then_some(ffmpeg_status.path)
-            .flatten()
-            .map(PathBuf::from);
 
         let target_dir = req.output_dir.unwrap_or(&self.paths.library_dir);
         if let Err(err) = fs::create_dir_all(target_dir) {
@@ -395,70 +550,87 @@ impl SpoolOps {
             return Err(OpsError::Io(err));
         }
 
+        let info_dir = match TempInfoDir::create() {
+            Ok(dir) => dir,
+            Err(err) => {
+                let msg = format!("failed to create temp info directory: {err}");
+                fail_job(&msg);
+                return Err(OpsError::Io(err));
+            }
+        };
+
         let _ = self
             .store
             .transition_job(job_id, JobState::Probing, None, None, None, now_ms())?;
 
-        let probe = match spool_engine::probe_url_with_options(
-            &yt_dlp,
-            &url,
-            proxy.as_deref(),
-            req.cookies,
-            PROBE_TIMEOUT,
-            None,
-        ) {
-            Ok(p) => p,
-            Err(err) => {
-                let msg = err.to_string();
-                fail_job(&msg);
-                return Err(OpsError::Engine(err));
-            }
-        };
+        let thumbs_dir = self.paths.data_dir.join("thumbs");
+        let mut entered_downloading = false;
+        let mut spawned_thumb = false;
 
-        let thumbnail_path = probe.thumbnail_url.as_deref().and_then(|thumb_url| {
-            let dest = self
-                .paths
-                .data_dir
-                .join("thumbs")
-                .join(format!("{job_id}.img"));
-            spool_engine::fetch_thumbnail(thumb_url, &dest)
-                .ok()
-                .map(|p| p.display().to_string())
+        let (grab_res, scoped_thumb_path) = std::thread::scope(|scope| {
+            let mut thumb_handle: Option<std::thread::ScopedJoinHandle<'_, Option<String>>> = None;
+            let res = spool_engine::grab_url_single_pass(
+                &yt_dlp,
+                job_id,
+                &url,
+                req.preset,
+                req.quality,
+                req.output_format,
+                target_dir,
+                clip_range,
+                js_runtime,
+                ffmpeg_path,
+                proxy.as_deref(),
+                req.cookies,
+                Some(info_dir.path()),
+                GRAB_TIMEOUT,
+                None,
+                |_event| {},
+                |meta: InlineMediaMeta| {
+                    if thumb_handle.is_none()
+                        && let Some(thumb_url) = meta.thumbnail_url.clone()
+                    {
+                        let dest = thumbs_dir.join(format!("{job_id}.img"));
+                        spawned_thumb = true;
+                        thumb_handle = Some(scope.spawn(move || {
+                            spool_engine::fetch_thumbnail(&thumb_url, &dest)
+                                .ok()
+                                .map(|p| p.display().to_string())
+                        }));
+                    }
+                    if let Err(err) = self.store.update_job_metadata(
+                        job_id,
+                        meta.title.as_deref(),
+                        meta.uploader.as_deref(),
+                        meta.duration_seconds,
+                        None,
+                        now_ms(),
+                    ) {
+                        eprintln!("spool: failed to update job metadata for {job_id}: {err}");
+                    }
+                    if !entered_downloading {
+                        if let Err(err) = self.store.transition_job(
+                            job_id,
+                            JobState::Downloading,
+                            None,
+                            None,
+                            None,
+                            now_ms(),
+                        ) {
+                            eprintln!(
+                                "spool: failed to transition job {job_id} to downloading: {err}"
+                            );
+                        } else {
+                            entered_downloading = true;
+                        }
+                    }
+                },
+            );
+            let joined_thumb = thumb_handle.take().and_then(|h| h.join().ok().flatten());
+            (res, joined_thumb)
         });
-        if let Err(err) = self.store.update_job_metadata(
-            job_id,
-            Some(&probe.title),
-            probe.uploader.as_deref(),
-            probe.duration_seconds,
-            thumbnail_path.as_deref(),
-            now_ms(),
-        ) {
-            eprintln!("spool: failed to update job metadata for {job_id}: {err}");
-        }
 
-        let _ =
-            self.store
-                .transition_job(job_id, JobState::Downloading, None, None, None, now_ms())?;
-
-        let grab_result = match spool_engine::grab_url_with_cookies(
-            &yt_dlp,
-            job_id,
-            &url,
-            req.preset,
-            req.quality,
-            req.output_format,
-            target_dir,
-            clip_range,
-            js_runtime
-                .as_ref()
-                .map(|(tool, path)| (*tool, path.as_path())),
-            ffmpeg_path.as_deref(),
-            proxy.as_deref(),
-            req.cookies,
-            GRAB_TIMEOUT,
-            None,
-            |_event| {},
-        ) {
+        let outcome = match grab_res {
             Ok(res) => res,
             Err(err) => {
                 let msg = err.to_string();
@@ -467,7 +639,52 @@ impl SpoolOps {
             }
         };
 
-        let file_path_str = grab_result.file_path.map(|p| p.display().to_string());
+        let probe = outcome.probe.or_else(|| {
+            outcome.meta.map(|meta| MediaProbe {
+                url: url.as_str().to_owned(),
+                id: None,
+                title: meta.title.unwrap_or_else(|| url.as_str().to_owned()),
+                uploader: meta.uploader,
+                duration_seconds: meta.duration_seconds,
+                thumbnail_url: meta.thumbnail_url,
+                chapters: Vec::new(),
+                formats: Vec::new(),
+                subtitle_languages: Vec::new(),
+            })
+        });
+
+        let thumbnail_path = if spawned_thumb {
+            scoped_thumb_path
+        } else {
+            probe
+                .as_ref()
+                .and_then(|p| p.thumbnail_url.as_deref())
+                .and_then(|thumb_url| {
+                    let dest = thumbs_dir.join(format!("{job_id}.img"));
+                    spool_engine::fetch_thumbnail(thumb_url, &dest)
+                        .ok()
+                        .map(|p| p.display().to_string())
+                })
+        };
+
+        let resolved_title = probe
+            .as_ref()
+            .map(|p| p.title.as_str())
+            .unwrap_or_else(|| url.as_str());
+        let resolved_uploader = probe.as_ref().and_then(|p| p.uploader.as_deref());
+        let resolved_duration = probe.as_ref().and_then(|p| p.duration_seconds);
+        if let Err(err) = self.store.update_job_metadata(
+            job_id,
+            Some(resolved_title),
+            resolved_uploader,
+            resolved_duration,
+            thumbnail_path.as_deref(),
+            now_ms(),
+        ) {
+            eprintln!("spool: failed to update job metadata for {job_id}: {err}");
+        }
+
+        let file_path_str = outcome.grab.file_path.map(|p| p.display().to_string());
         let media = if req.preset == Preset::SubsOnly {
             None
         } else {
@@ -495,9 +712,9 @@ impl SpoolOps {
             let media_record = MediaRecord {
                 id: MediaId::new(),
                 url: url.as_str().to_owned(),
-                title: probe.title.clone(),
-                uploader: probe.uploader.clone(),
-                duration_seconds: probe.duration_seconds,
+                title: resolved_title.to_owned(),
+                uploader: resolved_uploader.map(str::to_owned),
+                duration_seconds: resolved_duration,
                 file_path: path_str.clone(),
                 codec: None,
                 size_bytes: meta.len(),
@@ -523,7 +740,7 @@ impl SpoolOps {
             job,
             media,
             file_path: file_path_str,
-            probe: Some(probe),
+            probe,
         })
     }
 
@@ -563,16 +780,14 @@ impl SpoolOps {
         } else {
             let url = validate_media_url(trimmed)?;
             let yt_dlp = self.require_tool(ToolKind::YtDlp)?;
-            let js_runtime = self.doctor.resolve_js_runtime();
+            let js_runtime = self.resolve_js_runtime();
             let temp_dir = tempfile::tempdir()?;
             let fetched = spool_engine::fetch_subtitles_with_cookies(
                 &yt_dlp,
                 &url,
                 language,
                 temp_dir.path(),
-                js_runtime
-                    .as_ref()
-                    .map(|(tool, path)| (*tool, path.as_path())),
+                js_runtime,
                 cookies,
                 None,
             )?;
@@ -594,19 +809,8 @@ impl SpoolOps {
             .collect::<Vec<_>>()
             .join("\n");
 
-        let rendered = match format {
-            TranscriptFormat::Text => plain_text.clone(),
-            TranscriptFormat::Timestamped => segments
-                .iter()
-                .map(|seg| format!("[{}] {}", format_timestamp_ms(seg.start_ms), seg.text))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            TranscriptFormat::Json => {
-                serde_json::to_string_pretty(&segments).unwrap_or_else(|_| "[]".to_owned())
-            }
-        };
-
-        let (formatted, truncated, total_chars) = truncate_chars(&rendered, max_chars);
+        let (formatted, truncated, total_chars) =
+            format_transcript_output(format, &plain_text, &segments, max_chars);
 
         Ok(TranscriptOutcome {
             source: trimmed.to_owned(),
@@ -839,12 +1043,12 @@ impl SpoolOps {
             .get_media(media_id)?
             .ok_or_else(|| OpsError::NotFound(format!("media item not found: {media_id}")))?;
         let clips = self.store.list_clips(media_id)?;
-        let transcript = self.store.get_transcript(media_id, None)?;
+        let transcript_language = self.store.get_transcript_language(media_id)?;
         Ok(LibraryShowOutcome {
             media,
             clips,
-            has_transcript: transcript.is_some(),
-            transcript_language: transcript.map(|t| t.language),
+            has_transcript: transcript_language.is_some(),
+            transcript_language,
         })
     }
 
@@ -920,18 +1124,66 @@ impl SpoolOps {
         }
 
         let yt_dlp = self.require_tool(ToolKind::YtDlp)?;
-        let mut items = Vec::with_capacity(subs.len());
+        let worker_count = subs.len().min(MAX_POLL_WORKERS);
+        let next_idx = AtomicUsize::new(0);
+        let batches = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..worker_count)
+                .map(|_| {
+                    let yt_dlp = &yt_dlp;
+                    let proxy = proxy.as_deref();
+                    let subs = &subs;
+                    let next_idx = &next_idx;
+                    scope.spawn(
+                        move || -> Vec<(usize, Result<Vec<PlaylistEntry>, String>)> {
+                            let mut local = Vec::new();
+                            loop {
+                                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                if idx >= subs.len() {
+                                    break;
+                                }
+                                let sub = &subs[idx];
+                                let res = validate_media_url(&sub.url)
+                                    .map_err(|err| err.to_string())
+                                    .and_then(|sub_url| {
+                                        spool_engine::list_playlist_entries(
+                                            yt_dlp, &sub_url, limit, proxy, None,
+                                        )
+                                        .map_err(|err| err.to_string())
+                                    });
+                                local.push((idx, res));
+                            }
+                            local
+                        },
+                    )
+                })
+                .collect();
 
-        for sub in subs {
+            let mut all = Vec::with_capacity(handles.len());
+            for handle in handles {
+                if let Ok(local) = handle.join() {
+                    all.push(local);
+                }
+            }
+            all
+        });
+
+        let mut fetched: Vec<Option<Result<Vec<PlaylistEntry>, String>>> = vec![None; subs.len()];
+        for local in batches {
+            for (idx, res) in local {
+                if let Some(slot) = fetched.get_mut(idx) {
+                    *slot = Some(res);
+                }
+            }
+        }
+
+        let mut items = Vec::with_capacity(subs.len());
+        for (sub, fetch_slot) in subs.into_iter().zip(fetched) {
             let poll_res = (|| -> Result<(Vec<PlaylistEntry>, usize, Vec<String>), OpsError> {
-                let sub_url = validate_media_url(&sub.url)?;
-                let entries = spool_engine::list_playlist_entries(
-                    &yt_dlp,
-                    &sub_url,
-                    limit,
-                    proxy.as_deref(),
-                    None,
-                )?;
+                let entries = fetch_slot
+                    .unwrap_or_else(|| {
+                        Err("subscription poll worker did not return a result".to_owned())
+                    })
+                    .map_err(OpsError::InvalidArgument)?;
 
                 let mut new_entries = Vec::new();
                 let mut skipped_existing = 0usize;
@@ -1019,10 +1271,7 @@ impl SpoolOps {
         };
 
         let report = self.doctor.probe_all();
-        let checked_at = now_ms();
-        for status in &report.tools {
-            self.store.record_tool_status(status, checked_at)?;
-        }
+        self.store.record_tool_statuses(&report.tools)?;
 
         let update_failed = matches!(&update_outcome, Some(u) if !u.ok);
         Ok(DoctorOutcome {
@@ -1105,6 +1354,56 @@ fn format_timestamp_ms(ms: u64) -> String {
     }
 }
 
+fn format_transcript_output(
+    format: TranscriptFormat,
+    plain_text: &str,
+    segments: &[TranscriptSegment],
+    max_chars: Option<usize>,
+) -> (String, bool, usize) {
+    match format {
+        TranscriptFormat::Text => truncate_chars(plain_text, max_chars),
+        TranscriptFormat::Timestamped => {
+            let rendered = segments
+                .iter()
+                .map(|seg| format!("[{}] {}", format_timestamp_ms(seg.start_ms), seg.text))
+                .collect::<Vec<_>>()
+                .join("\n");
+            truncate_chars(&rendered, max_chars)
+        }
+        TranscriptFormat::Json => truncate_json_segments(segments, max_chars),
+    }
+}
+
+fn truncate_json_segments(
+    segments: &[TranscriptSegment],
+    max_chars: Option<usize>,
+) -> (String, bool, usize) {
+    let full = serde_json::to_string_pretty(segments).unwrap_or_else(|_| "[]".to_owned());
+    let total = full.chars().count();
+    let Some(limit) = max_chars else {
+        return (full, false, total);
+    };
+    if total <= limit {
+        return (full, false, total);
+    }
+
+    let mut lo = 0usize;
+    let mut hi = segments.len();
+    let mut best = "[]".to_owned();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let candidate =
+            serde_json::to_string_pretty(&segments[..mid]).unwrap_or_else(|_| "[]".to_owned());
+        if candidate.chars().count() <= limit {
+            best = candidate;
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    (best, true, total)
+}
+
 fn truncate_chars(input: &str, max_chars: Option<usize>) -> (String, bool, usize) {
     let total = input.chars().count();
     let Some(limit) = max_chars else {
@@ -1115,4 +1414,40 @@ fn truncate_chars(input: &str, max_chars: Option<usize>) -> (String, bool, usize
     }
     let truncated: String = input.chars().take(limit).collect();
     (truncated, true, total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_transcript_truncation_stays_valid_json() {
+        let segments: Vec<TranscriptSegment> = (0..10)
+            .map(|i| TranscriptSegment {
+                start_ms: i * 1_000,
+                end_ms: (i + 1) * 1_000,
+                text: format!("segment number {i} with sample transcript text"),
+            })
+            .collect();
+
+        let (full, truncated, total) = truncate_json_segments(&segments, None);
+        assert!(!truncated);
+        assert_eq!(total, full.chars().count());
+        let parsed_full: Vec<TranscriptSegment> = serde_json::from_str(&full).unwrap();
+        assert_eq!(parsed_full.len(), 10);
+
+        let (bounded, truncated, bounded_total) = truncate_json_segments(&segments, Some(220));
+        assert!(truncated);
+        assert_eq!(bounded_total, total);
+        assert!(bounded.chars().count() <= 220);
+        let parsed_bounded: Vec<TranscriptSegment> = serde_json::from_str(&bounded).unwrap();
+        assert!(!parsed_bounded.is_empty());
+        assert!(parsed_bounded.len() < 10);
+        assert_eq!(parsed_bounded[0], segments[0]);
+
+        let (tiny, tiny_truncated, _) = truncate_json_segments(&segments, Some(10));
+        assert!(tiny_truncated);
+        let parsed_tiny: Vec<TranscriptSegment> = serde_json::from_str(&tiny).unwrap();
+        assert!(parsed_tiny.is_empty());
+    }
 }
