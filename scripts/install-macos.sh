@@ -3,6 +3,9 @@
 #
 # Usage:
 #   scripts/install-macos.sh [--profile release|dev] [--dir /Applications] [--open]
+#
+# Re-run at any time to replace /Applications/Spool.app atomically (if Spool is currently
+# running, it is quit cleanly before swapping and relaunched afterward).
 
 set -euo pipefail
 
@@ -22,8 +25,26 @@ BIN_NAME="spool-desktop"
 CLI_PKG="spool-cli"
 CLI_BIN="spool"
 BUNDLE_NAME="Spool"
-BUNDLE_ID="dev.fairlycertain.spool"
+BUNDLE_ID="${BUNDLE_ID:-dev.fairlycertain.spool}"
+CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
 OPEN_AFTER=0
+
+detect_codesign_identity() {
+  local identities pattern found
+  identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  for pattern in "Fairly Certain Dev" "Apple Development:" "Developer ID Application:"; do
+    found="$(printf '%s\n' "$identities" | sed -n "s/.*\"\\([^\"]*${pattern}[^\"]*\\)\".*/\\1/p" | head -n 1)"
+    if [[ -n "$found" ]]; then
+      printf '%s\n' "$found"
+      return 0
+    fi
+  done
+  printf '%s\n' "-"
+}
+
+if [[ -z "$CODESIGN_IDENTITY" ]]; then
+  CODESIGN_IDENTITY="$(detect_codesign_identity)"
+fi
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -48,7 +69,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,6p' "$0"
+      sed -n '2,8p' "$0"
       exit 0
       ;;
     *)
@@ -86,8 +107,18 @@ if not isinstance(version, str) or not version.strip():
 print(version.strip())
 PY
 )"
+if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "Cargo.toml version '$VERSION' must be strict MAJOR.MINOR.PATCH for CFBundleShortVersionString." >&2
+  exit 1
+fi
 
-echo "Building $BIN_NAME and $CLI_BIN CLI ($PROFILE, v$VERSION)..."
+GIT_SHA="$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo "dev")"
+BUILD_NUMBER="${BUILD_NUMBER:-$(git -C "$REPO_DIR" rev-list --count HEAD 2>/dev/null || echo 1)}"
+if ! [[ "$BUILD_NUMBER" =~ ^[0-9]+$ ]] || [[ "$BUILD_NUMBER" -lt 1 ]]; then
+  BUILD_NUMBER=1
+fi
+
+echo "Building $BIN_NAME and $CLI_BIN CLI ($PROFILE, v$VERSION build $BUILD_NUMBER, $GIT_SHA)..."
 # Build separately so `spool` CLI does not unify GUI features with `spool-desktop`.
 # Cargo looks for its config from the current folder, not from --manifest-path, so pass it.
 env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
@@ -107,34 +138,27 @@ if [[ ! -x "$CLI_BIN_PATH" ]]; then
 fi
 
 mkdir -p "$INSTALL_DIR"
+INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd -P)"
 DEST_APP="$INSTALL_DIR/$APP_NAME"
 STAGE_DIR=""
-NEXT_APP=""
-BACKUP_APP=""
 CLI_TMP=""
 cleanup() {
   if [[ -n "$CLI_TMP" ]]; then
     rm -f "$CLI_TMP"
-  fi
-  if [[ -n "$NEXT_APP" ]]; then
-    rm -rf "$NEXT_APP"
-  fi
-  if [[ -n "$BACKUP_APP" ]]; then
-    if [[ -e "$BACKUP_APP" && ! -e "$DEST_APP" ]]; then
-      mv "$BACKUP_APP" "$DEST_APP" || true
-    fi
-    rm -rf "$BACKUP_APP"
   fi
   if [[ -n "$STAGE_DIR" ]]; then
     rm -rf "$STAGE_DIR"
   fi
 }
 trap cleanup EXIT
-STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/spool-install.XXXXXX")"
 
+# Stage inside a hidden temp directory on the same volume so RENAME_SWAP is atomic
+# and never exposes sibling `.Spool.app.new` bundles to Spotlight inside /Applications.
+STAGE_DIR="$(mktemp -d "${INSTALL_DIR}/.spool-stage.XXXXXX")"
 STAGED_APP="$STAGE_DIR/$APP_NAME"
 mkdir -p "$STAGED_APP/Contents/MacOS" "$STAGED_APP/Contents/Resources"
 install -m 755 "$BIN_PATH" "$STAGED_APP/Contents/MacOS/$BIN_NAME"
+
 HAS_ICON=0
 if [[ -f "$REPO_DIR/assets/icons/Spool.icns" ]]; then
   install -m 644 "$REPO_DIR/assets/icons/Spool.icns" "$STAGED_APP/Contents/Resources/Spool.icns"
@@ -168,40 +192,83 @@ ${ICON_PLIST_ENTRY}  <key>CFBundleIdentifier</key>
   <key>CFBundleShortVersionString</key>
   <string>${VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>${VERSION}</string>
+  <string>${BUILD_NUMBER}</string>
+  <key>SpoolBuildSHA</key>
+  <string>${GIT_SHA}</string>
   <key>LSMinimumSystemVersion</key>
   <string>26.0</string>
   <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSSupportsAutomaticGraphicsSwitching</key>
   <true/>
 </dict>
 </plist>
 PLIST
 
-echo "Ad-hoc signing $APP_NAME..."
-codesign --force --deep --sign - "$STAGED_APP"
+echo "Signing $APP_NAME ($CODESIGN_IDENTITY)..."
+if [[ "$CODESIGN_IDENTITY" == "-" ]]; then
+  codesign --force --deep --identifier "$BUNDLE_ID" --sign "-" "$STAGED_APP" >/dev/null
+else
+  codesign --force --deep --options runtime --identifier "$BUNDLE_ID" --sign "$CODESIGN_IDENTITY" "$STAGED_APP" >/dev/null
+fi
 codesign --verify --deep --strict "$STAGED_APP"
+touch "$STAGED_APP"
+
+running_desktop_pids() {
+  ps -axo pid=,comm= | BIN="$DEST_APP/Contents/MacOS/$BIN_NAME" awk '
+    { pid = $1; sub(/^ *[0-9]+ +/, ""); if ($0 == ENVIRON["BIN"]) print pid }'
+}
+
+quit_app() {
+  osascript -l JavaScript - "$1" >/dev/null 2>&1 <<'EOF'
+ObjC.import("AppKit");
+function run([pid]) {
+  const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(pid));
+  if (app.isNil() || !app.terminate) throw new Error("failed to terminate");
+}
+EOF
+}
+
+stop_running_desktop() {
+  local pids pid deadline
+  pids="$(running_desktop_pids)"
+  [[ -n "$pids" ]] || return 0
+  OPEN_AFTER=1
+  for pid in $pids; do
+    quit_app "$pid" || kill "$pid" 2>/dev/null || true
+  done
+  deadline=$((SECONDS + 5))
+  while [[ -n "$(running_desktop_pids)" ]]; do
+    if ((SECONDS >= deadline)); then
+      for pid in $(running_desktop_pids); do
+        kill "$pid" 2>/dev/null || true
+      done
+      sleep 0.2
+      break
+    fi
+    sleep 0.1
+  done
+}
+
+# Exchanges two directories on the same volume in one atomic syscall (`renamex_np` RENAME_SWAP).
+swap_dirs() {
+  osascript -l JavaScript - "$1" "$2" >/dev/null <<'EOF'
+ObjC.bindFunction("renamex_np", ["int", ["char *", "char *", "unsigned int"]]);
+function run([one, other]) {
+  if ($.renamex_np(one, other, 2) !== 0) throw new Error("could not swap " + other);
+}
+EOF
+}
+
+stop_running_desktop
 
 echo "Installing $APP_NAME to $DEST_APP..."
-NEXT_APP="$INSTALL_DIR/.${APP_NAME}.new.$$"
-BACKUP_APP="$INSTALL_DIR/.${APP_NAME}.old.$$"
-rm -rf "$NEXT_APP" "$BACKUP_APP"
-ditto "$STAGED_APP" "$NEXT_APP"
-
 if [[ -e "$DEST_APP" ]]; then
-  mv "$DEST_APP" "$BACKUP_APP"
+  swap_dirs "$STAGED_APP" "$DEST_APP"
+else
+  mv "$STAGED_APP" "$DEST_APP"
 fi
-if ! mv "$NEXT_APP" "$DEST_APP"; then
-  if [[ -e "$BACKUP_APP" && ! -e "$DEST_APP" ]]; then
-    mv "$BACKUP_APP" "$DEST_APP"
-  fi
-  rm -rf "$NEXT_APP"
-  NEXT_APP=""
-  echo "Failed to move $DEST_APP into place" >&2
-  exit 1
-fi
-NEXT_APP=""
-rm -rf "$BACKUP_APP"
-BACKUP_APP=""
+touch "$DEST_APP"
 
 CLI_DIR="$HOME/.local/bin"
 mkdir -p "$CLI_DIR"
@@ -210,7 +277,19 @@ install -m 755 "$CLI_BIN_PATH" "$CLI_TMP"
 mv -f "$CLI_TMP" "$CLI_DIR/$CLI_BIN"
 CLI_TMP=""
 
-echo "Installed $DEST_APP and $CLI_DIR/$CLI_BIN ($PROFILE)."
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [[ -x "$LSREGISTER" ]]; then
+  "$LSREGISTER" -f "$DEST_APP" >/dev/null 2>&1 || true
+fi
+if command -v mdimport >/dev/null 2>&1; then
+  mdimport "$DEST_APP" >/dev/null 2>&1 || true
+fi
+
+if [[ "$CODESIGN_IDENTITY" == "-" ]]; then
+  echo "Installed $DEST_APP and $CLI_DIR/$CLI_BIN ($PROFILE, v$VERSION build $BUILD_NUMBER, $GIT_SHA, ad-hoc signed)."
+else
+  echo "Installed $DEST_APP and $CLI_DIR/$CLI_BIN ($PROFILE, v$VERSION build $BUILD_NUMBER, $GIT_SHA, signed with '$CODESIGN_IDENTITY')."
+fi
 
 if [[ "$OPEN_AFTER" -eq 1 ]]; then
   echo "Opening $DEST_APP..."
