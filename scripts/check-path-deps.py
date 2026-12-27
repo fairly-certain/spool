@@ -6,10 +6,9 @@ from __future__ import annotations
 import pathlib
 import sys
 import tempfile
+import tomllib
 from collections.abc import Iterator
 from typing import Any
-
-import tomllib
 
 
 def iter_paths(table: dict[str, Any]) -> Iterator[tuple[str, str]]:

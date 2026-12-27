@@ -1,0 +1,3 @@
+# Pin Python 3.11+ stdlib recognition (e.g. `tomllib`) so `ruff` import sorting
+# stays identical across macOS, Linux, and CI regardless of host Python version.
+target-version = "py311"
