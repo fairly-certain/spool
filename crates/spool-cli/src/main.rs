@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use spool_engine::ToolDoctor;
 use spool_protocol::{
-    JobId, JobState, MediaId, OutputFormat, Preset, SubscriptionId, VideoQuality,
+    BrowserCookies, JobId, JobState, MediaId, OutputFormat, Preset, SubscriptionId, VideoQuality,
 };
 use spool_store::SpoolStore;
 use uuid::Uuid;
@@ -54,6 +54,9 @@ enum Command {
         /// Optional proxy URL or named route (via SPOOL_ROUTE_<NAME>).
         #[arg(long)]
         route: Option<String>,
+        /// Optional browser to read cookies from for authenticated media.
+        #[arg(long, value_enum, default_value_t = BrowserCookiesArg::None)]
+        cookies_from_browser: BrowserCookiesArg,
     },
     /// Queue and run a media download.
     Grab {
@@ -76,6 +79,9 @@ enum Command {
         /// Optional proxy URL or named route (via SPOOL_ROUTE_<NAME>).
         #[arg(long)]
         route: Option<String>,
+        /// Optional browser to read cookies from for authenticated media.
+        #[arg(long, value_enum, default_value_t = BrowserCookiesArg::None)]
+        cookies_from_browser: BrowserCookiesArg,
         /// Read the most recent HTTP(S) URL from Shelf.
         #[arg(long)]
         from_shelf: bool,
@@ -100,6 +106,9 @@ enum Command {
         /// Optional timestamp range filter (START-END).
         #[arg(long)]
         range: Option<String>,
+        /// Optional browser to read cookies from for authenticated media.
+        #[arg(long, value_enum, default_value_t = BrowserCookiesArg::None)]
+        cookies_from_browser: BrowserCookiesArg,
         /// Send the cleaned transcript text to Shelf.
         #[arg(long)]
         to_shelf: bool,
@@ -242,6 +251,29 @@ impl From<OutputFormatArg> for OutputFormat {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+enum BrowserCookiesArg {
+    None,
+    Brave,
+    Chrome,
+    Firefox,
+    Safari,
+    Edge,
+}
+
+impl From<BrowserCookiesArg> for BrowserCookies {
+    fn from(value: BrowserCookiesArg) -> Self {
+        match value {
+            BrowserCookiesArg::None => Self::None,
+            BrowserCookiesArg::Brave => Self::Brave,
+            BrowserCookiesArg::Chrome => Self::Chrome,
+            BrowserCookiesArg::Firefox => Self::Firefox,
+            BrowserCookiesArg::Safari => Self::Safari,
+            BrowserCookiesArg::Edge => Self::Edge,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 enum TranscriptFormatArg {
     Text,
     Timestamped,
@@ -378,8 +410,12 @@ fn parse_subscription_id(raw: &str) -> Result<SubscriptionId, OpsError> {
 
 fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
     match &cli.command {
-        Command::Probe { url, route } => {
-            let probe = ops.probe(url, route.as_deref())?;
+        Command::Probe {
+            url,
+            route,
+            cookies_from_browser,
+        } => {
+            let probe = ops.probe(url, route.as_deref(), (*cookies_from_browser).into())?;
             if cli.json {
                 write_json_output(&probe)?;
             } else {
@@ -409,6 +445,7 @@ fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
             clip,
             output_dir,
             route,
+            cookies_from_browser,
             from_shelf,
             to_shelf,
             offload,
@@ -447,6 +484,7 @@ fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
                 clip: clip_pair,
                 output_dir: output_dir.as_deref(),
                 route: route.as_deref(),
+                cookies: (*cookies_from_browser).into(),
             })?;
             if *to_shelf && let Some(ref file_path) = outcome.file_path {
                 ops.send_text_to_shelf(file_path, "Spool Download")?;
@@ -465,10 +503,18 @@ fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
             format,
             max_chars,
             range,
+            cookies_from_browser,
             to_shelf,
         } => {
             let range_pair = range.as_deref().map(parse_range).transpose()?;
-            let outcome = ops.transcript(target, lang, (*format).into(), *max_chars, range_pair)?;
+            let outcome = ops.transcript(
+                target,
+                lang,
+                (*format).into(),
+                *max_chars,
+                range_pair,
+                (*cookies_from_browser).into(),
+            )?;
             if *to_shelf {
                 ops.send_text_to_shelf(&outcome.plain_text, "Spool Transcript")?;
             }

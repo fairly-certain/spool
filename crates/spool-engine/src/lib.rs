@@ -22,10 +22,11 @@ pub use ytdlp::{
     FetchedSubtitles, GrabResult, PROGRESS_TEMPLATE, build_format_args, build_grab_args,
     build_grab_args_full, build_grab_args_with_js_runtime, build_playlist_args,
     build_subtitle_args, build_subtitle_args_with_js_runtime, fetch_subtitles,
-    fetch_subtitles_with_js_runtime, fetch_thumbnail, grab_url, grab_url_full, grab_url_routed,
-    grab_url_routed_with_js_runtime, grab_url_with_output, list_playlist_entries,
-    parse_filepath_from_stdout, parse_playlist_ndjson, parse_probe_json, parse_progress_line,
-    probe_url, probe_url_routed, with_ffmpeg_location, with_proxy_arg,
+    fetch_subtitles_with_cookies, fetch_subtitles_with_js_runtime, fetch_thumbnail, grab_url,
+    grab_url_full, grab_url_routed, grab_url_routed_with_js_runtime, grab_url_with_cookies,
+    grab_url_with_output, list_playlist_entries, parse_filepath_from_stdout, parse_playlist_ndjson,
+    parse_probe_json, parse_progress_line, probe_url, probe_url_routed, probe_url_with_options,
+    with_cookies_from_browser, with_ffmpeg_location, with_proxy_arg,
 };
 
 /// Engine errors returned by `spool-engine`.

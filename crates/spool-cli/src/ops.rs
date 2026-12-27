@@ -12,9 +12,9 @@ use spool_core::{
 };
 use spool_engine::{EngineError, FrameExtractOptions, ToolDoctor};
 use spool_protocol::{
-    ClipId, ClipRecord, JobId, JobRecord, JobState, MediaId, MediaProbe, MediaRecord, OutputFormat,
-    PlaylistEntry, Preset, SubscriptionId, SubscriptionRecord, ToolKind, ToolStatus,
-    TranscriptSegment, VideoQuality,
+    BrowserCookies, ClipId, ClipRecord, JobId, JobRecord, JobState, MediaId, MediaProbe,
+    MediaRecord, OutputFormat, PlaylistEntry, Preset, SubscriptionId, SubscriptionRecord, ToolKind,
+    ToolStatus, TranscriptSegment, VideoQuality,
 };
 use spool_store::{SpoolStore, StoreError};
 use uuid::Uuid;
@@ -85,6 +85,7 @@ pub(crate) struct GrabRequest<'a> {
     pub clip: Option<(&'a str, &'a str)>,
     pub output_dir: Option<&'a Path>,
     pub route: Option<&'a str>,
+    pub cookies: BrowserCookies,
 }
 
 /// Result returned by [`SpoolOps::grab`].
@@ -259,15 +260,21 @@ impl SpoolOps {
     }
 
     /// Probes metadata for a URL without downloading media.
-    pub(crate) fn probe(&self, raw_url: &str, route: Option<&str>) -> Result<MediaProbe, OpsError> {
+    pub(crate) fn probe(
+        &self,
+        raw_url: &str,
+        route: Option<&str>,
+        cookies: BrowserCookies,
+    ) -> Result<MediaProbe, OpsError> {
         let url = validate_media_url(raw_url)?;
         let proxy = resolve_proxy(route)?;
         self.audit("probe", url.as_str());
         let yt_dlp = self.require_tool(ToolKind::YtDlp)?;
-        Ok(spool_engine::probe_url_routed(
+        Ok(spool_engine::probe_url_with_options(
             &yt_dlp,
             &url,
             proxy.as_deref(),
+            cookies,
             PROBE_TIMEOUT,
             None,
         )?)
@@ -377,10 +384,11 @@ impl SpoolOps {
             .store
             .transition_job(job_id, JobState::Probing, None, None, None, now_ms())?;
 
-        let probe = match spool_engine::probe_url_routed(
+        let probe = match spool_engine::probe_url_with_options(
             &yt_dlp,
             &url,
             proxy.as_deref(),
+            req.cookies,
             PROBE_TIMEOUT,
             None,
         ) {
@@ -417,7 +425,7 @@ impl SpoolOps {
             self.store
                 .transition_job(job_id, JobState::Downloading, None, None, None, now_ms())?;
 
-        let grab_result = match spool_engine::grab_url_full(
+        let grab_result = match spool_engine::grab_url_with_cookies(
             &yt_dlp,
             job_id,
             &url,
@@ -431,6 +439,7 @@ impl SpoolOps {
                 .map(|(tool, path)| (*tool, path.as_path())),
             ffmpeg_path.as_deref(),
             proxy.as_deref(),
+            req.cookies,
             GRAB_TIMEOUT,
             None,
             |_event| {},
@@ -493,6 +502,7 @@ impl SpoolOps {
         format: TranscriptFormat,
         max_chars: Option<usize>,
         range: Option<(&str, &str)>,
+        cookies: BrowserCookies,
     ) -> Result<TranscriptOutcome, OpsError> {
         let trimmed = target.trim();
         let range_ms = match range {
@@ -520,7 +530,7 @@ impl SpoolOps {
             let yt_dlp = self.require_tool(ToolKind::YtDlp)?;
             let js_runtime = self.doctor.resolve_js_runtime();
             let temp_dir = tempfile::tempdir()?;
-            let fetched = spool_engine::fetch_subtitles_with_js_runtime(
+            let fetched = spool_engine::fetch_subtitles_with_cookies(
                 &yt_dlp,
                 &url,
                 language,
@@ -528,6 +538,7 @@ impl SpoolOps {
                 js_runtime
                     .as_ref()
                     .map(|(tool, path)| (*tool, path.as_path())),
+                cookies,
                 None,
             )?;
             let (segments, _plain) = clean_subtitles(&fetched.raw);
@@ -900,6 +911,7 @@ impl SpoolOps {
                         clip: None,
                         output_dir: None,
                         route,
+                        cookies: BrowserCookies::None,
                     })?;
                     grabbed.push(outcome.file_path.unwrap_or_else(|| entry.url.clone()));
                 }

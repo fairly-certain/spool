@@ -15,16 +15,22 @@ use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rune::{Image, ImageCache, Waker};
-use spool_core::validate_media_url;
-use spool_engine::{EngineError, ToolDoctor, fetch_thumbnail, grab_url_full, probe_url_routed};
+use spool_core::{
+    clean_subtitles, parse_timestamp_seconds, validate_clip_range, validate_media_url,
+};
+use spool_engine::{
+    EngineError, ToolDoctor, clip_media, fetch_subtitles_with_js_runtime, fetch_thumbnail,
+    grab_url_full, probe_url_routed,
+};
 use spool_protocol::{
-    ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord, OutputFormat, Preset,
+    ClipId, ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord, OutputFormat, Preset,
     ProgressEvent, ToolKind, ToolStatus, TranscriptRecord, VideoQuality,
 };
 use spool_store::SpoolStore;
 
 const DEFAULT_GRAB_TIMEOUT: Duration = Duration::from_secs(60 * 30);
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_CLIP_TIMEOUT: Duration = Duration::from_secs(60 * 10);
 const MAX_LIST_ROWS: usize = 200;
 const MAX_CONCURRENT_DOWNLOADS: usize = 3;
 
@@ -101,6 +107,15 @@ pub(crate) enum BackendCommand {
     DeleteJob(JobId),
     ClearJobs(Vec<JobState>),
     DeleteMedia(MediaId),
+    FetchTranscript {
+        media_id: MediaId,
+        language: String,
+    },
+    CreateClip {
+        media_id: MediaId,
+        from: String,
+        to: String,
+    },
     OpenPath(String),
     RevealPath(String),
     RefreshTools,
@@ -118,7 +133,21 @@ pub(crate) enum BackendEvent {
     Error(String),
 }
 
-/// Work item dispatched from the coordinator to the bounded download worker pool.
+/// Work item dispatched from the coordinator to the bounded worker pool.
+#[derive(Debug)]
+enum WorkerWork {
+    Download(DownloadWork),
+    FetchTranscript {
+        media_id: MediaId,
+        language: String,
+    },
+    CreateClip {
+        media_id: MediaId,
+        from: String,
+        to: String,
+    },
+}
+
 #[derive(Debug)]
 struct DownloadWork {
     job_id: JobId,
@@ -159,7 +188,7 @@ impl BackendHandle {
         let paths = SpoolPaths::resolve();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (evt_tx, evt_rx) = mpsc::channel();
-        let (dl_tx, dl_rx) = mpsc::channel::<DownloadWork>();
+        let (dl_tx, dl_rx) = mpsc::channel::<WorkerWork>();
         let dl_rx = Arc::new(std::sync::Mutex::new(dl_rx));
         let cancel_flags: CancelMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let stop_modes: StopModeMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
@@ -339,7 +368,7 @@ fn check_queued_work_stopped(
 
 fn run_download_worker(
     paths: SpoolPaths,
-    dl_rx: Arc<std::sync::Mutex<Receiver<DownloadWork>>>,
+    dl_rx: Arc<std::sync::Mutex<Receiver<WorkerWork>>>,
     evt_tx: Sender<BackendEvent>,
     cancel_flags: CancelMap,
     stop_modes: StopModeMap,
@@ -369,6 +398,39 @@ fn run_download_worker(
         };
         let Ok(work) = work else {
             break;
+        };
+
+        let work = match work {
+            WorkerWork::Download(dl) => dl,
+            WorkerWork::FetchTranscript { media_id, language } => {
+                handle_fetch_transcript(
+                    &store,
+                    &doctor,
+                    &paths,
+                    media_id,
+                    &language,
+                    &evt_tx,
+                    &waker,
+                    &image_cache,
+                    &mut thumb_cache,
+                );
+                continue;
+            }
+            WorkerWork::CreateClip { media_id, from, to } => {
+                handle_create_clip(
+                    &store,
+                    &doctor,
+                    &paths,
+                    media_id,
+                    &from,
+                    &to,
+                    &evt_tx,
+                    &waker,
+                    &image_cache,
+                    &mut thumb_cache,
+                );
+                continue;
+            }
         };
 
         if let Some(mode) =
@@ -424,7 +486,7 @@ fn run_download_worker(
 fn run_worker(
     paths: SpoolPaths,
     cmd_rx: Receiver<BackendCommand>,
-    dl_tx: Sender<DownloadWork>,
+    dl_tx: Sender<WorkerWork>,
     dl_workers: Vec<JoinHandle<()>>,
     evt_tx: Sender<BackendEvent>,
     cancel_flags: CancelMap,
@@ -548,13 +610,13 @@ fn run_worker(
                 if let Ok(snapshot) = load_snapshot(&store, &image_cache, &mut thumb_cache) {
                     emit(&evt_tx, &waker, BackendEvent::Loaded(snapshot));
                 }
-                drop(dl_tx.send(DownloadWork {
+                drop(dl_tx.send(WorkerWork::Download(DownloadWork {
                     job_id,
                     url: validated_url.as_str().to_owned(),
                     preset,
                     quality: Some(quality),
                     output_format: Some(output_format),
-                }));
+                })));
             }
             BackendCommand::CancelJob(job_id) => {
                 set_stop_state(&cancel_flags, &stop_modes, job_id, STOP_CANCEL);
@@ -597,13 +659,13 @@ fn run_worker(
                                 {
                                     emit(&evt_tx, &waker, BackendEvent::Loaded(snapshot));
                                 }
-                                drop(dl_tx.send(DownloadWork {
+                                drop(dl_tx.send(WorkerWork::Download(DownloadWork {
                                     job_id,
                                     url: job.url,
                                     preset: job.preset,
                                     quality: Some(quality),
                                     output_format: Some(output_format),
-                                }));
+                                })));
                             }
                             Err(err) => {
                                 emit(
@@ -651,13 +713,13 @@ fn run_worker(
                             {
                                 emit(&evt_tx, &waker, BackendEvent::Loaded(snapshot));
                             }
-                            drop(dl_tx.send(DownloadWork {
+                            drop(dl_tx.send(WorkerWork::Download(DownloadWork {
                                 job_id,
                                 url: job.url,
                                 preset: job.preset,
                                 quality: None,
                                 output_format: None,
-                            }));
+                            })));
                         }
                     }
                     Ok(None) => {
@@ -732,6 +794,22 @@ fn run_worker(
                     );
                 }
             },
+            BackendCommand::FetchTranscript { media_id, language } => {
+                emit(
+                    &evt_tx,
+                    &waker,
+                    BackendEvent::Notice("Fetching transcript...".to_owned()),
+                );
+                drop(dl_tx.send(WorkerWork::FetchTranscript { media_id, language }));
+            }
+            BackendCommand::CreateClip { media_id, from, to } => {
+                emit(
+                    &evt_tx,
+                    &waker,
+                    BackendEvent::Notice("Creating clip...".to_owned()),
+                );
+                drop(dl_tx.send(WorkerWork::CreateClip { media_id, from, to }));
+            }
             BackendCommand::OpenPath(path) => {
                 open_or_reveal_path(&path, false, &evt_tx, &waker);
             }
@@ -1155,6 +1233,281 @@ fn handle_grab(
 }
 
 #[expect(
+    clippy::too_many_arguments,
+    reason = "worker transcript handler passes shared store, tool doctor, paths, channels, and thumbnail cache"
+)]
+fn handle_fetch_transcript(
+    store: &SpoolStore,
+    doctor: &ToolDoctor,
+    paths: &SpoolPaths,
+    media_id: MediaId,
+    language: &str,
+    evt_tx: &Sender<BackendEvent>,
+    waker: &SharedWaker,
+    image_cache: &ImageCache,
+    thumb_cache: &mut HashMap<String, Image>,
+) {
+    let media = match store.get_media(media_id) {
+        Ok(Some(item)) => item,
+        Ok(None) => {
+            emit(
+                evt_tx,
+                waker,
+                BackendEvent::Error("Media item was not found.".to_owned()),
+            );
+            return;
+        }
+        Err(err) => {
+            emit(
+                evt_tx,
+                waker,
+                BackendEvent::Error(format!("Could not load media item: {err}")),
+            );
+            return;
+        }
+    };
+
+    let url = match validate_media_url(&media.url) {
+        Ok(url) => url,
+        Err(err) => {
+            emit(
+                evt_tx,
+                waker,
+                BackendEvent::Error(format!("Invalid media URL: {err}")),
+            );
+            return;
+        }
+    };
+
+    let Some(yt_dlp) = doctor.resolve_binary(ToolKind::YtDlp) else {
+        emit(
+            evt_tx,
+            waker,
+            BackendEvent::Error(
+                "yt-dlp is not installed. Open Tools to update or install it.".to_owned(),
+            ),
+        );
+        return;
+    };
+    let js_runtime = doctor.resolve_js_runtime();
+
+    let work_dir = paths
+        .data_dir
+        .join("tmp-subs")
+        .join(format!("{media_id}-{}", now_ms()));
+    if let Err(err) = std::fs::create_dir_all(&work_dir) {
+        emit(
+            evt_tx,
+            waker,
+            BackendEvent::Error(format!("Failed to create subtitle work directory: {err}")),
+        );
+        return;
+    }
+
+    let result = fetch_subtitles_with_js_runtime(
+        &yt_dlp,
+        &url,
+        language,
+        &work_dir,
+        js_runtime
+            .as_ref()
+            .map(|(tool, path)| (*tool, path.as_path())),
+        None,
+    );
+    drop(std::fs::remove_dir_all(&work_dir));
+
+    let fetched = match result {
+        Ok(fetched) => fetched,
+        Err(err) => {
+            emit(
+                evt_tx,
+                waker,
+                BackendEvent::Error(format!("Transcript fetch failed: {err}")),
+            );
+            return;
+        }
+    };
+
+    let (segments, plain_text) = clean_subtitles(&fetched.raw);
+    if segments.is_empty() && plain_text.trim().is_empty() {
+        emit(
+            evt_tx,
+            waker,
+            BackendEvent::Error("No subtitles available for this item.".to_owned()),
+        );
+        return;
+    }
+
+    let record = TranscriptRecord {
+        media_id,
+        language: fetched.language,
+        plain_text,
+        segments,
+        created_at_ms: now_ms(),
+    };
+    if let Err(err) = store.upsert_transcript(&record) {
+        emit(
+            evt_tx,
+            waker,
+            BackendEvent::Error(format!("Failed to save transcript: {err}")),
+        );
+        return;
+    }
+
+    if let Ok(snapshot) = load_snapshot(store, image_cache, thumb_cache) {
+        emit(evt_tx, waker, BackendEvent::Loaded(snapshot));
+    }
+    emit(
+        evt_tx,
+        waker,
+        BackendEvent::Notice("Transcript fetched and indexed.".to_owned()),
+    );
+}
+
+fn build_clip_output_path(
+    library_dir: &Path,
+    input_path: &Path,
+    start_sec: u64,
+    end_sec: u64,
+) -> PathBuf {
+    let stem = input_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("clip");
+    let ext = input_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mp4");
+    library_dir.join(format!("{stem}-clip-{start_sec}-{end_sec}.{ext}"))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker clip handler passes shared store, tool doctor, paths, channels, and thumbnail cache"
+)]
+fn handle_create_clip(
+    store: &SpoolStore,
+    doctor: &ToolDoctor,
+    paths: &SpoolPaths,
+    media_id: MediaId,
+    from: &str,
+    to: &str,
+    evt_tx: &Sender<BackendEvent>,
+    waker: &SharedWaker,
+    image_cache: &ImageCache,
+    thumb_cache: &mut HashMap<String, Image>,
+) {
+    let media = match store.get_media(media_id) {
+        Ok(Some(item)) => item,
+        Ok(None) => {
+            emit(
+                evt_tx,
+                waker,
+                BackendEvent::Error("Media item was not found.".to_owned()),
+            );
+            return;
+        }
+        Err(err) => {
+            emit(
+                evt_tx,
+                waker,
+                BackendEvent::Error(format!("Could not load media item: {err}")),
+            );
+            return;
+        }
+    };
+
+    let start_sec = match parse_timestamp_seconds(from) {
+        Ok(s) => s,
+        Err(err) => {
+            emit(
+                evt_tx,
+                waker,
+                BackendEvent::Error(format!("Invalid start timestamp: {err}")),
+            );
+            return;
+        }
+    };
+    let end_sec = match parse_timestamp_seconds(to) {
+        Ok(s) => s,
+        Err(err) => {
+            emit(
+                evt_tx,
+                waker,
+                BackendEvent::Error(format!("Invalid end timestamp: {err}")),
+            );
+            return;
+        }
+    };
+    if let Err(err) = validate_clip_range(start_sec, end_sec, media.duration_seconds) {
+        emit(
+            evt_tx,
+            waker,
+            BackendEvent::Error(format!("Invalid clip range: {err}")),
+        );
+        return;
+    }
+
+    let Some(ffmpeg) = doctor.resolve_binary(ToolKind::Ffmpeg) else {
+        emit(
+            evt_tx,
+            waker,
+            BackendEvent::Error(
+                "ffmpeg is not installed. Open Tools to check its status.".to_owned(),
+            ),
+        );
+        return;
+    };
+
+    let input_path = Path::new(&media.file_path);
+    let output_path = build_clip_output_path(&paths.library_dir, input_path, start_sec, end_sec);
+    if let Err(err) = clip_media(
+        &ffmpeg,
+        input_path,
+        &output_path,
+        start_sec,
+        end_sec,
+        DEFAULT_CLIP_TIMEOUT,
+        None,
+    ) {
+        emit(
+            evt_tx,
+            waker,
+            BackendEvent::Error(format!("Failed to create clip: {err}")),
+        );
+        return;
+    }
+
+    let clip = ClipRecord {
+        id: ClipId::new(),
+        media_id,
+        start_seconds: start_sec,
+        end_seconds: end_sec,
+        file_path: output_path.display().to_string(),
+        created_at_ms: now_ms(),
+    };
+    if let Err(err) = store.insert_clip(&clip) {
+        emit(
+            evt_tx,
+            waker,
+            BackendEvent::Error(format!("Clip saved, but failed to index in library: {err}")),
+        );
+        return;
+    }
+
+    if let Ok(snapshot) = load_snapshot(store, image_cache, thumb_cache) {
+        emit(evt_tx, waker, BackendEvent::Loaded(snapshot));
+    }
+    emit(
+        evt_tx,
+        waker,
+        BackendEvent::Notice("Clip saved.".to_owned()),
+    );
+}
+
+#[expect(
     clippy::disallowed_methods,
     reason = "home(desktop-open): launch Finder or default media player"
 )]
@@ -1370,7 +1723,7 @@ mod tests {
         let store = SpoolStore::open_in_memory().unwrap();
         let cancel_flags: CancelMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let stop_modes: StopModeMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let (dl_tx, dl_rx) = mpsc::channel::<DownloadWork>();
+        let (dl_tx, dl_rx) = mpsc::channel::<WorkerWork>();
         let dl_rx = Arc::new(std::sync::Mutex::new(dl_rx));
 
         let active_id = JobId::new();
@@ -1381,22 +1734,22 @@ mod tests {
         register_cancel_state(&cancel_flags, &stop_modes, cancelled_id);
 
         dl_tx
-            .send(DownloadWork {
+            .send(WorkerWork::Download(DownloadWork {
                 job_id: active_id,
                 url: "https://example.com/watch?v=1".to_owned(),
                 preset: Preset::Best,
                 quality: Some(VideoQuality::Best),
                 output_format: Some(OutputFormat::Mp4),
-            })
+            }))
             .unwrap();
         dl_tx
-            .send(DownloadWork {
+            .send(WorkerWork::Download(DownloadWork {
                 job_id: cancelled_id,
                 url: "https://example.com/watch?v=2".to_owned(),
                 preset: Preset::Best,
                 quality: Some(VideoQuality::Best),
                 output_format: Some(OutputFormat::Mp4),
-            })
+            }))
             .unwrap();
 
         // Cancel second job while still queued.
@@ -1405,14 +1758,18 @@ mod tests {
             .transition_job(cancelled_id, JobState::Cancelled, None, None, None, 2_000)
             .unwrap();
 
-        let first = dl_rx.lock().unwrap().recv().unwrap();
+        let WorkerWork::Download(first) = dl_rx.lock().unwrap().recv().unwrap() else {
+            panic!("expected download work");
+        };
         assert_eq!(first.job_id, active_id);
         assert_eq!(
             check_queued_work_stopped(&store, first.job_id, &cancel_flags, &stop_modes),
             None
         );
 
-        let second = dl_rx.lock().unwrap().recv().unwrap();
+        let WorkerWork::Download(second) = dl_rx.lock().unwrap().recv().unwrap() else {
+            panic!("expected download work");
+        };
         assert_eq!(second.job_id, cancelled_id);
         assert_eq!(
             check_queued_work_stopped(&store, second.job_id, &cancel_flags, &stop_modes),
@@ -1423,5 +1780,16 @@ mod tests {
         cleanup_cancel_state(&cancel_flags, &stop_modes, cancelled_id);
         assert!(cancel_flags.lock().unwrap().is_empty());
         assert!(stop_modes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn clip_output_path_preserves_stem_and_extension() {
+        let out = build_clip_output_path(
+            Path::new("/library"),
+            Path::new("/library/my-video.mp4"),
+            10,
+            45,
+        );
+        assert_eq!(out, PathBuf::from("/library/my-video-clip-10-45.mp4"));
     }
 }

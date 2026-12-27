@@ -342,6 +342,74 @@ impl OutputFormat {
     }
 }
 
+/// Optional browser source for `yt-dlp --cookies-from-browser`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BrowserCookies {
+    #[default]
+    None,
+    Brave,
+    Chrome,
+    Firefox,
+    Safari,
+    Edge,
+}
+
+impl BrowserCookies {
+    /// Returns the stable CLI/storage string for this cookie source.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Brave => "brave",
+            Self::Chrome => "chrome",
+            Self::Firefox => "firefox",
+            Self::Safari => "safari",
+            Self::Edge => "edge",
+        }
+    }
+
+    /// Returns the `yt-dlp --cookies-from-browser` argument, or `None` when disabled.
+    #[must_use]
+    pub const fn ytdlp_arg(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Brave => Some("brave"),
+            Self::Chrome => Some("chrome"),
+            Self::Firefox => Some("firefox"),
+            Self::Safari => Some("safari"),
+            Self::Edge => Some("edge"),
+        }
+    }
+
+    /// Returns the human-readable label for this cookie source.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "No cookies",
+            Self::Brave => "Brave",
+            Self::Chrome => "Chrome",
+            Self::Firefox => "Firefox",
+            Self::Safari => "Safari",
+            Self::Edge => "Edge",
+        }
+    }
+
+    /// Parses a cookie source string into a [`BrowserCookies`] value.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "" => Some(Self::None),
+            "brave" => Some(Self::Brave),
+            "chrome" => Some(Self::Chrome),
+            "firefox" => Some(Self::Firefox),
+            "safari" => Some(Self::Safari),
+            "edge" => Some(Self::Edge),
+            _ => None,
+        }
+    }
+}
+
 /// External CLI tools supervised by `spool-engine`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -648,6 +716,41 @@ mod tests {
             Some(VideoQuality::AudioOnly)
         );
         assert_eq!(VideoQuality::parse("144p"), None);
+    }
+
+    #[test]
+    fn browser_cookies_round_trips() {
+        assert_eq!(BrowserCookies::default(), BrowserCookies::None);
+        let all = [
+            (BrowserCookies::None, "none", None, "No cookies"),
+            (BrowserCookies::Brave, "brave", Some("brave"), "Brave"),
+            (BrowserCookies::Chrome, "chrome", Some("chrome"), "Chrome"),
+            (
+                BrowserCookies::Firefox,
+                "firefox",
+                Some("firefox"),
+                "Firefox",
+            ),
+            (BrowserCookies::Safari, "safari", Some("safari"), "Safari"),
+            (BrowserCookies::Edge, "edge", Some("edge"), "Edge"),
+        ];
+        for (cookies, expected_str, expected_arg, expected_label) in all {
+            assert_eq!(cookies.as_str(), expected_str);
+            assert_eq!(cookies.ytdlp_arg(), expected_arg);
+            assert_eq!(cookies.label(), expected_label);
+            assert_eq!(BrowserCookies::parse(expected_str), Some(cookies));
+            let json = serde_json::to_string(&cookies).ok();
+            assert_eq!(json, Some(format!("\"{expected_str}\"")));
+            if let Some(raw) = json {
+                let decoded: Result<BrowserCookies, _> = serde_json::from_str(&raw);
+                assert_eq!(decoded.ok(), Some(cookies));
+            }
+        }
+        assert_eq!(
+            BrowserCookies::parse("  BRAVE "),
+            Some(BrowserCookies::Brave)
+        );
+        assert_eq!(BrowserCookies::parse("arc"), None);
     }
 
     #[test]

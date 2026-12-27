@@ -81,6 +81,8 @@ pub(crate) struct AppState {
     pub(crate) format_select_open: bool,
     pub(crate) inspector_open: bool,
     pub(crate) search_query: TextEdit,
+    pub(crate) clip_from_input: TextEdit,
+    pub(crate) clip_to_input: TextEdit,
     pub(crate) jobs: Vec<JobRecord>,
     pub(crate) media: Vec<MediaRecord>,
     pub(crate) transcripts: HashMap<MediaId, TranscriptRecord>,
@@ -112,6 +114,8 @@ impl Default for AppState {
             format_select_open: false,
             inspector_open: false,
             search_query: TextEdit::default(),
+            clip_from_input: TextEdit::default(),
+            clip_to_input: TextEdit::default(),
             jobs: Vec::new(),
             media: Vec::new(),
             transcripts: HashMap::new(),
@@ -491,6 +495,49 @@ impl AppState {
             self.clips.remove(&media_id);
             self.ensure_selection();
             self.notice = Some("Preview mode: removed item from library.".to_owned());
+        }
+    }
+
+    /// Requests fetching and indexing subtitles for the specified media item.
+    pub(crate) fn fetch_transcript_for(&mut self, media_id: MediaId) {
+        self.error = None;
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::FetchTranscript {
+                media_id,
+                language: "en".to_owned(),
+            });
+            self.notice = Some("Fetching transcript...".to_owned());
+        } else {
+            self.notice = Some("Preview mode: transcript fetch not dispatched.".to_owned());
+        }
+    }
+
+    /// Requests fetching and indexing subtitles for the currently selected media item.
+    pub(crate) fn fetch_selected_transcript(&mut self) {
+        if let Some(media_id) = self.selected_media_id {
+            self.fetch_transcript_for(media_id);
+        }
+    }
+
+    /// Validates the clip timestamp inputs and dispatches clipping for the selected media item.
+    pub(crate) fn submit_clip_selected(&mut self) {
+        let Some(media_id) = self.selected_media_id else {
+            return;
+        };
+        let from = self.clip_from_input.text.trim().to_owned();
+        let to = self.clip_to_input.text.trim().to_owned();
+        if from.is_empty() || to.is_empty() {
+            self.error = Some("Enter both start and end timestamps to clip.".to_owned());
+            return;
+        }
+        self.error = None;
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::CreateClip { media_id, from, to });
+            self.clip_from_input = TextEdit::default();
+            self.clip_to_input = TextEdit::default();
+            self.notice = Some("Creating clip...".to_owned());
+        } else {
+            self.notice = Some("Preview mode: clip not dispatched.".to_owned());
         }
     }
 

@@ -1,7 +1,9 @@
 //! Right inspector pane for selected job details or selected media transcript and clips.
 
 use rune::{El, HasPopup, PopupItem, PopupMenu, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, Divider};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, Divider, IconButton, IconButtonVariant, TextInput,
+};
 use spool_protocol::{ClipRecord, JobRecord, JobState, MediaRecord, TranscriptRecord};
 
 use crate::state::{AppState, Section, is_active_job};
@@ -30,7 +32,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             if let Some(media) = state.selected_media() {
                 let transcript = state.transcripts.get(&media.id);
                 let clips = state.clips.get(&media.id).map(Vec::as_slice).unwrap_or(&[]);
-                media_inspector(media, transcript, clips, p)
+                media_inspector(state, media, transcript, clips, p)
             } else {
                 empty_inspector("Select a media item to view its transcript and clips.", p)
             }
@@ -200,6 +202,7 @@ fn job_inspector(
 }
 
 fn media_inspector(
+    state: &AppState,
     media: &MediaRecord,
     transcript: Option<&TranscriptRecord>,
     clips: &[ClipRecord],
@@ -260,77 +263,133 @@ fn media_inspector(
         )
         .child(Divider::horizontal().build(p.k));
 
-    if !clips.is_empty() {
-        let mut clips_box = col()
-            .w_full()
-            .gap(METRICS.gap_xs)
-            .child(text("Clips").font(p.card_title()).color(p.text()));
-        for clip in clips {
-            let range_label = format!(
-                "{} – {}",
-                format_duration(clip.start_seconds),
-                format_duration(clip.end_seconds)
-            );
-            let clip_path = clip.file_path.clone();
-            let clip_path_menu = clip.file_path.clone();
-            let clip_name = std::path::Path::new(&clip.file_path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&clip.file_path);
-            clips_box = clips_box.child(
-                row()
-                    .key(format!("inspector-clip-{}", clip.id))
-                    .w_full()
-                    .padding(METRICS.pad_sm)
-                    .radius(p.k.radius.sm)
-                    .fill(p.bg_subtle())
-                    .hover_fill(p.bg_elevated())
-                    .border(METRICS.border_w, p.border())
-                    .items_center()
-                    .gap(METRICS.gap_sm)
-                    .has_popup(HasPopup::Menu)
-                    .on_press(move |s: &mut AppState, _tx: &mut Tx| {
-                        s.open_path(clip_path.clone());
-                    })
-                    .on_secondary_press(move |_s: &mut AppState, at, tx: &mut Tx| {
-                        let menu = PopupMenu::new()
-                            .item(PopupItem::new("open", "Open"))
-                            .item(PopupItem::new("reveal", REVEAL_LABEL))
-                            .item(PopupItem::new("copy-path", "Copy Path"));
-                        let path_pick = clip_path_menu.clone();
-                        tx.popup_menu(menu, at, move |st: &mut AppState, picked, tx: &mut Tx| {
-                            match picked {
-                                Some("open") => st.open_path(path_pick.clone()),
-                                Some("reveal") => st.reveal_path(path_pick.clone()),
-                                Some("copy-path") => {
-                                    tx.copy(&path_pick);
-                                    st.notice = Some("Path copied to clipboard.".to_owned());
-                                }
-                                _ => {}
-                            }
-                        });
-                    })
-                    .child(pill(&range_label, p.bg_base(), p.text(), p))
-                    .child(
-                        text(clip_name)
-                            .font(p.k.ty.small)
-                            .color(p.muted())
-                            .max_lines(1)
-                            .elide_head()
-                            .grow(1.0)
-                            .min_w(0.0),
-                    ),
-            );
-        }
-        content = content
-            .child(clips_box)
-            .child(Divider::horizontal().build(p.k));
-    }
-
-    let mut tr_box = col()
+    let mut clips_box = col()
         .w_full()
         .gap(METRICS.gap_xs)
-        .child(text("Transcript").font(p.card_title()).color(p.text()));
+        .child(text("Clips").font(p.card_title()).color(p.text()));
+    for clip in clips {
+        let range_label = format!(
+            "{} – {}",
+            format_duration(clip.start_seconds),
+            format_duration(clip.end_seconds)
+        );
+        let clip_path = clip.file_path.clone();
+        let clip_path_menu = clip.file_path.clone();
+        let clip_name = std::path::Path::new(&clip.file_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&clip.file_path);
+        clips_box = clips_box.child(
+            row()
+                .key(format!("inspector-clip-{}", clip.id))
+                .w_full()
+                .padding(METRICS.pad_sm)
+                .radius(p.k.radius.sm)
+                .fill(p.bg_subtle())
+                .hover_fill(p.bg_elevated())
+                .border(METRICS.border_w, p.border())
+                .items_center()
+                .gap(METRICS.gap_sm)
+                .has_popup(HasPopup::Menu)
+                .on_press(move |s: &mut AppState, _tx: &mut Tx| {
+                    s.open_path(clip_path.clone());
+                })
+                .on_secondary_press(move |_s: &mut AppState, at, tx: &mut Tx| {
+                    let menu = PopupMenu::new()
+                        .item(PopupItem::new("open", "Open"))
+                        .item(PopupItem::new("reveal", REVEAL_LABEL))
+                        .item(PopupItem::new("copy-path", "Copy Path"));
+                    let path_pick = clip_path_menu.clone();
+                    tx.popup_menu(menu, at, move |st: &mut AppState, picked, tx: &mut Tx| {
+                        match picked {
+                            Some("open") => st.open_path(path_pick.clone()),
+                            Some("reveal") => st.reveal_path(path_pick.clone()),
+                            Some("copy-path") => {
+                                tx.copy(&path_pick);
+                                st.notice = Some("Path copied to clipboard.".to_owned());
+                            }
+                            _ => {}
+                        }
+                    });
+                })
+                .child(pill(&range_label, p.bg_base(), p.text(), p))
+                .child(
+                    text(clip_name)
+                        .font(p.k.ty.small)
+                        .color(p.muted())
+                        .max_lines(1)
+                        .elide_head()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        );
+    }
+    clips_box = clips_box.child(
+        row()
+            .w_full()
+            .items_center()
+            .gap(METRICS.gap_xs)
+            .child(
+                TextInput::new(&state.clip_from_input)
+                    .label("Clip start")
+                    .placeholder("0:10")
+                    .width(Some(METRICS.clip_input_w))
+                    .on_edit(|s: &mut AppState| &mut s.clip_from_input)
+                    .build(p.k)
+                    .key("inspector-clip-from"),
+            )
+            .child(
+                TextInput::new(&state.clip_to_input)
+                    .label("Clip end")
+                    .placeholder("0:45")
+                    .width(Some(METRICS.clip_input_w))
+                    .on_edit(|s: &mut AppState| &mut s.clip_to_input)
+                    .build(p.k)
+                    .key("inspector-clip-to"),
+            )
+            .child(
+                Button::new("Cut")
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(AppState::submit_clip_selected)
+                    .build(p.k)
+                    .key("inspector-clip-cut"),
+            ),
+    );
+    content = content
+        .child(clips_box)
+        .child(Divider::horizontal().build(p.k));
+
+    let mut tr_header = row().w_full().items_center().gap(METRICS.gap_xs).child(
+        text("Transcript")
+            .font(p.card_title())
+            .color(p.text())
+            .grow(1.0),
+    );
+    if let Some(tr) = transcript {
+        let tr_text = tr.plain_text.clone();
+        tr_header = tr_header
+            .child(
+                Button::new("Copy")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        tx.copy(&tr_text);
+                        s.notice = Some("Transcript copied to clipboard.".to_owned());
+                    })
+                    .build(p.k)
+                    .key("inspector-copy-transcript"),
+            )
+            .child(
+                IconButton::new(&icons::REFRESH)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .help("Refresh Transcript")
+                    .on_press(AppState::fetch_selected_transcript)
+                    .build(p.k)
+                    .key("inspector-refresh-transcript"),
+            );
+    }
+
+    let mut tr_box = col().w_full().gap(METRICS.gap_xs).child(tr_header);
     if let Some(tr) = transcript {
         for seg in &tr.segments {
             tr_box = tr_box.child(
@@ -355,11 +414,19 @@ fn media_inspector(
             );
         }
     } else {
-        tr_box = tr_box.child(
-            text("No transcript cached for this item.")
-                .font(p.k.ty.small)
-                .color(p.muted()),
-        );
+        tr_box = tr_box
+            .child(
+                text("No transcript cached for this item.")
+                    .font(p.k.ty.small)
+                    .color(p.muted()),
+            )
+            .child(
+                Button::new("Fetch Transcript")
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(AppState::fetch_selected_transcript)
+                    .build(p.k)
+                    .key("inspector-fetch-transcript"),
+            );
     }
 
     content.child(tr_box)

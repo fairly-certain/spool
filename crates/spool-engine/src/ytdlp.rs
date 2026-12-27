@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 use spool_protocol::{
-    Chapter, FormatDescriptor, JobId, JobState, MediaProbe, OutputFormat, PlaylistEntry, Preset,
-    ProgressEvent, ToolKind, VideoQuality,
+    BrowserCookies, Chapter, FormatDescriptor, JobId, JobState, MediaProbe, OutputFormat,
+    PlaylistEntry, Preset, ProgressEvent, ToolKind, VideoQuality,
 };
 use url::Url;
 
@@ -54,6 +54,21 @@ pub fn with_proxy_arg(mut args: Vec<String>, proxy: Option<&str>) -> Vec<String>
         .unwrap_or(args.len());
     args.insert(insert_at, "--proxy".to_owned());
     args.insert(insert_at + 1, proxy.to_owned());
+    args
+}
+
+/// Inserts `--cookies-from-browser <browser>` before the `--` separator when enabled.
+#[must_use]
+pub fn with_cookies_from_browser(mut args: Vec<String>, cookies: BrowserCookies) -> Vec<String> {
+    let Some(browser) = cookies.ytdlp_arg() else {
+        return args;
+    };
+    let insert_at = args
+        .iter()
+        .rposition(|arg| arg == "--")
+        .unwrap_or(args.len());
+    args.insert(insert_at, "--cookies-from-browser".to_owned());
+    args.insert(insert_at + 1, browser.to_owned());
     args
 }
 
@@ -562,9 +577,21 @@ pub fn probe_url_routed(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Result<MediaProbe, EngineError> {
+    probe_url_with_options(yt_dlp, url, proxy, BrowserCookies::None, timeout, cancel)
+}
+
+/// Runs `yt-dlp --dump-json` for `url` with optional `--proxy` and `--cookies-from-browser` options.
+pub fn probe_url_with_options(
+    yt_dlp: &Path,
+    url: &Url,
+    proxy: Option<&str>,
+    cookies: BrowserCookies,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<MediaProbe, EngineError> {
     let spec = CommandSpec {
         program: yt_dlp.to_path_buf(),
-        args: with_proxy_arg(build_probe_args(url), proxy),
+        args: with_cookies_from_browser(with_proxy_arg(build_probe_args(url), proxy), cookies),
         cwd: None,
         timeout,
         max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
@@ -756,12 +783,14 @@ pub fn grab_url_full<F>(
     proxy: Option<&str>,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<GrabResult, EngineError>
 where
     F: FnMut(ProgressEvent),
 {
-    let mut args = build_grab_args_full(
+    grab_url_with_cookies(
+        yt_dlp,
+        job_id,
         url,
         preset,
         quality,
@@ -771,6 +800,52 @@ where
         js_runtime,
         ffmpeg_path,
         proxy,
+        BrowserCookies::None,
+        timeout,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Runs `yt-dlp` to download `url` with explicit quality, output format, JS runtime,
+/// `ffmpeg` location, optional `--proxy` route, and optional `--cookies-from-browser`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit inputs keep the runner stateless and easy to test without a builder"
+)]
+pub fn grab_url_with_cookies<F>(
+    yt_dlp: &Path,
+    job_id: JobId,
+    url: &Url,
+    preset: Preset,
+    quality: Option<VideoQuality>,
+    output_format: Option<OutputFormat>,
+    output_dir: &Path,
+    clip: Option<(u64, u64)>,
+    js_runtime: Option<(ToolKind, &Path)>,
+    ffmpeg_path: Option<&Path>,
+    proxy: Option<&str>,
+    cookies: BrowserCookies,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    mut on_progress: F,
+) -> Result<GrabResult, EngineError>
+where
+    F: FnMut(ProgressEvent),
+{
+    let mut args = with_cookies_from_browser(
+        build_grab_args_full(
+            url,
+            preset,
+            quality,
+            output_format,
+            output_dir,
+            clip,
+            js_runtime,
+            ffmpeg_path,
+            proxy,
+        ),
+        cookies,
     );
     let insert_at = args.len().saturating_sub(2);
     args.insert(insert_at, "--no-simulate".to_owned());
@@ -835,10 +910,35 @@ pub fn fetch_subtitles_with_js_runtime(
     js_runtime: Option<(ToolKind, &Path)>,
     cancel: Option<&AtomicBool>,
 ) -> Result<FetchedSubtitles, EngineError> {
+    fetch_subtitles_with_cookies(
+        yt_dlp_path,
+        url,
+        language,
+        work_dir,
+        js_runtime,
+        BrowserCookies::None,
+        cancel,
+    )
+}
+
+/// Runs `yt-dlp` to download subtitles for `url` using an explicit JS runtime and optional
+/// `--cookies-from-browser`.
+pub fn fetch_subtitles_with_cookies(
+    yt_dlp_path: &Path,
+    url: &Url,
+    language: &str,
+    work_dir: &Path,
+    js_runtime: Option<(ToolKind, &Path)>,
+    cookies: BrowserCookies,
+    cancel: Option<&AtomicBool>,
+) -> Result<FetchedSubtitles, EngineError> {
     let output_template = work_dir.join("%(id)s.%(ext)s");
     let spec = CommandSpec {
         program: yt_dlp_path.to_path_buf(),
-        args: build_subtitle_args_with_js_runtime(url, language, &output_template, js_runtime),
+        args: with_cookies_from_browser(
+            build_subtitle_args_with_js_runtime(url, language, &output_template, js_runtime),
+            cookies,
+        ),
         cwd: None,
         timeout: SUBTITLE_TIMEOUT,
         max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
@@ -1256,6 +1356,23 @@ spool-progress:finished|1024|1024|NA|NA|NA
         assert_eq!(routed[len - 3], "socks5h://127.0.0.1:1080");
         assert_eq!(routed[len - 2], "--");
         assert_eq!(routed[len - 1], url.as_str());
+    }
+
+    #[test]
+    fn with_cookies_from_browser_inserts_before_double_dash() {
+        let url = Url::parse("https://example.com/watch?v=1").unwrap();
+        let base = build_probe_args(&url);
+        assert_eq!(
+            with_cookies_from_browser(base.clone(), BrowserCookies::None),
+            base
+        );
+
+        let with_cookies = with_cookies_from_browser(base, BrowserCookies::Brave);
+        let len = with_cookies.len();
+        assert_eq!(with_cookies[len - 4], "--cookies-from-browser");
+        assert_eq!(with_cookies[len - 3], "brave");
+        assert_eq!(with_cookies[len - 2], "--");
+        assert_eq!(with_cookies[len - 1], url.as_str());
     }
 
     #[test]

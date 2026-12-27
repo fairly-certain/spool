@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use spool_protocol::{
-    JobId, JobState, MediaId, OutputFormat, Preset, SubscriptionId, VideoQuality,
+    BrowserCookies, JobId, JobState, MediaId, OutputFormat, Preset, SubscriptionId, VideoQuality,
 };
 use uuid::Uuid;
 
@@ -207,10 +207,22 @@ fn handle_tools_call(ops: &mut SpoolOps, id: Value, params: &Value) -> Value {
     }
 }
 
+fn parse_cookies_arg(args: &Value) -> Result<BrowserCookies, String> {
+    match opt_str(args, "cookies_from_browser") {
+        Some(raw) => BrowserCookies::parse(raw).ok_or_else(|| {
+            format!(
+                "invalid cookies_from_browser '{raw}' (expected none, brave, chrome, firefox, safari, or edge)"
+            )
+        }),
+        None => Ok(BrowserCookies::None),
+    }
+}
+
 fn call_probe(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
     let url = req_str(args, "url")?;
     let route = opt_str(args, "route");
-    let probe = ops.probe(url, route).map_err(|e| e.to_string())?;
+    let cookies = parse_cookies_arg(args)?;
+    let probe = ops.probe(url, route, cookies).map_err(|e| e.to_string())?;
     serde_json::to_value(probe).map_err(|e| e.to_string())
 }
 
@@ -241,6 +253,7 @@ fn call_grab(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
     };
     let output_dir = opt_str(args, "output_dir").map(Path::new);
     let route = opt_str(args, "route");
+    let cookies = parse_cookies_arg(args)?;
     let outcome = ops
         .grab(GrabRequest {
             url,
@@ -250,6 +263,7 @@ fn call_grab(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
             clip,
             output_dir,
             route,
+            cookies,
         })
         .map_err(|e| e.to_string())?;
     serde_json::to_value(outcome).map_err(|e| e.to_string())
@@ -272,8 +286,9 @@ fn call_transcript(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
             return Err("both range_from and range_to must be provided together".to_owned());
         }
     };
+    let cookies = parse_cookies_arg(args)?;
     let outcome = ops
-        .transcript(target, language, format, max_chars, range)
+        .transcript(target, language, format, max_chars, range, cookies)
         .map_err(|e| e.to_string())?;
     serde_json::to_value(outcome).map_err(|e| e.to_string())
 }
@@ -544,7 +559,12 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "url": { "type": "string", "description": "HTTP(S) media URL to probe." }
+                    "url": { "type": "string", "description": "HTTP(S) media URL to probe." },
+                    "cookies_from_browser": {
+                        "type": "string",
+                        "enum": ["none", "brave", "chrome", "firefox", "safari", "edge"],
+                        "description": "Optional browser to read cookies from for authenticated media."
+                    }
                 },
                 "required": ["url"],
                 "additionalProperties": false
@@ -574,7 +594,12 @@ fn tool_definitions() -> Value {
                     },
                     "clip_from": { "type": "string", "description": "Optional start timestamp (SS, MM:SS, or HH:MM:SS)." },
                     "clip_to": { "type": "string", "description": "Optional end timestamp (SS, MM:SS, or HH:MM:SS)." },
-                    "output_dir": { "type": "string", "description": "Optional output directory override." }
+                    "output_dir": { "type": "string", "description": "Optional output directory override." },
+                    "cookies_from_browser": {
+                        "type": "string",
+                        "enum": ["none", "brave", "chrome", "firefox", "safari", "edge"],
+                        "description": "Optional browser to read cookies from for authenticated media."
+                    }
                 },
                 "required": ["url"],
                 "additionalProperties": false
@@ -595,7 +620,12 @@ fn tool_definitions() -> Value {
                     },
                     "max_chars": { "type": "integer", "minimum": 1, "description": "Optional maximum character budget." },
                     "range_from": { "type": "string", "description": "Optional range start timestamp." },
-                    "range_to": { "type": "string", "description": "Optional range end timestamp." }
+                    "range_to": { "type": "string", "description": "Optional range end timestamp." },
+                    "cookies_from_browser": {
+                        "type": "string",
+                        "enum": ["none", "brave", "chrome", "firefox", "safari", "edge"],
+                        "description": "Optional browser to read cookies from for authenticated media."
+                    }
                 },
                 "required": ["target"],
                 "additionalProperties": false

@@ -258,7 +258,8 @@ fn media_row(
                 .item(PopupItem::new("open", "Open"))
                 .item(PopupItem::new("reveal", REVEAL_LABEL))
                 .item(PopupItem::new("copy-path", "Copy Path"))
-                .item(PopupItem::new("inspector", "Open Transcript / Inspector"));
+                .item(PopupItem::new("inspector", "Open Transcript / Inspector"))
+                .item(PopupItem::new("fetch-transcript", "Fetch Transcript"));
             if transcript_text.is_some() {
                 menu = menu.item(PopupItem::new("copy-transcript", "Copy Transcript"));
             }
@@ -279,6 +280,7 @@ fn media_row(
                         st.notice = Some("Path copied to clipboard.".to_owned());
                     }
                     Some("inspector") => st.open_inspector_for_media(media_id),
+                    Some("fetch-transcript") => st.fetch_transcript_for(media_id),
                     Some("copy-transcript") => {
                         if let Some(tr) = &tr_pick {
                             tx.copy(tr);
