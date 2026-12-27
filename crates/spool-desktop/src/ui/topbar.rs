@@ -9,7 +9,7 @@ use crate::theme::{METRICS, Paint};
 const QUALITY_LABELS: &[&str] = &["Best", "4K", "1080p", "720p", "480p", "Audio"];
 const FORMAT_LABELS: &[&str] = &["Auto", "MP4", "MKV", "WebM", "MP3", "M4A", "WAV", "FLAC"];
 
-pub(crate) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
+pub(super) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
     let quality_select = Select::new("topbar-quality-select", QUALITY_LABELS)
         .appearance(SelectAppearance::Field)
         .placement(Placement::BottomEnd)

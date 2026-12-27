@@ -32,8 +32,8 @@ use spool_store::{SpoolStore, StoreError};
 
 use crate::theme::METRICS;
 
-const DEFAULT_GRAB_TIMEOUT: Duration = Duration::from_secs(60 * 30);
-const DEFAULT_CLIP_TIMEOUT: Duration = Duration::from_secs(60 * 10);
+const DEFAULT_GRAB_TIMEOUT: Duration = Duration::from_mins(30);
+const DEFAULT_CLIP_TIMEOUT: Duration = Duration::from_mins(10);
 const DEFAULT_SUBSCRIPTION_POLL_LIMIT: usize = 25;
 const MAX_LIST_ROWS: usize = 200;
 const MAX_CONCURRENT_DOWNLOADS: usize = 3;
@@ -56,6 +56,7 @@ pub(crate) const SETTING_APPEARANCE: &str = "ui.appearance";
 type CancelMap = Arc<std::sync::Mutex<HashMap<JobId, Arc<AtomicBool>>>>;
 type StopModeMap = Arc<std::sync::Mutex<HashMap<JobId, Arc<AtomicU8>>>>;
 type SharedWaker = Arc<std::sync::Mutex<Option<Waker>>>;
+type SharedYtDlpPath = Arc<RwLock<Option<PathBuf>>>;
 type SharedFfmpegPath = Arc<std::sync::Mutex<Option<PathBuf>>>;
 type SharedJsRuntime = Arc<RwLock<Option<(ToolKind, PathBuf)>>>;
 
@@ -83,8 +84,9 @@ impl ThumbCache {
         jobs: &[JobRecord],
         media: &[MediaRecord],
         image_cache: &ImageCache,
+        recheck_existing: bool,
     ) -> Arc<HashMap<String, Image>> {
-        let mut active_paths: HashSet<String> = HashSet::new();
+        let mut active_paths: HashSet<&str> = HashSet::new();
         let mut dirty = false;
 
         for path in jobs
@@ -92,7 +94,10 @@ impl ThumbCache {
             .filter_map(|j| j.thumbnail_path.as_deref())
             .chain(media.iter().filter_map(|m| m.thumbnail_path.as_deref()))
         {
-            if !active_paths.insert(path.to_owned()) {
+            if !active_paths.insert(path) {
+                continue;
+            }
+            if !recheck_existing && self.entries.contains_key(path) {
                 continue;
             }
             let stamp = std::fs::metadata(path)
@@ -134,7 +139,7 @@ impl ThumbCache {
 
         let before_len = self.entries.len();
         self.entries.retain(|path, entry| {
-            let keep = active_paths.contains(path);
+            let keep = active_paths.contains(path.as_str());
             if !keep && entry.image.is_some() {
                 dirty = true;
             }
@@ -278,6 +283,7 @@ pub(crate) struct StoreSnapshot {
 #[derive(Debug)]
 pub(crate) enum BackendCommand {
     ReloadAll,
+    ReloadInternal,
     LoadMediaDetails(MediaId),
     MediaUpdated(MediaId),
     CopyTranscript(MediaId),
@@ -333,7 +339,9 @@ pub(crate) enum BackendCommand {
 pub(crate) enum BackendEvent {
     SettingsLoaded(PersistedSettings),
     Loaded(StoreSnapshot),
+    JobsUpdated(Vec<JobRecord>),
     JobUpdated(JobRecord),
+    SubscriptionsUpdated(Vec<SubscriptionRecord>),
     MediaDetailsLoaded {
         media_id: MediaId,
         transcript: Option<TranscriptRecord>,
@@ -393,7 +401,7 @@ struct ActiveJobGuard<'a> {
 }
 
 impl ActiveJobGuard<'_> {
-    fn set(&mut self, job_id: JobId) {
+    const fn set(&mut self, job_id: JobId) {
         self.job_id = Some(job_id);
     }
 }
@@ -430,6 +438,24 @@ impl std::fmt::Debug for BackendHandle {
 }
 
 impl BackendHandle {
+    #[cfg(test)]
+    pub(crate) fn mock() -> (Self, Receiver<BackendCommand>, Sender<BackendEvent>) {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let handle = Self {
+            tx: cmd_tx,
+            rx: evt_rx,
+            cancel_flags: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            stop_modes: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            waker: Arc::new(std::sync::Mutex::new(None)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            socket_path: PathBuf::new(),
+            worker: None,
+            socket_worker: None,
+        };
+        (handle, cmd_rx, evt_tx)
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "home(desktop-backend): BackendHandle owns and joins coordinator, download pool, and socket threads on Drop"
@@ -443,6 +469,7 @@ impl BackendHandle {
         let cancel_flags: CancelMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let stop_modes: StopModeMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let waker: SharedWaker = Arc::new(std::sync::Mutex::new(None));
+        let yt_dlp_cache: SharedYtDlpPath = Arc::new(RwLock::new(None));
         let ffmpeg_cache: SharedFfmpegPath = Arc::new(std::sync::Mutex::new(None));
         let js_runtime_cache: SharedJsRuntime = Arc::new(RwLock::new(None));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -456,6 +483,7 @@ impl BackendHandle {
             let dl_cancels = Arc::clone(&cancel_flags);
             let dl_stop_modes = Arc::clone(&stop_modes);
             let dl_waker = Arc::clone(&waker);
+            let dl_yt_dlp = Arc::clone(&yt_dlp_cache);
             let dl_ffmpeg = Arc::clone(&ffmpeg_cache);
             let dl_js = Arc::clone(&js_runtime_cache);
             let dl_shutdown = Arc::clone(&shutdown);
@@ -463,16 +491,17 @@ impl BackendHandle {
                 .name(format!("spool-dl-{idx}"))
                 .spawn(move || {
                     run_download_worker(
-                        dl_paths,
-                        dl_rx,
-                        dl_coord_tx,
-                        dl_evt,
-                        dl_cancels,
-                        dl_stop_modes,
-                        dl_waker,
-                        dl_ffmpeg,
-                        dl_js,
-                        dl_shutdown,
+                        &dl_paths,
+                        &dl_rx,
+                        &dl_coord_tx,
+                        &dl_evt,
+                        &dl_cancels,
+                        &dl_stop_modes,
+                        &dl_waker,
+                        &dl_yt_dlp,
+                        &dl_ffmpeg,
+                        &dl_js,
+                        &dl_shutdown,
                     );
                 }) {
                 Ok(handle) => dl_workers.push(handle),
@@ -488,23 +517,25 @@ impl BackendHandle {
         let worker_cancels = Arc::clone(&cancel_flags);
         let worker_stop_modes = Arc::clone(&stop_modes);
         let worker_waker = Arc::clone(&waker);
+        let worker_yt_dlp = Arc::clone(&yt_dlp_cache);
         let worker_ffmpeg = Arc::clone(&ffmpeg_cache);
         let worker_js = Arc::clone(&js_runtime_cache);
         let worker_shutdown = Arc::clone(&shutdown);
         let worker = std::thread::spawn(move || {
             run_worker(
-                worker_paths,
-                cmd_rx,
-                worker_cmd_tx,
+                &worker_paths,
+                &cmd_rx,
+                &worker_cmd_tx,
                 dl_tx,
                 dl_workers,
-                worker_evt,
-                worker_cancels,
-                worker_stop_modes,
-                worker_waker,
-                worker_ffmpeg,
-                worker_js,
-                worker_shutdown,
+                &worker_evt,
+                &worker_cancels,
+                &worker_stop_modes,
+                &worker_waker,
+                &worker_yt_dlp,
+                &worker_ffmpeg,
+                &worker_js,
+                &worker_shutdown,
             );
         });
 
@@ -558,7 +589,9 @@ impl Drop for BackendHandle {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
         drop(self.tx.send(BackendCommand::Shutdown));
-        wake_notify_socket(&self.socket_path);
+        if self.socket_worker.is_some() {
+            wake_notify_socket(&self.socket_path);
+        }
         if let Some(handle) = self.worker.take()
             && handle.join().is_err()
         {
@@ -646,11 +679,20 @@ fn check_queued_work_stopped(
 }
 
 fn update_tool_caches(
+    yt_dlp_cache: &SharedYtDlpPath,
     ffmpeg_cache: &SharedFfmpegPath,
     js_runtime_cache: &SharedJsRuntime,
     doctor: &ToolDoctor,
     tools: &[ToolStatus],
 ) {
+    let yt_dlp_path = tools
+        .iter()
+        .find(|t| t.tool == ToolKind::YtDlp && t.available)
+        .and_then(|t| t.path.as_deref())
+        .map(PathBuf::from);
+    if let Ok(mut guard) = yt_dlp_cache.write() {
+        *guard = yt_dlp_path;
+    }
     let path = tools
         .iter()
         .find(|t| t.tool == ToolKind::Ffmpeg && t.available)
@@ -672,6 +714,21 @@ fn update_tool_caches(
     if let Ok(mut guard) = js_runtime_cache.write() {
         *guard = js_runtime;
     }
+}
+
+fn get_or_resolve_yt_dlp(yt_dlp_cache: &SharedYtDlpPath, doctor: &ToolDoctor) -> Option<PathBuf> {
+    if let Ok(guard) = yt_dlp_cache.read()
+        && let Some(cached) = guard.as_ref()
+    {
+        return Some(cached.clone());
+    }
+    let resolved = doctor.resolve_binary(ToolKind::YtDlp);
+    if let Some(ref path) = resolved
+        && let Ok(mut guard) = yt_dlp_cache.write()
+    {
+        *guard = Some(path.clone());
+    }
+    resolved
 }
 
 fn get_or_resolve_js_runtime(
@@ -722,23 +779,24 @@ fn spawn_bg_thread(
     reason = "download worker receives store paths, shared queue, cancel maps, waker, cached tool paths, and shutdown flag"
 )]
 fn run_download_worker(
-    paths: SpoolPaths,
-    dl_rx: Arc<std::sync::Mutex<Receiver<WorkerWork>>>,
-    coord_tx: Sender<BackendCommand>,
-    evt_tx: Sender<BackendEvent>,
-    cancel_flags: CancelMap,
-    stop_modes: StopModeMap,
-    waker: SharedWaker,
-    ffmpeg_cache: SharedFfmpegPath,
-    js_runtime_cache: SharedJsRuntime,
-    shutdown: Arc<AtomicBool>,
+    paths: &SpoolPaths,
+    dl_rx: &Arc<std::sync::Mutex<Receiver<WorkerWork>>>,
+    coord_tx: &Sender<BackendCommand>,
+    evt_tx: &Sender<BackendEvent>,
+    cancel_flags: &CancelMap,
+    stop_modes: &StopModeMap,
+    waker: &SharedWaker,
+    yt_dlp_cache: &SharedYtDlpPath,
+    ffmpeg_cache: &SharedFfmpegPath,
+    js_runtime_cache: &SharedJsRuntime,
+    shutdown: &Arc<AtomicBool>,
 ) {
     let store = match SpoolStore::open(&paths.db_path) {
         Ok(store) => store,
         Err(err) => {
             emit(
-                &evt_tx,
-                &waker,
+                evt_tx,
+                waker,
                 BackendEvent::Error(format!("Download worker failed to open database: {err}")),
             );
             return;
@@ -767,15 +825,16 @@ fn run_download_worker(
                 handle_fetch_transcript(
                     &store,
                     &doctor,
-                    &paths,
+                    paths,
                     media_id,
                     &language,
                     cookies,
-                    &coord_tx,
-                    &evt_tx,
-                    &waker,
-                    &js_runtime_cache,
-                    &shutdown,
+                    coord_tx,
+                    evt_tx,
+                    waker,
+                    yt_dlp_cache,
+                    js_runtime_cache,
+                    shutdown,
                 );
                 continue;
             }
@@ -783,39 +842,38 @@ fn run_download_worker(
                 handle_create_clip(
                     &store,
                     &doctor,
-                    &paths,
+                    paths,
                     media_id,
                     &from,
                     &to,
-                    &coord_tx,
-                    &evt_tx,
-                    &waker,
-                    &ffmpeg_cache,
-                    &shutdown,
+                    coord_tx,
+                    evt_tx,
+                    waker,
+                    ffmpeg_cache,
+                    shutdown,
                 );
                 continue;
             }
         };
 
-        if let Some(mode) =
-            check_queued_work_stopped(&store, work.job_id, &cancel_flags, &stop_modes)
+        if let Some(mode) = check_queued_work_stopped(&store, work.job_id, cancel_flags, stop_modes)
         {
-            cleanup_cancel_state(&cancel_flags, &stop_modes, work.job_id);
+            cleanup_cancel_state(cancel_flags, stop_modes, work.job_id);
             if mode == STOP_PAUSE {
                 match transition_job_logged(&store, work.job_id, JobState::Paused, None, None, None)
                 {
                     Ok(job) => {
-                        emit(&evt_tx, &waker, BackendEvent::JobUpdated(job));
+                        emit(evt_tx, waker, BackendEvent::JobUpdated(job));
                         emit(
-                            &evt_tx,
-                            &waker,
+                            evt_tx,
+                            waker,
                             BackendEvent::Notice(
                                 "Download paused. Click Resume to continue.".to_owned(),
                             ),
                         );
                     }
                     Err(err) => {
-                        report_store_err(&evt_tx, &waker, "Failed to pause queued job", &err);
+                        report_store_err(evt_tx, waker, "Failed to pause queued job", &err);
                     }
                 }
             }
@@ -825,8 +883,8 @@ fn run_download_worker(
         handle_grab(
             &store,
             &doctor,
-            &paths,
-            GrabRequest {
+            paths,
+            &GrabRequest {
                 existing_job_id: Some(work.job_id),
                 raw_url: &work.url,
                 preset: work.preset,
@@ -834,14 +892,15 @@ fn run_download_worker(
                 output_format: work.output_format,
                 cookies: work.cookies,
             },
-            &coord_tx,
-            &evt_tx,
-            &waker,
-            &cancel_flags,
-            &stop_modes,
-            &ffmpeg_cache,
-            &js_runtime_cache,
-            &shutdown,
+            coord_tx,
+            evt_tx,
+            waker,
+            cancel_flags,
+            stop_modes,
+            yt_dlp_cache,
+            ffmpeg_cache,
+            js_runtime_cache,
+            shutdown,
         );
     }
 }
@@ -871,10 +930,15 @@ fn load_persisted_settings(store: &SpoolStore) -> PersistedSettings {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "tool status persistence passes store, doctor, tool list, shared caches, event channel, and waker"
+)]
 fn record_tool_statuses(
     store: &SpoolStore,
     doctor: &ToolDoctor,
     tools: &[ToolStatus],
+    yt_dlp_cache: &SharedYtDlpPath,
     ffmpeg_cache: &SharedFfmpegPath,
     js_runtime_cache: &SharedJsRuntime,
     evt_tx: &Sender<BackendEvent>,
@@ -883,7 +947,7 @@ fn record_tool_statuses(
     if let Err(err) = store.record_tool_statuses(tools) {
         eprintln!("spool-desktop: failed to persist tool statuses: {err}");
     }
-    update_tool_caches(ffmpeg_cache, js_runtime_cache, doctor, tools);
+    update_tool_caches(yt_dlp_cache, ffmpeg_cache, js_runtime_cache, doctor, tools);
     emit(evt_tx, waker, BackendEvent::ToolsUpdated(tools.to_vec()));
 }
 
@@ -892,14 +956,29 @@ fn emit_snapshot(
     image_cache: &ImageCache,
     thumb_cache: &mut ThumbCache,
     next_seq: &mut u64,
+    recheck_existing: bool,
     evt_tx: &Sender<BackendEvent>,
     waker: &SharedWaker,
 ) {
     let seq = *next_seq;
     *next_seq = next_seq.saturating_add(1);
-    match load_snapshot(store, seq, image_cache, thumb_cache) {
+    match load_snapshot(store, seq, image_cache, thumb_cache, recheck_existing) {
         Ok(snapshot) => emit(evt_tx, waker, BackendEvent::Loaded(snapshot)),
         Err(err) => report_store_err(evt_tx, waker, "Failed to load library", &err),
+    }
+}
+
+fn emit_jobs(store: &SpoolStore, evt_tx: &Sender<BackendEvent>, waker: &SharedWaker) {
+    match store.list_jobs(None, MAX_LIST_ROWS) {
+        Ok(jobs) => emit(evt_tx, waker, BackendEvent::JobsUpdated(jobs)),
+        Err(err) => report_store_err(evt_tx, waker, "Failed to load jobs", &err),
+    }
+}
+
+fn emit_subscriptions(store: &SpoolStore, evt_tx: &Sender<BackendEvent>, waker: &SharedWaker) {
+    match store.list_subscriptions() {
+        Ok(subs) => emit(evt_tx, waker, BackendEvent::SubscriptionsUpdated(subs)),
+        Err(err) => report_store_err(evt_tx, waker, "Failed to load subscriptions", &err),
     }
 }
 
@@ -928,31 +1007,32 @@ fn emit_media_details(
     reason = "coordinator owns store, channels, worker handles, cancellation maps, cached tool paths, UI waker, and shutdown flag"
 )]
 fn run_worker(
-    paths: SpoolPaths,
-    cmd_rx: Receiver<BackendCommand>,
-    coord_tx: Sender<BackendCommand>,
+    paths: &SpoolPaths,
+    cmd_rx: &Receiver<BackendCommand>,
+    coord_tx: &Sender<BackendCommand>,
     dl_tx: Sender<WorkerWork>,
     dl_workers: Vec<JoinHandle<()>>,
-    evt_tx: Sender<BackendEvent>,
-    cancel_flags: CancelMap,
-    stop_modes: StopModeMap,
-    waker: SharedWaker,
-    ffmpeg_cache: SharedFfmpegPath,
-    js_runtime_cache: SharedJsRuntime,
-    shutdown: Arc<AtomicBool>,
+    evt_tx: &Sender<BackendEvent>,
+    cancel_flags: &CancelMap,
+    stop_modes: &StopModeMap,
+    waker: &SharedWaker,
+    yt_dlp_cache: &SharedYtDlpPath,
+    ffmpeg_cache: &SharedFfmpegPath,
+    js_runtime_cache: &SharedJsRuntime,
+    shutdown: &Arc<AtomicBool>,
 ) {
     if let Err(err) = ensure_private_dir(&paths.data_dir) {
         emit(
-            &evt_tx,
-            &waker,
+            evt_tx,
+            waker,
             BackendEvent::Error(format!("Failed to create data directory: {err}")),
         );
         return;
     }
     if let Err(err) = std::fs::create_dir_all(&paths.library_dir) {
         emit(
-            &evt_tx,
-            &waker,
+            evt_tx,
+            waker,
             BackendEvent::Error(format!("Failed to create library directory: {err}")),
         );
     }
@@ -961,8 +1041,8 @@ fn run_worker(
         Ok(store) => store,
         Err(err) => {
             emit(
-                &evt_tx,
-                &waker,
+                evt_tx,
+                waker,
                 BackendEvent::Error(format!("Failed to open Spool database: {err}")),
             );
             return;
@@ -975,21 +1055,21 @@ fn run_worker(
         Ok(n) => {
             let noun = if n == 1 { "job" } else { "jobs" };
             emit(
-                &evt_tx,
-                &waker,
+                evt_tx,
+                waker,
                 BackendEvent::Notice(format!("Recovered {n} interrupted {noun}.")),
             );
         }
         Err(err) => {
-            report_store_err(&evt_tx, &waker, "Failed to recover interrupted jobs", &err);
+            report_store_err(evt_tx, waker, "Failed to recover interrupted jobs", &err);
         }
     }
 
     // Load persisted UI settings once at startup so later reloads never overwrite active choices.
     let settings = load_persisted_settings(&store);
-    emit(&evt_tx, &waker, BackendEvent::SettingsLoaded(settings));
+    emit(evt_tx, waker, BackendEvent::SettingsLoaded(settings));
 
-    let img_waker = Arc::clone(&waker);
+    let img_waker = Arc::clone(waker);
     let thumb_limits = ImageLimits::new()
         .with_gpu_only(true)
         .with_first_frame_only(true);
@@ -1018,19 +1098,44 @@ fn run_worker(
         };
 
         match cmd {
-            BackendCommand::ReloadAll => {
-                // Coalesce consecutive queued ReloadAll requests into one snapshot query.
+            BackendCommand::ReloadAll | BackendCommand::ReloadInternal => {
+                // Coalesce consecutive queued reload requests into one snapshot query,
+                // preserving full metadata rechecks if any coalesced command was ReloadAll.
                 let mut should_reload = true;
+                let mut recheck_existing = matches!(cmd, BackendCommand::ReloadAll);
                 while let Ok(next) = cmd_rx.try_recv() {
                     match next {
-                        BackendCommand::ReloadAll => {}
+                        BackendCommand::ReloadAll => {
+                            recheck_existing = true;
+                        }
+                        BackendCommand::ReloadInternal => {}
                         BackendCommand::Shutdown => {
                             pending.push_front(BackendCommand::Shutdown);
                             should_reload = false;
                             break;
                         }
-                        other => {
-                            pending.push_back(other);
+                        BackendCommand::LoadMediaDetails(_)
+                        | BackendCommand::MediaUpdated(_)
+                        | BackendCommand::CopyTranscript(_)
+                        | BackendCommand::SearchTranscripts { .. }
+                        | BackendCommand::SaveSetting { .. }
+                        | BackendCommand::Grab { .. }
+                        | BackendCommand::CancelJob(_)
+                        | BackendCommand::ResumeJob(_)
+                        | BackendCommand::RetryJob(_)
+                        | BackendCommand::DeleteJob(_)
+                        | BackendCommand::ClearJobs(_)
+                        | BackendCommand::DeleteMedia(_)
+                        | BackendCommand::FetchTranscript { .. }
+                        | BackendCommand::CreateClip { .. }
+                        | BackendCommand::AddSubscription { .. }
+                        | BackendCommand::DeleteSubscription(_)
+                        | BackendCommand::PollSubscriptions { .. }
+                        | BackendCommand::OpenPath(_)
+                        | BackendCommand::RevealPath(_)
+                        | BackendCommand::RefreshTools
+                        | BackendCommand::UpdateYtDlp => {
+                            pending.push_back(next);
                             break;
                         }
                     }
@@ -1041,13 +1146,14 @@ fn run_worker(
                         &image_cache,
                         &mut thumb_cache,
                         &mut next_seq,
-                        &evt_tx,
-                        &waker,
+                        recheck_existing,
+                        evt_tx,
+                        waker,
                     );
                 }
             }
             BackendCommand::LoadMediaDetails(media_id) => {
-                emit_media_details(&store, media_id, &evt_tx, &waker);
+                emit_media_details(&store, media_id, evt_tx, waker);
             }
             BackendCommand::MediaUpdated(media_id) => {
                 emit_snapshot(
@@ -1055,28 +1161,29 @@ fn run_worker(
                     &image_cache,
                     &mut thumb_cache,
                     &mut next_seq,
-                    &evt_tx,
-                    &waker,
+                    false,
+                    evt_tx,
+                    waker,
                 );
-                emit_media_details(&store, media_id, &evt_tx, &waker);
+                emit_media_details(&store, media_id, evt_tx, waker);
             }
             BackendCommand::CopyTranscript(media_id) => {
                 match store.get_transcript(media_id, None) {
                     Ok(Some(tr)) => emit(
-                        &evt_tx,
-                        &waker,
+                        evt_tx,
+                        waker,
                         BackendEvent::ClipboardCopy {
                             text: tr.plain_text,
                             notice: "Transcript copied to clipboard.".to_owned(),
                         },
                     ),
                     Ok(None) => emit(
-                        &evt_tx,
-                        &waker,
+                        evt_tx,
+                        waker,
                         BackendEvent::Error("No transcript cached for this item.".to_owned()),
                     ),
                     Err(err) => {
-                        report_store_err(&evt_tx, &waker, "Could not load transcript", &err)
+                        report_store_err(evt_tx, waker, "Could not load transcript", &err);
                     }
                 }
             }
@@ -1099,8 +1206,29 @@ fn run_worker(
                             pending.push_front(BackendCommand::Shutdown);
                             break;
                         }
-                        other => {
-                            pending.push_back(other);
+                        BackendCommand::ReloadAll
+                        | BackendCommand::ReloadInternal
+                        | BackendCommand::LoadMediaDetails(_)
+                        | BackendCommand::MediaUpdated(_)
+                        | BackendCommand::CopyTranscript(_)
+                        | BackendCommand::SaveSetting { .. }
+                        | BackendCommand::Grab { .. }
+                        | BackendCommand::CancelJob(_)
+                        | BackendCommand::ResumeJob(_)
+                        | BackendCommand::RetryJob(_)
+                        | BackendCommand::DeleteJob(_)
+                        | BackendCommand::ClearJobs(_)
+                        | BackendCommand::DeleteMedia(_)
+                        | BackendCommand::FetchTranscript { .. }
+                        | BackendCommand::CreateClip { .. }
+                        | BackendCommand::AddSubscription { .. }
+                        | BackendCommand::DeleteSubscription(_)
+                        | BackendCommand::PollSubscriptions { .. }
+                        | BackendCommand::OpenPath(_)
+                        | BackendCommand::RevealPath(_)
+                        | BackendCommand::RefreshTools
+                        | BackendCommand::UpdateYtDlp => {
+                            pending.push_back(next);
                             break;
                         }
                     }
@@ -1118,8 +1246,8 @@ fn run_worker(
                     }
                 };
                 emit(
-                    &evt_tx,
-                    &waker,
+                    evt_tx,
+                    waker,
                     BackendEvent::TranscriptSearchHits {
                         seq: latest_seq,
                         media_ids,
@@ -1129,8 +1257,8 @@ fn run_worker(
             BackendCommand::SaveSetting { key, value } => {
                 if let Err(err) = store.set_setting(&key, &value, now_ms()) {
                     report_store_err(
-                        &evt_tx,
-                        &waker,
+                        evt_tx,
+                        waker,
                         &format!("Failed to save setting '{key}'"),
                         &err,
                     );
@@ -1146,10 +1274,11 @@ fn run_worker(
                 }
                 let db_path = paths.db_path.clone();
                 let flag = Arc::clone(&tools_refreshing);
-                let ffmpeg = Arc::clone(&ffmpeg_cache);
-                let js_rt = Arc::clone(&js_runtime_cache);
+                let yt_dlp = Arc::clone(yt_dlp_cache);
+                let ffmpeg = Arc::clone(ffmpeg_cache);
+                let js_rt = Arc::clone(js_runtime_cache);
                 let tx = evt_tx.clone();
-                let wk = Arc::clone(&waker);
+                let wk = Arc::clone(waker);
                 match spawn_bg_thread("spool-tools-refresh", move || {
                     let _guard = BusyFlagGuard {
                         flag: &flag,
@@ -1166,6 +1295,7 @@ fn run_worker(
                                 &bg_store,
                                 &doctor,
                                 &report.tools,
+                                &yt_dlp,
                                 &ffmpeg,
                                 &js_rt,
                                 &tx,
@@ -1173,7 +1303,7 @@ fn run_worker(
                             );
                         }
                         Err(err) => {
-                            update_tool_caches(&ffmpeg, &js_rt, &doctor, &report.tools);
+                            update_tool_caches(&yt_dlp, &ffmpeg, &js_rt, &doctor, &report.tools);
                             emit(&tx, &wk, BackendEvent::ToolsUpdated(report.tools));
                             report_store_err(&tx, &wk, "Failed to persist tool statuses", &err);
                         }
@@ -1182,10 +1312,10 @@ fn run_worker(
                     Ok(handle) => bg_threads.push(handle),
                     Err(err) => {
                         tools_refreshing.store(false, Ordering::Release);
-                        emit(&evt_tx, &waker, BackendEvent::ToolsRefreshFinished);
+                        emit(evt_tx, waker, BackendEvent::ToolsRefreshFinished);
                         emit(
-                            &evt_tx,
-                            &waker,
+                            evt_tx,
+                            waker,
                             BackendEvent::Error(format!("Failed to start tool check: {err}")),
                         );
                     }
@@ -1198,8 +1328,8 @@ fn run_worker(
                     .is_err()
                 {
                     emit(
-                        &evt_tx,
-                        &waker,
+                        evt_tx,
+                        waker,
                         BackendEvent::Notice("yt-dlp update is already running.".to_owned()),
                     );
                     continue;
@@ -1207,10 +1337,11 @@ fn run_worker(
                 let db_path = paths.db_path.clone();
                 let flag = Arc::clone(&yt_dlp_updating);
                 let refresh_flag = Arc::clone(&tools_refreshing);
-                let ffmpeg = Arc::clone(&ffmpeg_cache);
-                let js_rt = Arc::clone(&js_runtime_cache);
+                let yt_dlp = Arc::clone(yt_dlp_cache);
+                let ffmpeg = Arc::clone(ffmpeg_cache);
+                let js_rt = Arc::clone(js_runtime_cache);
                 let tx = evt_tx.clone();
-                let wk = Arc::clone(&waker);
+                let wk = Arc::clone(waker);
                 match spawn_bg_thread("spool-ytdlp-update", move || {
                     let _guard = BusyFlagGuard {
                         flag: &flag,
@@ -1242,6 +1373,7 @@ fn run_worker(
                                         &bg_store,
                                         &doctor,
                                         &report.tools,
+                                        &yt_dlp,
                                         &ffmpeg,
                                         &js_rt,
                                         &tx,
@@ -1249,7 +1381,13 @@ fn run_worker(
                                     );
                                 }
                                 Err(err) => {
-                                    update_tool_caches(&ffmpeg, &js_rt, &doctor, &report.tools);
+                                    update_tool_caches(
+                                        &yt_dlp,
+                                        &ffmpeg,
+                                        &js_rt,
+                                        &doctor,
+                                        &report.tools,
+                                    );
                                     emit(&tx, &wk, BackendEvent::ToolsUpdated(report.tools));
                                     report_store_err(
                                         &tx,
@@ -1272,10 +1410,10 @@ fn run_worker(
                     Ok(handle) => bg_threads.push(handle),
                     Err(err) => {
                         yt_dlp_updating.store(false, Ordering::Release);
-                        emit(&evt_tx, &waker, BackendEvent::YtDlpUpdateFinished);
+                        emit(evt_tx, waker, BackendEvent::YtDlpUpdateFinished);
                         emit(
-                            &evt_tx,
-                            &waker,
+                            evt_tx,
+                            waker,
                             BackendEvent::Error(format!("Failed to start yt-dlp update: {err}")),
                         );
                     }
@@ -1292,8 +1430,8 @@ fn run_worker(
                     Ok(url) => url,
                     Err(err) => {
                         emit(
-                            &evt_tx,
-                            &waker,
+                            evt_tx,
+                            waker,
                             BackendEvent::Error(format!("Invalid URL: {err}")),
                         );
                         continue;
@@ -1321,17 +1459,18 @@ fn run_worker(
                     updated_at_ms: now,
                 };
                 if let Err(err) = store.insert_job(&job) {
-                    report_store_err(&evt_tx, &waker, "Failed to queue job", &err);
+                    report_store_err(evt_tx, waker, "Failed to queue job", &err);
                     continue;
                 }
-                register_cancel_state(&cancel_flags, &stop_modes, job_id);
+                register_cancel_state(cancel_flags, stop_modes, job_id);
                 emit_snapshot(
                     &store,
                     &image_cache,
                     &mut thumb_cache,
                     &mut next_seq,
-                    &evt_tx,
-                    &waker,
+                    false,
+                    evt_tx,
+                    waker,
                 );
                 if let Err(err) = dl_tx.send(WorkerWork::Download(DownloadWork {
                     job_id,
@@ -1341,34 +1480,27 @@ fn run_worker(
                     output_format: Some(output_format),
                     cookies,
                 })) {
-                    cleanup_cancel_state(&cancel_flags, &stop_modes, job_id);
+                    cleanup_cancel_state(cancel_flags, stop_modes, job_id);
                     emit(
-                        &evt_tx,
-                        &waker,
+                        evt_tx,
+                        waker,
                         BackendEvent::Error(format!("Download pool unavailable: {err}")),
                     );
                 }
             }
             BackendCommand::CancelJob(job_id) => {
-                set_stop_state(&cancel_flags, &stop_modes, job_id, STOP_CANCEL);
+                set_stop_state(cancel_flags, stop_modes, job_id, STOP_CANCEL);
                 match transition_job_logged(&store, job_id, JobState::Cancelled, None, None, None) {
                     Ok(_) => {
-                        emit_snapshot(
-                            &store,
-                            &image_cache,
-                            &mut thumb_cache,
-                            &mut next_seq,
-                            &evt_tx,
-                            &waker,
-                        );
+                        emit_jobs(&store, evt_tx, waker);
                         emit(
-                            &evt_tx,
-                            &waker,
+                            evt_tx,
+                            waker,
                             BackendEvent::Notice("Job cancelled.".to_owned()),
                         );
                     }
                     Err(err) => {
-                        report_store_err(&evt_tx, &waker, "Could not cancel job", &err);
+                        report_store_err(evt_tx, waker, "Could not cancel job", &err);
                     }
                 }
             }
@@ -1377,14 +1509,15 @@ fn run_worker(
                     match transition_job_logged(&store, job_id, JobState::Queued, None, None, None)
                     {
                         Ok(_) => {
-                            register_cancel_state(&cancel_flags, &stop_modes, job_id);
+                            register_cancel_state(cancel_flags, stop_modes, job_id);
                             emit_snapshot(
                                 &store,
                                 &image_cache,
                                 &mut thumb_cache,
                                 &mut next_seq,
-                                &evt_tx,
-                                &waker,
+                                false,
+                                evt_tx,
+                                waker,
                             );
                             if let Err(err) = dl_tx.send(WorkerWork::Download(DownloadWork {
                                 job_id,
@@ -1394,10 +1527,10 @@ fn run_worker(
                                 output_format: job.output_format,
                                 cookies: job.cookies,
                             })) {
-                                cleanup_cancel_state(&cancel_flags, &stop_modes, job_id);
+                                cleanup_cancel_state(cancel_flags, stop_modes, job_id);
                                 emit(
-                                    &evt_tx,
-                                    &waker,
+                                    evt_tx,
+                                    waker,
                                     BackendEvent::Error(format!(
                                         "Download pool unavailable: {err}"
                                     )),
@@ -1405,39 +1538,40 @@ fn run_worker(
                             }
                         }
                         Err(err) => {
-                            report_store_err(&evt_tx, &waker, "Could not resume job", &err);
+                            report_store_err(evt_tx, waker, "Could not resume job", &err);
                         }
                     }
                 }
                 Ok(Some(_)) => {
                     emit(
-                        &evt_tx,
-                        &waker,
+                        evt_tx,
+                        waker,
                         BackendEvent::Notice("Job is not paused.".to_owned()),
                     );
                 }
                 Ok(None) => {
                     emit(
-                        &evt_tx,
-                        &waker,
+                        evt_tx,
+                        waker,
                         BackendEvent::Error("Job not found.".to_owned()),
                     );
                 }
-                Err(err) => report_store_err(&evt_tx, &waker, "Could not load job", &err),
+                Err(err) => report_store_err(evt_tx, waker, "Could not load job", &err),
             },
             BackendCommand::RetryJob(job_id) => match store.get_job(job_id) {
                 Ok(Some(job)) => {
                     match transition_job_logged(&store, job_id, JobState::Queued, None, None, None)
                     {
                         Ok(_) => {
-                            register_cancel_state(&cancel_flags, &stop_modes, job_id);
+                            register_cancel_state(cancel_flags, stop_modes, job_id);
                             emit_snapshot(
                                 &store,
                                 &image_cache,
                                 &mut thumb_cache,
                                 &mut next_seq,
-                                &evt_tx,
-                                &waker,
+                                false,
+                                evt_tx,
+                                waker,
                             );
                             if let Err(err) = dl_tx.send(WorkerWork::Download(DownloadWork {
                                 job_id,
@@ -1447,10 +1581,10 @@ fn run_worker(
                                 output_format: job.output_format,
                                 cookies: job.cookies,
                             })) {
-                                cleanup_cancel_state(&cancel_flags, &stop_modes, job_id);
+                                cleanup_cancel_state(cancel_flags, stop_modes, job_id);
                                 emit(
-                                    &evt_tx,
-                                    &waker,
+                                    evt_tx,
+                                    waker,
                                     BackendEvent::Error(format!(
                                         "Download pool unavailable: {err}"
                                     )),
@@ -1458,61 +1592,47 @@ fn run_worker(
                             }
                         }
                         Err(err) => {
-                            report_store_err(&evt_tx, &waker, "Could not retry job", &err);
+                            report_store_err(evt_tx, waker, "Could not retry job", &err);
                         }
                     }
                 }
                 Ok(None) => {
                     emit(
-                        &evt_tx,
-                        &waker,
+                        evt_tx,
+                        waker,
                         BackendEvent::Error("Job not found.".to_owned()),
                     );
                 }
-                Err(err) => report_store_err(&evt_tx, &waker, "Could not load job", &err),
+                Err(err) => report_store_err(evt_tx, waker, "Could not load job", &err),
             },
             BackendCommand::DeleteJob(job_id) => match store.delete_job(job_id) {
                 Ok(deleted) => {
-                    emit_snapshot(
-                        &store,
-                        &image_cache,
-                        &mut thumb_cache,
-                        &mut next_seq,
-                        &evt_tx,
-                        &waker,
-                    );
+                    emit_jobs(&store, evt_tx, waker);
                     let msg = if deleted {
                         "Removed job from queue."
                     } else {
                         "Job was not found."
                     };
-                    emit(&evt_tx, &waker, BackendEvent::Notice(msg.to_owned()));
+                    emit(evt_tx, waker, BackendEvent::Notice(msg.to_owned()));
                 }
                 Err(StoreError::JobInFlight(_)) => {
                     emit(
-                        &evt_tx,
-                        &waker,
+                        evt_tx,
+                        waker,
                         BackendEvent::Error(
                             "Cannot remove an active job. Cancel or pause it first.".to_owned(),
                         ),
                     );
                 }
-                Err(err) => report_store_err(&evt_tx, &waker, "Could not remove job", &err),
+                Err(err) => report_store_err(evt_tx, waker, "Could not remove job", &err),
             },
             BackendCommand::ClearJobs(states) => match store.clear_jobs(&states) {
                 Ok(cleared) => {
-                    emit_snapshot(
-                        &store,
-                        &image_cache,
-                        &mut thumb_cache,
-                        &mut next_seq,
-                        &evt_tx,
-                        &waker,
-                    );
+                    emit_jobs(&store, evt_tx, waker);
                     let msg = format_cleared_notice(cleared, &states);
-                    emit(&evt_tx, &waker, BackendEvent::Notice(msg));
+                    emit(evt_tx, waker, BackendEvent::Notice(msg));
                 }
-                Err(err) => report_store_err(&evt_tx, &waker, "Could not clear jobs", &err),
+                Err(err) => report_store_err(evt_tx, waker, "Could not clear jobs", &err),
             },
             BackendCommand::DeleteMedia(media_id) => match store.delete_media(media_id) {
                 Ok(deleted) => {
@@ -1521,17 +1641,18 @@ fn run_worker(
                         &image_cache,
                         &mut thumb_cache,
                         &mut next_seq,
-                        &evt_tx,
-                        &waker,
+                        false,
+                        evt_tx,
+                        waker,
                     );
                     let msg = if deleted {
                         "Removed item from library."
                     } else {
                         "Media item was not found."
                     };
-                    emit(&evt_tx, &waker, BackendEvent::Notice(msg.to_owned()));
+                    emit(evt_tx, waker, BackendEvent::Notice(msg.to_owned()));
                 }
-                Err(err) => report_store_err(&evt_tx, &waker, "Could not delete media item", &err),
+                Err(err) => report_store_err(evt_tx, waker, "Could not delete media item", &err),
             },
             BackendCommand::FetchTranscript {
                 media_id,
@@ -1539,8 +1660,8 @@ fn run_worker(
                 cookies,
             } => {
                 emit(
-                    &evt_tx,
-                    &waker,
+                    evt_tx,
+                    waker,
                     BackendEvent::Notice("Fetching transcript...".to_owned()),
                 );
                 if let Err(err) = dl_tx.send(WorkerWork::FetchTranscript {
@@ -1549,22 +1670,22 @@ fn run_worker(
                     cookies,
                 }) {
                     emit(
-                        &evt_tx,
-                        &waker,
+                        evt_tx,
+                        waker,
                         BackendEvent::Error(format!("Worker pool unavailable: {err}")),
                     );
                 }
             }
             BackendCommand::CreateClip { media_id, from, to } => {
                 emit(
-                    &evt_tx,
-                    &waker,
+                    evt_tx,
+                    waker,
                     BackendEvent::Notice("Creating clip...".to_owned()),
                 );
                 if let Err(err) = dl_tx.send(WorkerWork::CreateClip { media_id, from, to }) {
                     emit(
-                        &evt_tx,
-                        &waker,
+                        evt_tx,
+                        waker,
                         BackendEvent::Error(format!("Worker pool unavailable: {err}")),
                     );
                 }
@@ -1574,8 +1695,8 @@ fn run_worker(
                     Ok(url) => url,
                     Err(err) => {
                         emit(
-                            &evt_tx,
-                            &waker,
+                            evt_tx,
+                            waker,
                             BackendEvent::Error(format!("Invalid subscription URL: {err}")),
                         );
                         continue;
@@ -1591,44 +1712,30 @@ fn run_worker(
                 };
                 match store.insert_subscription(&sub) {
                     Ok(()) => {
-                        emit_snapshot(
-                            &store,
-                            &image_cache,
-                            &mut thumb_cache,
-                            &mut next_seq,
-                            &evt_tx,
-                            &waker,
-                        );
+                        emit_subscriptions(&store, evt_tx, waker);
                         emit(
-                            &evt_tx,
-                            &waker,
+                            evt_tx,
+                            waker,
                             BackendEvent::Notice("Added subscription.".to_owned()),
                         );
                     }
                     Err(err) => {
-                        report_store_err(&evt_tx, &waker, "Failed to add subscription", &err);
+                        report_store_err(evt_tx, waker, "Failed to add subscription", &err);
                     }
                 }
             }
             BackendCommand::DeleteSubscription(sub_id) => match store.delete_subscription(sub_id) {
                 Ok(deleted) => {
-                    emit_snapshot(
-                        &store,
-                        &image_cache,
-                        &mut thumb_cache,
-                        &mut next_seq,
-                        &evt_tx,
-                        &waker,
-                    );
+                    emit_subscriptions(&store, evt_tx, waker);
                     let msg = if deleted {
                         "Removed subscription."
                     } else {
                         "Subscription was not found."
                     };
-                    emit(&evt_tx, &waker, BackendEvent::Notice(msg.to_owned()));
+                    emit(evt_tx, waker, BackendEvent::Notice(msg.to_owned()));
                 }
                 Err(err) => {
-                    report_store_err(&evt_tx, &waker, "Could not remove subscription", &err)
+                    report_store_err(evt_tx, waker, "Could not remove subscription", &err);
                 }
             },
             BackendCommand::PollSubscriptions { grab, cookies } => {
@@ -1638,8 +1745,8 @@ fn run_worker(
                     .is_err()
                 {
                     emit(
-                        &evt_tx,
-                        &waker,
+                        evt_tx,
+                        waker,
                         BackendEvent::Notice("Subscription poll is already running.".to_owned()),
                     );
                     continue;
@@ -1648,11 +1755,12 @@ fn run_worker(
                 let flag = Arc::clone(&subs_polling);
                 let poll_dl_tx = dl_tx.clone();
                 let poll_coord_tx = coord_tx.clone();
-                let poll_cancels = Arc::clone(&cancel_flags);
-                let poll_stop_modes = Arc::clone(&stop_modes);
+                let poll_cancels = Arc::clone(cancel_flags);
+                let poll_stop_modes = Arc::clone(stop_modes);
+                let poll_yt_dlp = Arc::clone(yt_dlp_cache);
                 let tx = evt_tx.clone();
-                let wk = Arc::clone(&waker);
-                let poll_shutdown = Arc::clone(&shutdown);
+                let wk = Arc::clone(waker);
+                let poll_shutdown = Arc::clone(shutdown);
                 match spawn_bg_thread("spool-subs-poll", move || {
                     let _guard = BusyFlagGuard {
                         flag: &flag,
@@ -1689,6 +1797,7 @@ fn run_worker(
                         cookies,
                         &poll_cancels,
                         &poll_stop_modes,
+                        &poll_yt_dlp,
                         &tx,
                         &wk,
                         &poll_shutdown,
@@ -1697,10 +1806,10 @@ fn run_worker(
                     Ok(handle) => bg_threads.push(handle),
                     Err(err) => {
                         subs_polling.store(false, Ordering::Release);
-                        emit(&evt_tx, &waker, BackendEvent::SubsPollFinished);
+                        emit(evt_tx, waker, BackendEvent::SubsPollFinished);
                         emit(
-                            &evt_tx,
-                            &waker,
+                            evt_tx,
+                            waker,
                             BackendEvent::Error(format!(
                                 "Failed to start subscription poll: {err}"
                             )),
@@ -1709,10 +1818,10 @@ fn run_worker(
                 }
             }
             BackendCommand::OpenPath(path) => {
-                open_or_reveal_path(&path, false, &evt_tx, &waker);
+                open_or_reveal_path(&path, false, evt_tx, waker);
             }
             BackendCommand::RevealPath(path) => {
-                open_or_reveal_path(&path, true, &evt_tx, &waker);
+                open_or_reveal_path(&path, true, evt_tx, waker);
             }
             BackendCommand::Shutdown => break,
         }
@@ -1720,7 +1829,7 @@ fn run_worker(
 
     // Signal active downloads and subprocesses to stop cleanly, close the queue, and join workers.
     shutdown.store(true, Ordering::Release);
-    pause_all_active_downloads(&cancel_flags, &stop_modes);
+    pause_all_active_downloads(cancel_flags, stop_modes);
     drop(dl_tx);
     for handle in dl_workers {
         if handle.join().is_err() {
@@ -1776,7 +1885,7 @@ fn fail_existing_job(
         {
             eprintln!("spool-desktop: failed to mark job {id} failed: {err}");
         }
-        send_coord(coord_tx, shutdown, BackendCommand::ReloadAll);
+        send_coord(coord_tx, shutdown, BackendCommand::ReloadInternal);
     }
     emit(evt_tx, waker, BackendEvent::Error(message.to_owned()));
 }
@@ -1789,12 +1898,13 @@ fn handle_grab(
     store: &SpoolStore,
     doctor: &ToolDoctor,
     paths: &SpoolPaths,
-    req: GrabRequest<'_>,
+    req: &GrabRequest<'_>,
     coord_tx: &Sender<BackendCommand>,
     evt_tx: &Sender<BackendEvent>,
     waker: &SharedWaker,
     cancel_flags: &CancelMap,
     stop_modes: &StopModeMap,
+    yt_dlp_cache: &SharedYtDlpPath,
     ffmpeg_cache: &SharedFfmpegPath,
     js_runtime_cache: &SharedJsRuntime,
     shutdown: &AtomicBool,
@@ -1806,7 +1916,7 @@ fn handle_grab(
         quality,
         output_format,
         cookies,
-    } = req;
+    } = *req;
 
     // Install RAII cleanup immediately when an existing job ID was already registered.
     let mut guard = ActiveJobGuard {
@@ -1831,7 +1941,7 @@ fn handle_grab(
         }
     };
 
-    let Some(yt_dlp) = doctor.resolve_binary(ToolKind::YtDlp) else {
+    let Some(yt_dlp) = get_or_resolve_yt_dlp(yt_dlp_cache, doctor) else {
         fail_existing_job(
             store,
             existing_job_id,
@@ -1890,28 +2000,26 @@ fn handle_grab(
         (id, Some(job))
     };
 
-    let cancel_flag = cancel_flags
-        .lock()
-        .ok()
-        .map(|mut flags| {
+    let cancel_flag = cancel_flags.lock().ok().map_or_else(
+        || Arc::new(AtomicBool::new(false)),
+        |mut flags| {
             Arc::clone(
                 flags
                     .entry(job_id)
                     .or_insert_with(|| Arc::new(AtomicBool::new(false))),
             )
-        })
-        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-    let stop_mode = stop_modes
-        .lock()
-        .ok()
-        .map(|mut modes| {
+        },
+    );
+    let stop_mode = stop_modes.lock().ok().map_or_else(
+        || Arc::new(AtomicU8::new(STOP_NONE)),
+        |mut modes| {
             Arc::clone(
                 modes
                     .entry(job_id)
                     .or_insert_with(|| Arc::new(AtomicU8::new(STOP_NONE))),
             )
-        })
-        .unwrap_or_else(|| Arc::new(AtomicU8::new(STOP_NONE)));
+        },
+    );
 
     if cancel_flag.load(Ordering::Acquire) {
         if stop_mode.load(Ordering::Acquire) == STOP_PAUSE {
@@ -1939,7 +2047,7 @@ fn handle_grab(
             Ok(job) => job,
             Err(err) => {
                 report_store_err(evt_tx, waker, "Failed to start probing job", &err);
-                send_coord(coord_tx, shutdown, BackendCommand::ReloadAll);
+                send_coord(coord_tx, shutdown, BackendCommand::ReloadInternal);
                 return;
             }
         };
@@ -1996,9 +2104,10 @@ fn handle_grab(
                 let current_state = current_job.borrow().state;
                 let should_transition = matches!(
                     (current_state, event.state),
-                    (JobState::Probing, JobState::Downloading)
-                        | (JobState::Downloading, JobState::PostProcessing)
-                        | (JobState::PostProcessing, JobState::Downloading)
+                    (
+                        JobState::Probing | JobState::PostProcessing,
+                        JobState::Downloading
+                    ) | (JobState::Downloading, JobState::PostProcessing)
                 );
                 if should_transition
                     && let Ok(updated) =
@@ -2146,7 +2255,7 @@ fn handle_grab(
                         BackendEvent::Notice("Job cancelled.".to_owned()),
                     );
                 }
-                send_coord(coord_tx, shutdown, BackendCommand::ReloadAll);
+                send_coord(coord_tx, shutdown, BackendCommand::ReloadInternal);
                 return;
             }
 
@@ -2155,7 +2264,7 @@ fn handle_grab(
                 None
             } else if let Some(ref file_path) = grab.file_path {
                 let path_str = file_path.display().to_string();
-                let size_bytes = std::fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
+                let size_bytes = std::fs::metadata(file_path).map_or(0, |m| m.len());
                 let title = final_meta
                     .as_ref()
                     .and_then(|m| m.title.as_deref())
@@ -2300,12 +2409,12 @@ fn handle_grab(
         }
     }
 
-    send_coord(coord_tx, shutdown, BackendCommand::ReloadAll);
+    send_coord(coord_tx, shutdown, BackendCommand::ReloadInternal);
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "worker transcript handler passes shared store, tool doctor, paths, coordinator sender, channels, cached JS runtime, and shutdown flag"
+    reason = "worker transcript handler passes shared store, tool doctor, paths, coordinator sender, channels, cached tool paths, and shutdown flag"
 )]
 fn handle_fetch_transcript(
     store: &SpoolStore,
@@ -2317,6 +2426,7 @@ fn handle_fetch_transcript(
     coord_tx: &Sender<BackendCommand>,
     evt_tx: &Sender<BackendEvent>,
     waker: &SharedWaker,
+    yt_dlp_cache: &SharedYtDlpPath,
     js_runtime_cache: &SharedJsRuntime,
     shutdown: &AtomicBool,
 ) {
@@ -2348,7 +2458,7 @@ fn handle_fetch_transcript(
         }
     };
 
-    let Some(yt_dlp) = doctor.resolve_binary(ToolKind::YtDlp) else {
+    let Some(yt_dlp) = get_or_resolve_yt_dlp(yt_dlp_cache, doctor) else {
         emit(
             evt_tx,
             waker,
@@ -2649,7 +2759,7 @@ fn open_or_reveal_path(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "worker subscription poll handler passes shared store, doctor, queues, cancel maps, channels, and shutdown flag"
+    reason = "worker subscription poll handler passes shared store, doctor, queues, cancel maps, cached yt-dlp path, channels, and shutdown flag"
 )]
 fn handle_poll_subscriptions(
     store: &SpoolStore,
@@ -2660,6 +2770,7 @@ fn handle_poll_subscriptions(
     cookies: BrowserCookies,
     cancel_flags: &CancelMap,
     stop_modes: &StopModeMap,
+    yt_dlp_cache: &SharedYtDlpPath,
     evt_tx: &Sender<BackendEvent>,
     waker: &SharedWaker,
     shutdown: &AtomicBool,
@@ -2679,7 +2790,7 @@ fn handle_poll_subscriptions(
         );
         return;
     }
-    let Some(yt_dlp) = doctor.resolve_binary(ToolKind::YtDlp) else {
+    let Some(yt_dlp) = get_or_resolve_yt_dlp(yt_dlp_cache, doctor) else {
         emit(
             evt_tx,
             waker,
@@ -2825,7 +2936,11 @@ fn handle_poll_subscriptions(
         }
     }
 
-    send_coord(coord_tx, shutdown, BackendCommand::ReloadAll);
+    if queued_count > 0 {
+        send_coord(coord_tx, shutdown, BackendCommand::ReloadInternal);
+    } else {
+        emit_subscriptions(store, evt_tx, waker);
+    }
 
     if failed_subs > 0 && new_count == 0 {
         let msg = last_error.unwrap_or_else(|| "Failed to poll subscriptions.".to_owned());
@@ -2854,6 +2969,7 @@ fn load_snapshot(
     seq: u64,
     image_cache: &ImageCache,
     thumb_cache: &mut ThumbCache,
+    recheck_existing: bool,
 ) -> Result<StoreSnapshot, StoreError> {
     let jobs = store.list_jobs(None, MAX_LIST_ROWS)?;
     let media = store.list_media(MAX_LIST_ROWS)?;
@@ -2866,7 +2982,7 @@ fn load_snapshot(
     let (total_media_count, total_transcript_count) = store.library_counts()?;
     let subscriptions = store.list_subscriptions()?;
     let tools = store.list_tool_statuses()?;
-    let thumbnails = thumb_cache.sync(&jobs, &media, image_cache);
+    let thumbnails = thumb_cache.sync(&jobs, &media, image_cache, recheck_existing);
 
     Ok(StoreSnapshot {
         seq,
@@ -2968,12 +3084,11 @@ fn run_notify_socket(socket_path: &Path, cmd_tx: &Sender<BackendCommand>, shutdo
                     match stream.read(&mut buf[total..]) {
                         Ok(0) => break,
                         Ok(n) => total += n,
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
                         Err(err)
                             if matches!(
                                 err.kind(),
-                                std::io::ErrorKind::WouldBlock
-                                    | std::io::ErrorKind::TimedOut
-                                    | std::io::ErrorKind::Interrupted
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                             ) =>
                         {
                             break;
@@ -2988,7 +3103,7 @@ fn run_notify_socket(socket_path: &Path, cmd_tx: &Sender<BackendCommand>, shutdo
                     send_coord(cmd_tx, shutdown, BackendCommand::ReloadAll);
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
             Err(err) => {
                 if !shutdown.load(Ordering::Acquire) {
                     eprintln!("spool-desktop: notify socket accept error: {err}");
@@ -3046,9 +3161,9 @@ fn now_instant() -> Instant {
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "home(backend-clock): wall-clock timestamp only used for live store writes"
+    reason = "home(backend-clock): wall-clock timestamp only used for live store writes and subscription freshness"
 )]
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

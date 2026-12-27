@@ -9,7 +9,8 @@ use spool_protocol::MediaRecord;
 use crate::state::{AppState, Section};
 use crate::theme::{METRICS, Paint};
 use crate::ui::{
-    format_bytes, format_duration, icons, pill, scroll_pane, status_pill, thumbnail_box,
+    icons, pill, push_meta_part, push_meta_sep, scroll_pane, status_pill, thumbnail_box,
+    write_bytes, write_duration,
 };
 
 const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
@@ -18,8 +19,8 @@ const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
     "Show in Files"
 };
 
-pub(crate) fn view(state: &AppState, p: Paint) -> El {
-    let items = state.filtered_media();
+pub(super) fn view(state: &AppState, p: Paint) -> El {
+    let media_indices = state.filtered_media_indices();
     let has_query = !state.search_query.text.trim().is_empty();
 
     let mut search_bar = row().items_center().gap(METRICS.gap_xs).child(
@@ -63,7 +64,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
 
     let mut rows = col().w_full().px(METRICS.pad_outer).gap(METRICS.gap_sm);
 
-    if items.is_empty() {
+    if media_indices.is_empty() {
         let (title, hint) = if has_query {
             (
                 "No matching items",
@@ -92,7 +93,10 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .child(text(hint).font(p.k.ty.small).color(p.muted()).wrap()),
         );
     } else {
-        for item in items {
+        for &idx in media_indices {
+            let Some(item) = state.media.get(idx) else {
+                continue;
+            };
             let selected = state.selected_media_id == Some(item.id);
             let hovered = state.hovered_media_id == Some(item.id);
             let expanded = state.expanded_media_id == Some(item.id);
@@ -157,18 +161,19 @@ fn media_row(
     };
     let border = if selected { p.accent() } else { p.border() };
 
-    let mut meta_parts = Vec::new();
+    let mut meta_line = String::with_capacity(64);
     if let Some(uploader) = item.uploader.as_deref().filter(|u| !u.trim().is_empty()) {
-        meta_parts.push(uploader.to_owned());
+        push_meta_part(&mut meta_line, uploader);
     }
     if let Some(duration) = item.duration_seconds {
-        meta_parts.push(format_duration(duration));
+        push_meta_sep(&mut meta_line);
+        write_duration(&mut meta_line, duration);
     }
     if let Some(codec) = &item.codec {
-        meta_parts.push(codec.clone());
+        push_meta_part(&mut meta_line, codec);
     }
-    meta_parts.push(format_bytes(item.size_bytes));
-    let meta_line = meta_parts.join(" · ");
+    push_meta_sep(&mut meta_line);
+    write_bytes(&mut meta_line, item.size_bytes);
 
     let middle = col()
         .grow(1.0)

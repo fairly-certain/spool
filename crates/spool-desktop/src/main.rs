@@ -1,3 +1,12 @@
+#![expect(
+    clippy::print_stderr,
+    reason = "binary crate logs fatal/operational diagnostics to stderr"
+)]
+#![expect(
+    clippy::redundant_pub_crate,
+    reason = "workspace enables unreachable_pub, so private binary modules use pub(crate)"
+)]
+
 //! Spool Desktop — native GPU-rendered desktop app built on Rune.
 //!
 //! Run interactively against the local Spool SQLite store and `spool.sock`:

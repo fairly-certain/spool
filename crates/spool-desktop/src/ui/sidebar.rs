@@ -19,7 +19,7 @@ fn section_icon(section: Section) -> &'static Icon {
     }
 }
 
-pub(crate) fn view(state: &AppState, dark: bool, p: Paint) -> El {
+pub(super) fn view(state: &AppState, dark: bool, p: Paint) -> El {
     let counts = state.sidebar_counts();
     let tools_healthy = state.tools_all_healthy();
 
@@ -143,19 +143,21 @@ fn group_label(title: &str, p: Paint) -> El {
 }
 
 fn count_pill(label: &str, colors: Option<rune_kit::StateColors>, p: Paint) -> El {
-    match colors {
-        Some(c) => status_pill(label, c, p),
-        None => row()
-            .h_fit()
-            .self_center()
-            .px(METRICS.pad_pill_x)
-            .py(METRICS.pad_pill_y)
-            .items_center()
-            .radius(p.k.radius.sm)
-            .fill(p.bg_elevated())
-            .border(METRICS.border_w, p.border())
-            .child(text(label).font(p.k.ty.small_medium).color(p.muted())),
-    }
+    colors.map_or_else(
+        || {
+            row()
+                .h_fit()
+                .self_center()
+                .px(METRICS.pad_pill_x)
+                .py(METRICS.pad_pill_y)
+                .items_center()
+                .radius(p.k.radius.sm)
+                .fill(p.bg_elevated())
+                .border(METRICS.border_w, p.border())
+                .child(text(label).font(p.k.ty.small_medium).color(p.muted()))
+        },
+        |c| status_pill(label, c, p),
+    )
 }
 
 fn nav_row(section: Section, selected: bool, badge: Option<El>, p: Paint) -> El {

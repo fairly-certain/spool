@@ -8,7 +8,7 @@ use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::{format_relative_time, icons, pill, scroll_pane};
 
-pub(crate) fn view(state: &AppState, p: Paint) -> El {
+pub(super) fn view(state: &AppState, p: Paint) -> El {
     let header = row()
         .w_full()
         .items_center()

@@ -309,47 +309,89 @@ pub(crate) fn pill(label: &str, bg: rune::Color, fg: rune::Color, p: Paint) -> E
         .child(text(label).font(p.k.ty.small_medium).color(fg))
 }
 
-/// Formats bytes per second as a compact human-readable rate string.
-#[must_use]
-pub(crate) fn format_speed(bytes_per_sec: u64) -> String {
-    const MIB: f64 = 1_048_576.0;
-    const KIB: f64 = 1_024.0;
-    let rate = bytes_per_sec as f64;
-    if rate >= MIB {
-        format!("{:.1} MB/s", rate / MIB)
-    } else if rate >= KIB {
-        format!("{:.0} KB/s", rate / KIB)
-    } else {
-        format!("{bytes_per_sec} B/s")
+/// Appends the metadata separator `" · "` when `buf` is non-empty.
+pub(crate) fn push_meta_sep(buf: &mut String) {
+    if !buf.is_empty() {
+        buf.push_str(" · ");
     }
 }
 
-/// Formats a byte count into MB or GB.
+/// Appends `part` to `buf`, separating entries with `" · "`.
+pub(crate) fn push_meta_part(buf: &mut String, part: &str) {
+    push_meta_sep(buf);
+    buf.push_str(part);
+}
+
+/// Writes bytes per second as a compact human-readable rate string into `buf`.
+pub(crate) fn write_speed(buf: &mut String, bytes_per_sec: u64) {
+    use std::fmt::Write;
+    const MIB: f64 = 1_048_576.0;
+    const KIB: f64 = 1_024.0;
+    let rate = bytes_per_sec as f64;
+    let res = if rate >= MIB {
+        write!(buf, "{:.1} MB/s", rate / MIB)
+    } else if rate >= KIB {
+        write!(buf, "{:.0} KB/s", rate / KIB)
+    } else {
+        write!(buf, "{bytes_per_sec} B/s")
+    };
+    debug_assert!(res.is_ok(), "writing to String is infallible");
+}
+
+/// Formats bytes per second as a compact human-readable rate string.
 #[must_use]
-pub(crate) fn format_bytes(bytes: u64) -> String {
+pub(crate) fn format_speed(bytes_per_sec: u64) -> String {
+    let mut buf = String::with_capacity(12);
+    write_speed(&mut buf, bytes_per_sec);
+    buf
+}
+
+/// Writes a byte count into `buf` as B, KB, MB, or GB.
+pub(crate) fn write_bytes(buf: &mut String, bytes: u64) {
+    use std::fmt::Write;
     const GIB: f64 = 1_073_741_824.0;
     const MIB: f64 = 1_048_576.0;
     let size = bytes as f64;
-    if size >= GIB {
-        format!("{:.2} GB", size / GIB)
+    let res = if size >= GIB {
+        write!(buf, "{:.2} GB", size / GIB)
     } else if size >= MIB {
-        format!("{:.1} MB", size / MIB)
+        write!(buf, "{:.1} MB", size / MIB)
+    } else if bytes >= 1_024 {
+        write!(buf, "{} KB", bytes / 1_024)
     } else {
-        format!("{} KB", bytes / 1_024)
-    }
+        write!(buf, "{bytes} B")
+    };
+    debug_assert!(res.is_ok(), "writing to String is infallible");
+}
+
+/// Formats a byte count into B, KB, MB, or GB.
+#[must_use]
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    let mut buf = String::with_capacity(12);
+    write_bytes(&mut buf, bytes);
+    buf
+}
+
+/// Writes seconds as `MM:SS` or `HH:MM:SS` into `buf`.
+pub(crate) fn write_duration(buf: &mut String, seconds: u64) {
+    use std::fmt::Write;
+    let hrs = seconds / 3_600;
+    let mins = (seconds % 3_600) / 60;
+    let secs = seconds % 60;
+    let res = if hrs > 0 {
+        write!(buf, "{hrs}:{mins:02}:{secs:02}")
+    } else {
+        write!(buf, "{mins:02}:{secs:02}")
+    };
+    debug_assert!(res.is_ok(), "writing to String is infallible");
 }
 
 /// Formats seconds as `MM:SS` or `HH:MM:SS`.
 #[must_use]
 pub(crate) fn format_duration(seconds: u64) -> String {
-    let hrs = seconds / 3_600;
-    let mins = (seconds % 3_600) / 60;
-    let secs = seconds % 60;
-    if hrs > 0 {
-        format!("{hrs}:{mins:02}:{secs:02}")
-    } else {
-        format!("{mins:02}:{secs:02}")
-    }
+    let mut buf = String::with_capacity(8);
+    write_duration(&mut buf, seconds);
+    buf
 }
 
 /// Formats milliseconds as `MM:SS` or `HH:MM:SS`.

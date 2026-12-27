@@ -75,7 +75,7 @@ fn healthy_tools() -> Vec<ToolStatus> {
             tool: ToolKind::Bun,
             available: true,
             version: Some("1.4.3".to_owned()),
-            path: Some("/Users/micheal/.bun/bin/bun".to_owned()),
+            path: Some("/Users/alice/.bun/bin/bun".to_owned()),
             error: None,
         },
         ToolStatus {
@@ -180,7 +180,7 @@ pub(crate) fn scene_queue_active() -> AppState {
             state: JobState::Completed,
             source_agent: Some("claude".to_owned()),
             media_id: None,
-            output_path: Some("/Users/micheal/Movies/Spool/Me at the zoo.mp4".to_owned()),
+            output_path: Some("/Users/alice/Movies/Spool/Me at the zoo.mp4".to_owned()),
             error: None,
             title: Some("Me at the zoo".to_owned()),
             uploader: Some("jawed".to_owned()),
@@ -208,6 +208,7 @@ pub(crate) fn scene_queue_active() -> AppState {
     state.selected_job_id = Some(downloading_id);
     state.expanded_job_id = Some(downloading_id);
     state.inspector_open = false;
+    state.rebuild_derived_caches();
     state
 }
 
@@ -263,7 +264,7 @@ pub(crate) fn scene_library_transcript() -> AppState {
             title: "Building Local-First Desktop Tools in Rust".to_owned(),
             uploader: Some("Fairly Certain".to_owned()),
             duration_seconds: Some(1_245),
-            file_path: "/Users/micheal/Movies/Spool/local-first-rust.mp4".to_owned(),
+            file_path: "/Users/alice/Movies/Spool/local-first-rust.mp4".to_owned(),
             codec: Some("av01".to_owned()),
             size_bytes: 184_549_376,
             thumbnail_path: Some(thumb_1.to_owned()),
@@ -275,7 +276,7 @@ pub(crate) fn scene_library_transcript() -> AppState {
             title: "SQLite WAL and FTS5 for Agent Transcripts".to_owned(),
             uploader: Some("Systems Notes".to_owned()),
             duration_seconds: Some(980),
-            file_path: "/Users/micheal/Movies/Spool/sqlite-fts5.mp4".to_owned(),
+            file_path: "/Users/alice/Movies/Spool/sqlite-fts5.mp4".to_owned(),
             codec: Some("h264".to_owned()),
             size_bytes: 112_197_632,
             thumbnail_path: Some(thumb_2.to_owned()),
@@ -287,7 +288,7 @@ pub(crate) fn scene_library_transcript() -> AppState {
             title: "Zero-Allocation Layout in Native GPU UIs".to_owned(),
             uploader: Some("Rune Graphics".to_owned()),
             duration_seconds: Some(642),
-            file_path: "/Users/micheal/Movies/Spool/rune-layout.mp4".to_owned(),
+            file_path: "/Users/alice/Movies/Spool/rune-layout.mp4".to_owned(),
             codec: Some("vp9".to_owned()),
             size_bytes: 79_691_776,
             thumbnail_path: Some(thumb_3.to_owned()),
@@ -337,7 +338,7 @@ pub(crate) fn scene_library_transcript() -> AppState {
             media_id: first_id,
             start_seconds: 12,
             end_seconds: 46,
-            file_path: "/Users/micheal/Movies/Spool/clips/sqlite-overview.mp4".to_owned(),
+            file_path: "/Users/alice/Movies/Spool/clips/sqlite-overview.mp4".to_owned(),
             created_at_ms: 1_766_691_000_000,
         },
         ClipRecord {
@@ -345,7 +346,7 @@ pub(crate) fn scene_library_transcript() -> AppState {
             media_id: first_id,
             start_seconds: 46,
             end_seconds: 68,
-            file_path: "/Users/micheal/Movies/Spool/clips/bounded-subprocesses.mp4".to_owned(),
+            file_path: "/Users/alice/Movies/Spool/clips/bounded-subprocesses.mp4".to_owned(),
             created_at_ms: 1_766_691_100_000,
         },
     ];
@@ -389,7 +390,7 @@ pub(crate) fn scene_library_transcript() -> AppState {
 
     state.selected_media_id = Some(first_id);
     state.inspector_open = true;
-    state.rebuild_media_filter();
+    state.rebuild_derived_caches();
     state
 }
 
@@ -411,7 +412,7 @@ pub(crate) fn scene_doctor_degraded() -> AppState {
             tool: ToolKind::Bun,
             available: true,
             version: Some("1.4.3".to_owned()),
-            path: Some("/Users/micheal/.bun/bin/bun".to_owned()),
+            path: Some("/Users/alice/.bun/bin/bun".to_owned()),
             error: None,
         },
         ToolStatus {
@@ -429,5 +430,6 @@ pub(crate) fn scene_doctor_degraded() -> AppState {
             error: None,
         },
     ];
+    state.rebuild_derived_caches();
     state
 }

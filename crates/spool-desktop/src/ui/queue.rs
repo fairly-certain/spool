@@ -1,5 +1,7 @@
 //! Queue list pane showing pseudo-row cards with thumbnails, progress, hover actions, and inline details.
 
+use std::fmt::Write;
+
 use rune::{El, HasPopup, Image, PopupItem, PopupMenu, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Divider, IconButton, IconButtonVariant};
 use spool_protocol::{JobRecord, JobState, ProgressEvent};
@@ -7,7 +9,8 @@ use spool_protocol::{JobRecord, JobState, ProgressEvent};
 use crate::state::{AppState, Section, is_active_job};
 use crate::theme::{METRICS, Paint};
 use crate::ui::{
-    format_bytes, format_duration, format_speed, icons, scroll_pane, status_pill, thumbnail_box,
+    icons, push_meta_part, push_meta_sep, scroll_pane, status_pill, thumbnail_box, write_bytes,
+    write_duration, write_speed,
 };
 
 const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
@@ -16,8 +19,8 @@ const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
     "Show in Files"
 };
 
-pub(crate) fn view(state: &AppState, p: Paint) -> El {
-    let jobs = state.filtered_jobs();
+pub(super) fn view(state: &AppState, p: Paint) -> El {
+    let job_indices = state.filtered_job_indices();
 
     let mut header = row()
         .w_full()
@@ -33,12 +36,12 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .grow(1.0),
         )
         .child(
-            text(format!("{} items", jobs.len()))
+            text(format!("{} items", job_indices.len()))
                 .font(p.k.ty.small)
                 .color(p.muted()),
         );
 
-    if !jobs.is_empty() {
+    if !job_indices.is_empty() {
         match state.section {
             Section::QueueCompleted => {
                 header = header.child(
@@ -58,13 +61,17 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                         .key("queue-clear-failed"),
                 );
             }
-            _ => {}
+            Section::QueueActive
+            | Section::LibraryAll
+            | Section::LibraryTranscripts
+            | Section::Subscriptions
+            | Section::Tools => {}
         }
     }
 
     let mut rows = col().w_full().px(METRICS.pad_outer).gap(METRICS.gap_sm);
 
-    if jobs.is_empty() {
+    if job_indices.is_empty() {
         let (title, hint) = match state.section {
             Section::QueueActive => (
                 "No active downloads",
@@ -78,7 +85,10 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 "No failed downloads",
                 "Failed or cancelled jobs appear here so you can retry them.",
             ),
-            _ => (
+            Section::LibraryAll
+            | Section::LibraryTranscripts
+            | Section::Subscriptions
+            | Section::Tools => (
                 "No jobs in this view",
                 "Paste a URL in the top bar and click Grab to start a download.",
             ),
@@ -95,7 +105,10 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .child(text(hint).font(p.k.ty.small).color(p.muted()).wrap()),
         );
     } else {
-        for job in jobs {
+        for &idx in job_indices {
+            let Some(job) = state.jobs.get(idx) else {
+                continue;
+            };
             let selected = state.selected_job_id == Some(job.id);
             let hovered = state.hovered_job_id == Some(job.id);
             let expanded = state.expanded_job_id == Some(job.id);
@@ -140,10 +153,10 @@ fn job_row(
         JobState::Failed | JobState::Cancelled => p.danger_colors(),
         JobState::Queued | JobState::Paused => p.warning_colors(),
     };
-    let provenance = match &job.source_agent {
-        Some(agent) => format!("agent:{agent}"),
-        None => "you".to_owned(),
-    };
+    let provenance = job
+        .source_agent
+        .as_deref()
+        .map_or_else(|| "you".to_owned(), |agent| format!("agent:{agent}"));
 
     let primary_title = job
         .title
@@ -152,16 +165,16 @@ fn job_row(
         .filter(|t| !t.is_empty())
         .unwrap_or(&job.url);
 
-    let mut meta_parts = Vec::new();
+    let mut meta_line = String::with_capacity(64);
     if let Some(uploader) = job.uploader.as_deref().filter(|u| !u.trim().is_empty()) {
-        meta_parts.push(uploader.to_owned());
+        push_meta_part(&mut meta_line, uploader);
     }
     if let Some(duration) = job.duration_seconds {
-        meta_parts.push(format_duration(duration));
+        push_meta_sep(&mut meta_line);
+        write_duration(&mut meta_line, duration);
     }
-    meta_parts.push(job.preset.as_str().to_owned());
-    meta_parts.push(provenance.clone());
-    let meta_line = meta_parts.join(" · ");
+    push_meta_part(&mut meta_line, job.preset.as_str());
+    push_meta_part(&mut meta_line, &provenance);
 
     let mut middle = col()
         .grow(1.0)
@@ -186,38 +199,41 @@ fn job_row(
 
     if let Some(ev) = progress {
         let ratio = Paint::progress_ratio(ev.percent);
-        let pct_label = ev.percent.map_or_else(
-            || match job.state {
-                JobState::Probing => "Probing...".to_owned(),
-                JobState::PostProcessing => "Finalising...".to_owned(),
-                JobState::Paused => "Paused".to_owned(),
-                JobState::Downloading | JobState::Queued => "Connecting...".to_owned(),
-                _ => "—".to_owned(),
-            },
-            |pct| format!("{pct}%"),
-        );
-        let mut stats = vec![pct_label];
+        let mut stats_line = String::with_capacity(64);
+        if let Some(pct) = ev.percent {
+            let res = write!(stats_line, "{pct}%");
+            debug_assert!(res.is_ok(), "writing to String is infallible");
+        } else {
+            let label = match job.state {
+                JobState::Probing => "Probing...",
+                JobState::PostProcessing => "Finalising...",
+                JobState::Paused => "Paused",
+                JobState::Downloading | JobState::Queued => "Connecting...",
+                JobState::Completed | JobState::Failed | JobState::Cancelled => "—",
+            };
+            stats_line.push_str(label);
+        }
         if ev.bytes_downloaded > 0 {
+            push_meta_sep(&mut stats_line);
+            write_bytes(&mut stats_line, ev.bytes_downloaded);
             if let Some(total) = ev.total_bytes {
-                stats.push(format!(
-                    "{} / {}",
-                    format_bytes(ev.bytes_downloaded),
-                    format_bytes(total)
-                ));
-            } else {
-                stats.push(format_bytes(ev.bytes_downloaded));
+                stats_line.push_str(" / ");
+                write_bytes(&mut stats_line, total);
             }
         }
         if job.state != JobState::Paused {
             if let Some(speed) = ev.speed_bytes_per_sec {
-                stats.push(format_speed(speed));
+                push_meta_sep(&mut stats_line);
+                write_speed(&mut stats_line, speed);
             }
             if let Some(eta) = ev.eta_seconds {
-                stats.push(format!("ETA {}", format_duration(eta)));
+                push_meta_sep(&mut stats_line);
+                stats_line.push_str("ETA ");
+                write_duration(&mut stats_line, eta);
             }
         }
         if let Some(msg) = &ev.message {
-            stats.push(msg.clone());
+            push_meta_part(&mut stats_line, msg);
         }
 
         let bar_fill = if job.state == JobState::Paused {
@@ -240,7 +256,7 @@ fn job_row(
             .child(el().grow(1.0 - ratio).h(METRICS.progress_h));
 
         middle = middle.child(bar).child(
-            text(stats.join(" · "))
+            text(stats_line)
                 .font(p.k.ty.small)
                 .color(p.muted())
                 .max_lines(1)

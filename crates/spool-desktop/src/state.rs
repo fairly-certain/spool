@@ -173,7 +173,9 @@ pub(crate) struct AppState {
     pub(crate) subs_polling: bool,
     pub(crate) transcript_show_all: bool,
     media_search_index: HashMap<MediaId, (String, Option<String>)>,
+    filtered_job_indices: Vec<usize>,
     filtered_media_indices: Vec<usize>,
+    cached_sidebar_counts: SidebarCounts,
     transcript_search_seq: u64,
     last_dispatched_search_query: String,
     transcript_search_hits: HashSet<MediaId>,
@@ -190,6 +192,7 @@ pub(crate) struct AppState {
     pub(crate) error: Option<String>,
     pub(crate) last_snapshot_seq: u64,
     pub(crate) snapshot_now_ms: Option<i64>,
+    last_sub_clock_s: Option<f64>,
     backend: Option<BackendHandle>,
 }
 
@@ -225,7 +228,9 @@ impl Default for AppState {
             subs_polling: false,
             transcript_show_all: false,
             media_search_index: HashMap::new(),
+            filtered_job_indices: Vec::new(),
             filtered_media_indices: Vec::new(),
+            cached_sidebar_counts: SidebarCounts::default(),
             transcript_search_seq: 0,
             last_dispatched_search_query: String::new(),
             transcript_search_hits: HashSet::new(),
@@ -242,6 +247,7 @@ impl Default for AppState {
             error: None,
             last_snapshot_seq: 0,
             snapshot_now_ms: None,
+            last_sub_clock_s: None,
             backend: None,
         }
     }
@@ -257,8 +263,13 @@ impl AppState {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_backend_for_test(&mut self, backend: BackendHandle) {
+        self.backend = Some(backend);
+    }
+
     /// Installs the UI waker so background progress and state updates trigger immediate redraws.
-    pub(crate) fn set_waker(&mut self, waker: rune::Waker) {
+    pub(crate) fn set_waker(&self, waker: rune::Waker) {
         if let Some(backend) = &self.backend {
             backend.set_waker(waker);
         }
@@ -314,6 +325,8 @@ impl AppState {
                     self.tools = snapshot.tools;
                 }
                 self.rebuild_media_search_index();
+                self.rebuild_job_filter();
+                self.rebuild_sidebar_counts();
 
                 // Prune progress for any job that is no longer in-flight or was removed.
                 let in_flight: HashSet<JobId> = self
@@ -372,8 +385,39 @@ impl AppState {
                 }
                 true
             }
+            BackendEvent::JobsUpdated(jobs) => {
+                if self.jobs == jobs {
+                    return false;
+                }
+                self.jobs = jobs;
+                let in_flight: HashSet<JobId> = self
+                    .jobs
+                    .iter()
+                    .filter(|job| is_in_flight_job(job.state))
+                    .map(|job| job.id)
+                    .collect();
+                self.progress.retain(|job_id, _| in_flight.contains(job_id));
+
+                let job_ids: HashSet<JobId> = self.jobs.iter().map(|j| j.id).collect();
+                if self
+                    .expanded_job_id
+                    .is_some_and(|id| !job_ids.contains(&id))
+                {
+                    self.expanded_job_id = None;
+                }
+                if self.hovered_job_id.is_some_and(|id| !job_ids.contains(&id)) {
+                    self.hovered_job_id = None;
+                }
+
+                self.rebuild_job_filter();
+                self.rebuild_sidebar_counts();
+                self.ensure_selection();
+                true
+            }
             BackendEvent::JobUpdated(updated) => {
-                if let Some(existing) = self.jobs.iter_mut().find(|j| j.id == updated.id) {
+                let job_id = updated.id;
+                let in_flight = is_in_flight_job(updated.state);
+                if let Some(existing) = self.jobs.iter_mut().find(|j| j.id == job_id) {
                     if *existing == updated {
                         return false;
                     }
@@ -381,14 +425,40 @@ impl AppState {
                 } else {
                     self.jobs.insert(0, updated);
                 }
-                let in_flight: HashSet<JobId> = self
-                    .jobs
-                    .iter()
-                    .filter(|j| is_in_flight_job(j.state))
-                    .map(|j| j.id)
-                    .collect();
-                self.progress.retain(|id, _| in_flight.contains(id));
+                if !in_flight {
+                    self.progress.remove(&job_id);
+                }
+                self.rebuild_job_filter();
+                self.rebuild_sidebar_counts();
                 self.ensure_selection();
+                true
+            }
+            BackendEvent::SubscriptionsUpdated(subs) => {
+                let minute_changed = if self.backend.is_some() {
+                    let prev_min = self.snapshot_now_ms.map(|ms| ms / 60_000);
+                    let now = crate::backend::now_ms();
+                    self.snapshot_now_ms = Some(now);
+                    prev_min != Some(now / 60_000)
+                } else {
+                    false
+                };
+                let subs_changed = self.subscriptions != subs;
+                if !subs_changed && !minute_changed {
+                    return false;
+                }
+                if subs_changed {
+                    self.subscriptions = subs;
+                    let sub_ids: HashSet<SubscriptionId> =
+                        self.subscriptions.iter().map(|s| s.id).collect();
+                    if self
+                        .hovered_subscription_id
+                        .is_some_and(|id| !sub_ids.contains(&id))
+                    {
+                        self.hovered_subscription_id = None;
+                    }
+                    self.rebuild_sidebar_counts();
+                    self.ensure_selection();
+                }
                 true
             }
             BackendEvent::MediaDetailsLoaded {
@@ -493,21 +563,39 @@ impl AppState {
     }
 
     /// Drains any pending backend events without blocking the UI thread.
-    pub(crate) fn poll_backend(&mut self, _clock_s: f64, tx: &mut rune::Tx) -> bool {
+    pub(crate) fn poll_backend(&mut self, clock_s: f64, tx: &mut rune::Tx) -> bool {
         let mut events = Vec::new();
         if let Some(backend) = &self.backend {
             while let Some(event) = backend.try_recv() {
                 events.push(event);
             }
         }
-        if events.is_empty() {
-            return false;
-        }
         let mut dirty = false;
+        if self.section == Section::Subscriptions
+            && self.backend.is_some()
+            && self
+                .last_sub_clock_s
+                .is_none_or(|prev| clock_s - prev >= 60.0)
+        {
+            self.last_sub_clock_s = Some(clock_s);
+            let prev_min = self.snapshot_now_ms.map(|ms| ms / 60_000);
+            let now = crate::backend::now_ms();
+            self.snapshot_now_ms = Some(now);
+            if prev_min != Some(now / 60_000) {
+                dirty = true;
+            }
+        }
+        if events.is_empty() {
+            return dirty;
+        }
         for event in events {
             dirty |= self.apply_backend_event(event, Some(tx));
         }
         dirty
+    }
+
+    fn should_load_media_details(&self, media_id: MediaId) -> bool {
+        self.inspector_open || self.expanded_media_id == Some(media_id)
     }
 
     fn save_setting(&self, key: &str, value: &str) {
@@ -553,12 +641,18 @@ impl AppState {
         self.hovered_job_id = None;
         self.hovered_media_id = None;
         self.hovered_subscription_id = None;
+        if section == Section::Subscriptions && self.backend.is_some() {
+            self.snapshot_now_ms = Some(crate::backend::now_ms());
+            self.last_sub_clock_s = None;
+        }
         self.close_selects();
+        self.rebuild_job_filter();
+        self.rebuild_sidebar_counts();
         self.ensure_selection();
     }
 
     /// Closes all dropdown select menus.
-    pub(crate) fn close_selects(&mut self) {
+    pub(crate) const fn close_selects(&mut self) {
         self.quality_select_open = false;
         self.format_select_open = false;
         self.cookies_select_open = false;
@@ -583,13 +677,15 @@ impl AppState {
         }
     }
 
-    /// Selects a media item and lazily loads its details if not cached.
+    /// Selects a media item and lazily loads its details when visible in the inspector or card.
     pub(crate) fn select_media(&mut self, media_id: MediaId) {
         if self.selected_media_id != Some(media_id) {
             self.transcript_show_all = false;
         }
         self.selected_media_id = Some(media_id);
-        self.request_media_details_if_missing(media_id);
+        if self.should_load_media_details(media_id) {
+            self.request_media_details_if_missing(media_id);
+        }
     }
 
     /// Toggles inline expansion for a media card and lazily loads its details when opening.
@@ -885,6 +981,8 @@ impl AppState {
         } else {
             self.jobs.retain(|job| job.id != job_id);
             self.progress.remove(&job_id);
+            self.rebuild_job_filter();
+            self.rebuild_sidebar_counts();
             self.ensure_selection();
             self.notice = Some("Preview mode: removed job from queue.".to_owned());
         }
@@ -902,7 +1000,11 @@ impl AppState {
         let states = match self.section {
             Section::QueueCompleted => vec![JobState::Completed],
             Section::QueueFailed => vec![JobState::Failed, JobState::Cancelled],
-            _ => return,
+            Section::QueueActive
+            | Section::LibraryAll
+            | Section::LibraryTranscripts
+            | Section::Subscriptions
+            | Section::Tools => return,
         };
         if let Some(backend) = &self.backend {
             backend.send(BackendCommand::ClearJobs(states));
@@ -919,6 +1021,8 @@ impl AppState {
                 self.progress.remove(&id);
             }
             let cleared = before.saturating_sub(self.jobs.len());
+            self.rebuild_job_filter();
+            self.rebuild_sidebar_counts();
             self.ensure_selection();
             let noun = if cleared == 1 { "job" } else { "jobs" };
             self.notice = Some(format!("Preview mode: cleared {cleared} {noun}."));
@@ -935,6 +1039,7 @@ impl AppState {
             self.media_details.remove(&media_id);
             self.pending_media_details.remove(&media_id);
             self.media_search_index.remove(&media_id);
+            self.rebuild_sidebar_counts();
             self.ensure_selection();
             self.notice = Some("Preview mode: removed item from library.".to_owned());
         }
@@ -987,6 +1092,7 @@ impl AppState {
             backend.send(BackendCommand::DeleteSubscription(id));
         } else {
             self.subscriptions.retain(|sub| sub.id != id);
+            self.rebuild_sidebar_counts();
             self.ensure_selection();
             self.notice = Some("Preview mode: removed subscription.".to_owned());
         }
@@ -1239,19 +1345,82 @@ impl AppState {
         }
     }
 
-    /// Returns jobs belonging to the active queue section.
-    #[must_use]
-    pub(crate) fn filtered_jobs(&self) -> Vec<&JobRecord> {
-        self.jobs
-            .iter()
-            .filter(|job| match self.section {
+    /// Recomputes cached filtered job indices for the active section.
+    pub(crate) fn rebuild_job_filter(&mut self) {
+        self.filtered_job_indices.clear();
+        for (idx, job) in self.jobs.iter().enumerate() {
+            let include = match self.section {
                 Section::QueueActive => is_active_job(job.state),
                 Section::QueueCompleted => job.state == JobState::Completed,
                 Section::QueueFailed => {
                     matches!(job.state, JobState::Failed | JobState::Cancelled)
                 }
-                _ => true,
-            })
+                Section::LibraryAll
+                | Section::LibraryTranscripts
+                | Section::Subscriptions
+                | Section::Tools => true,
+            };
+            if include {
+                self.filtered_job_indices.push(idx);
+            }
+        }
+    }
+
+    /// Recomputes cached sidebar badge counts in a single pass.
+    pub(crate) fn rebuild_sidebar_counts(&mut self) {
+        let (media_count, transcript_count) = self.store_counts.unwrap_or_else(|| {
+            let transcripts = self
+                .media_meta
+                .values()
+                .filter(|meta| meta.has_transcript)
+                .count();
+            (self.media.len(), transcripts)
+        });
+        let mut counts = SidebarCounts {
+            media_count,
+            transcript_count,
+            subscriptions_count: self.subscriptions.len(),
+            ..SidebarCounts::default()
+        };
+        for job in &self.jobs {
+            if is_active_job(job.state) {
+                counts.active_jobs += 1;
+            } else if job.state == JobState::Completed {
+                counts.completed_jobs += 1;
+            } else if matches!(job.state, JobState::Failed | JobState::Cancelled) {
+                counts.failed_jobs += 1;
+            }
+        }
+        self.cached_sidebar_counts = counts;
+    }
+
+    /// Recomputes all derived view caches (job filter, media search index, media filter, sidebar counts).
+    pub(crate) fn rebuild_derived_caches(&mut self) {
+        self.rebuild_job_filter();
+        self.rebuild_media_search_index();
+        self.rebuild_media_filter();
+        self.rebuild_sidebar_counts();
+    }
+
+    /// Returns cached indices into `self.jobs` matching the active queue section (zero allocations).
+    #[must_use]
+    pub(crate) fn filtered_job_indices(&self) -> &[usize] {
+        &self.filtered_job_indices
+    }
+
+    /// Returns cached indices into `self.media` matching the active library section and query.
+    #[must_use]
+    pub(crate) fn filtered_media_indices(&self) -> &[usize] {
+        &self.filtered_media_indices
+    }
+
+    /// Returns jobs belonging to the active queue section using cached indices.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn filtered_jobs(&self) -> Vec<&JobRecord> {
+        self.filtered_job_indices
+            .iter()
+            .filter_map(|&idx| self.jobs.get(idx))
             .collect()
     }
 
@@ -1322,6 +1491,7 @@ impl AppState {
     }
 
     /// Returns cached media items matching the active library section and search query.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn filtered_media(&self) -> Vec<&MediaRecord> {
         self.filtered_media_indices
@@ -1330,50 +1500,27 @@ impl AppState {
             .collect()
     }
 
-    /// Computes all sidebar badge counts using exact store totals when loaded.
+    /// Returns cached sidebar badge counts (zero scans per frame).
     #[must_use]
-    pub(crate) fn sidebar_counts(&self) -> SidebarCounts {
-        let (media_count, transcript_count) = self.store_counts.unwrap_or_else(|| {
-            let transcripts = self
-                .media_meta
-                .values()
-                .filter(|meta| meta.has_transcript)
-                .count();
-            (self.media.len(), transcripts)
-        });
-        let mut counts = SidebarCounts {
-            media_count,
-            transcript_count,
-            subscriptions_count: self.subscriptions.len(),
-            ..SidebarCounts::default()
-        };
-        for job in &self.jobs {
-            if is_active_job(job.state) {
-                counts.active_jobs += 1;
-            } else if job.state == JobState::Completed {
-                counts.completed_jobs += 1;
-            } else if matches!(job.state, JobState::Failed | JobState::Cancelled) {
-                counts.failed_jobs += 1;
-            }
-        }
-        counts
+    pub(crate) const fn sidebar_counts(&self) -> SidebarCounts {
+        self.cached_sidebar_counts
     }
 
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn count_active_jobs(&self) -> usize {
+    pub(crate) const fn count_active_jobs(&self) -> usize {
         self.sidebar_counts().active_jobs
     }
 
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn count_completed_jobs(&self) -> usize {
+    pub(crate) const fn count_completed_jobs(&self) -> usize {
         self.sidebar_counts().completed_jobs
     }
 
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn count_failed_jobs(&self) -> usize {
+    pub(crate) const fn count_failed_jobs(&self) -> usize {
         self.sidebar_counts().failed_jobs
     }
 
@@ -1398,7 +1545,11 @@ impl AppState {
     pub(crate) fn move_selection(&mut self, down: bool) {
         match self.section {
             Section::QueueActive | Section::QueueCompleted | Section::QueueFailed => {
-                let ids: Vec<JobId> = self.filtered_jobs().iter().map(|j| j.id).collect();
+                let ids: Vec<JobId> = self
+                    .filtered_job_indices
+                    .iter()
+                    .filter_map(|&idx| self.jobs.get(idx).map(|j| j.id))
+                    .collect();
                 if ids.is_empty() {
                     self.selected_job_id = None;
                     return;
@@ -1414,7 +1565,11 @@ impl AppState {
                 self.selected_job_id = Some(ids[next_idx]);
             }
             Section::LibraryAll | Section::LibraryTranscripts => {
-                let ids: Vec<MediaId> = self.filtered_media().iter().map(|m| m.id).collect();
+                let ids: Vec<MediaId> = self
+                    .filtered_media_indices
+                    .iter()
+                    .filter_map(|&idx| self.media.get(idx).map(|m| m.id))
+                    .collect();
                 if ids.is_empty() {
                     self.selected_media_id = None;
                     return;
@@ -1432,7 +1587,9 @@ impl AppState {
                     self.transcript_show_all = false;
                 }
                 self.selected_media_id = Some(next_id);
-                self.request_media_details_if_missing(next_id);
+                if self.should_load_media_details(next_id) {
+                    self.request_media_details_if_missing(next_id);
+                }
             }
             Section::Subscriptions => {
                 let ids: Vec<SubscriptionId> = self.subscriptions.iter().map(|s| s.id).collect();
@@ -1458,7 +1615,11 @@ impl AppState {
         self.rebuild_media_filter();
         match self.section {
             Section::QueueActive | Section::QueueCompleted | Section::QueueFailed => {
-                let visible_ids: Vec<JobId> = self.filtered_jobs().iter().map(|j| j.id).collect();
+                let visible_ids: Vec<JobId> = self
+                    .filtered_job_indices
+                    .iter()
+                    .filter_map(|&idx| self.jobs.get(idx).map(|j| j.id))
+                    .collect();
                 if !self
                     .selected_job_id
                     .is_some_and(|id| visible_ids.contains(&id))
@@ -1467,8 +1628,11 @@ impl AppState {
                 }
             }
             Section::LibraryAll | Section::LibraryTranscripts => {
-                let visible_ids: Vec<MediaId> =
-                    self.filtered_media().iter().map(|m| m.id).collect();
+                let visible_ids: Vec<MediaId> = self
+                    .filtered_media_indices
+                    .iter()
+                    .filter_map(|&idx| self.media.get(idx).map(|m| m.id))
+                    .collect();
                 if !self
                     .selected_media_id
                     .is_some_and(|id| visible_ids.contains(&id))
@@ -1476,7 +1640,9 @@ impl AppState {
                     self.selected_media_id = visible_ids.first().copied();
                     self.transcript_show_all = false;
                 }
-                if let Some(id) = self.selected_media_id {
+                if let Some(id) = self.selected_media_id
+                    && self.should_load_media_details(id)
+                {
                     self.request_media_details_if_missing(id);
                 }
             }
@@ -1496,7 +1662,7 @@ impl AppState {
 }
 
 #[must_use]
-pub(crate) fn is_active_job(state: JobState) -> bool {
+pub(crate) const fn is_active_job(state: JobState) -> bool {
     matches!(
         state,
         JobState::Queued
@@ -1508,7 +1674,7 @@ pub(crate) fn is_active_job(state: JobState) -> bool {
 }
 
 #[must_use]
-pub(crate) fn is_in_flight_job(state: JobState) -> bool {
+pub(crate) const fn is_in_flight_job(state: JobState) -> bool {
     matches!(
         state,
         JobState::Queued | JobState::Probing | JobState::Downloading | JobState::PostProcessing

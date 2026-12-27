@@ -20,28 +20,25 @@ const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
     "Show in Files"
 };
 
-pub(crate) fn view(state: &AppState, p: Paint) -> El {
+pub(super) fn view(state: &AppState, p: Paint) -> El {
     let body = match state.section {
         Section::QueueActive | Section::QueueCompleted | Section::QueueFailed => {
-            if let Some(job) = state.selected_job() {
-                let progress = state.progress.get(&job.id);
-                job_inspector(job, progress, p)
-            } else {
-                empty_inspector("Select a job to inspect details.", p)
-            }
+            state.selected_job().map_or_else(
+                || empty_inspector("Select a job to inspect details.", p),
+                |job| job_inspector(job, state.progress.get(&job.id), p),
+            )
         }
-        Section::LibraryAll | Section::LibraryTranscripts => {
-            if let Some(media) = state.selected_media() {
+        Section::LibraryAll | Section::LibraryTranscripts => state.selected_media().map_or_else(
+            || empty_inspector("Select a media item to view its transcript and clips.", p),
+            |media| {
                 let meta = state.media_meta.get(&media.id);
                 let has_transcript = meta.is_some_and(|m| m.has_transcript);
                 let details = state.media_details.get(&media.id);
                 let transcript = details.and_then(|d| d.transcript.as_ref());
                 let clips = details.map_or(&[][..], |d| d.clips.as_slice());
                 media_inspector(state, media, has_transcript, transcript, clips, p)
-            } else {
-                empty_inspector("Select a media item to view its transcript and clips.", p)
-            }
-        }
+            },
+        ),
         Section::Subscriptions | Section::Tools => el(),
     };
 
@@ -74,10 +71,10 @@ fn job_inspector(
     progress: Option<&spool_protocol::ProgressEvent>,
     p: Paint,
 ) -> El {
-    let provenance = match &job.source_agent {
-        Some(agent) => format!("agent:{agent}"),
-        None => "you".to_owned(),
-    };
+    let provenance = job
+        .source_agent
+        .as_deref()
+        .map_or_else(|| "you".to_owned(), |agent| format!("agent:{agent}"));
 
     let mut content = col()
         .w_full()
@@ -100,15 +97,16 @@ fn job_inspector(
             content = content.child(kv_row("Progress", &format!("{pct}%"), false, p));
         }
         if ev.bytes_downloaded > 0 {
-            let bytes_label = if let Some(total) = ev.total_bytes {
-                format!(
-                    "{} / {}",
-                    format_bytes(ev.bytes_downloaded),
-                    format_bytes(total)
-                )
-            } else {
-                format_bytes(ev.bytes_downloaded)
-            };
+            let bytes_label = ev.total_bytes.map_or_else(
+                || format_bytes(ev.bytes_downloaded),
+                |total| {
+                    format!(
+                        "{} / {}",
+                        format_bytes(ev.bytes_downloaded),
+                        format_bytes(total)
+                    )
+                },
+            );
             content = content.child(kv_row("Downloaded", &bytes_label, false, p));
         }
         if job.state != JobState::Paused {

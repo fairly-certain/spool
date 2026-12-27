@@ -10,7 +10,7 @@ use crate::ui::{icons, scroll_pane, status_pill};
 
 const COOKIES_LABELS: &[&str] = &["No cookies", "Brave", "Chrome", "Firefox", "Safari", "Edge"];
 
-pub(crate) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
+pub(super) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
     let header = row()
         .w_full()
         .items_center()

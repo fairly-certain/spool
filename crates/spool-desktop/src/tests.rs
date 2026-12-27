@@ -8,10 +8,10 @@ use spool_protocol::{
     SubscriptionRecord, ToolKind, TranscriptRecord, VideoQuality,
 };
 
-use crate::backend::{BackendEvent, StoreSnapshot};
+use crate::backend::{BackendCommand, BackendEvent, BackendHandle, StoreSnapshot};
 use crate::fixtures::{scene_doctor_degraded, scene_library_transcript, scene_queue_active};
 use crate::state::{MediaDetails, Section, TRANSCRIPT_SNIPPET_CHARS};
-use crate::ui::{format_duration, format_relative_time};
+use crate::ui::{format_bytes, format_duration, format_relative_time};
 
 #[test]
 fn queue_active_fixture_has_expected_counts_and_selection() {
@@ -514,4 +514,110 @@ fn transcript_updated_at_ms_change_invalidates_cached_details() {
     };
     assert!(lib.apply_backend_event(BackendEvent::Loaded(snap), None));
     assert!(!lib.media_details.contains_key(&first_id));
+}
+
+#[test]
+fn format_bytes_renders_small_and_large_sizes() {
+    assert_eq!(format_bytes(0), "0 B");
+    assert_eq!(format_bytes(1), "1 B");
+    assert_eq!(format_bytes(512), "512 B");
+    assert_eq!(format_bytes(1_023), "1023 B");
+    assert_eq!(format_bytes(1_024), "1 KB");
+    assert_eq!(format_bytes(1_572_864), "1.5 MB");
+    assert_eq!(format_bytes(2_147_483_648), "2.00 GB");
+}
+
+#[test]
+fn media_details_only_requested_when_inspector_open_or_card_expanded() {
+    let mut state = scene_library_transcript();
+    let (mock, cmd_rx, _evt_tx) = BackendHandle::mock();
+    state.set_backend_for_test(mock);
+
+    let uncached_id = state.media[2].id;
+    assert!(!state.media_details.contains_key(&uncached_id));
+
+    state.inspector_open = false;
+    state.expanded_media_id = None;
+    state.selected_media_id = Some(uncached_id);
+
+    // Collapsed row + closed inspector must NOT dispatch LoadMediaDetails.
+    state.ensure_selection();
+    state.select_media(uncached_id);
+    assert!(cmd_rx.try_recv().is_err());
+
+    state.search_query = rune::TextEdit::new("Zero-Allocation");
+    state.on_search_query_changed();
+    // Only SearchTranscripts should have been sent, never LoadMediaDetails.
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        assert!(!matches!(cmd, BackendCommand::LoadMediaDetails(_)));
+    }
+
+    // Opening the inspector dispatches LoadMediaDetails for the selected media item.
+    state.toggle_inspector();
+    assert!(state.inspector_open);
+    let cmd = cmd_rx.try_recv().unwrap();
+    assert!(matches!(cmd, BackendCommand::LoadMediaDetails(id) if id == uncached_id));
+    assert!(cmd_rx.try_recv().is_err());
+
+    // Closing the inspector and expanding the card also dispatches LoadMediaDetails when uncached.
+    let mut state2 = scene_library_transcript();
+    let (mock2, cmd_rx2, _evt_tx2) = BackendHandle::mock();
+    state2.set_backend_for_test(mock2);
+    state2.inspector_open = false;
+    state2.expanded_media_id = None;
+    state2.selected_media_id = Some(uncached_id);
+    state2.ensure_selection();
+    assert!(cmd_rx2.try_recv().is_err());
+
+    state2.toggle_media_expanded(uncached_id);
+    let cmd2 = cmd_rx2.try_recv().unwrap();
+    assert!(matches!(cmd2, BackendCommand::LoadMediaDetails(id) if id == uncached_id));
+}
+
+#[test]
+fn targeted_jobs_and_subscriptions_events_update_caches_without_loaded() {
+    let mut state = scene_queue_active();
+    let active_id = state.jobs[0].id;
+    let completed_job = state.jobs[2].clone();
+    assert_eq!(state.filtered_job_indices(), &[0, 1]);
+    assert_eq!(state.sidebar_counts().active_jobs, 2);
+    assert_eq!(state.sidebar_counts().completed_jobs, 1);
+    assert_eq!(state.sidebar_counts().failed_jobs, 0);
+    assert_eq!(state.sidebar_counts().subscriptions_count, 0);
+    assert!(state.progress.contains_key(&active_id));
+
+    // JobsUpdated removes active jobs, keeps only completed, and prunes progress & stale flags.
+    state.hovered_job_id = Some(active_id);
+    state.expanded_job_id = Some(active_id);
+    assert!(state.apply_backend_event(BackendEvent::JobsUpdated(vec![completed_job]), None));
+    assert!(state.filtered_job_indices().is_empty());
+    assert_eq!(state.sidebar_counts().active_jobs, 0);
+    assert_eq!(state.sidebar_counts().completed_jobs, 1);
+    assert!(state.progress.is_empty());
+    assert!(state.hovered_job_id.is_none());
+    assert!(state.expanded_job_id.is_none());
+
+    state.set_section(Section::QueueCompleted);
+    assert_eq!(state.filtered_job_indices(), &[0]);
+
+    // Identical JobsUpdated returns false (not dirty).
+    let jobs_clone = state.jobs.clone();
+    assert!(!state.apply_backend_event(BackendEvent::JobsUpdated(jobs_clone), None));
+
+    // SubscriptionsUpdated updates cached count and prunes stale hover without Loaded.
+    let sub_a = SubscriptionId::new();
+    let sub_b = SubscriptionId::new();
+    state.hovered_subscription_id = Some(sub_a);
+    let subs = vec![SubscriptionRecord {
+        id: sub_b,
+        url: "https://www.youtube.com/@example-b".to_owned(),
+        title: Some("Example B".to_owned()),
+        preset: Preset::Best,
+        last_checked_ms: Some(1_000),
+        created_at_ms: 1_000,
+    }];
+    assert!(state.apply_backend_event(BackendEvent::SubscriptionsUpdated(subs.clone()), None));
+    assert_eq!(state.sidebar_counts().subscriptions_count, 1);
+    assert!(state.hovered_subscription_id.is_none());
+    assert!(!state.apply_backend_event(BackendEvent::SubscriptionsUpdated(subs), None));
 }

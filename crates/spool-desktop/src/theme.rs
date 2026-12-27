@@ -140,37 +140,37 @@ impl Paint {
     }
 
     #[must_use]
-    pub(crate) fn bg_shell(self) -> Color {
+    pub(crate) const fn bg_shell(self) -> Color {
         self.k.c.bg_deep
     }
 
     #[must_use]
-    pub(crate) fn bg_base(self) -> Color {
+    pub(crate) const fn bg_base(self) -> Color {
         self.k.c.bg_base
     }
 
     #[must_use]
-    pub(crate) fn bg_subtle(self) -> Color {
+    pub(crate) const fn bg_subtle(self) -> Color {
         self.k.c.layer_01
     }
 
     #[must_use]
-    pub(crate) fn bg_elevated(self) -> Color {
+    pub(crate) const fn bg_elevated(self) -> Color {
         self.k.c.layer_02
     }
 
     #[must_use]
-    pub(crate) fn text(self) -> Color {
+    pub(crate) const fn text(self) -> Color {
         self.k.c.text_base
     }
 
     #[must_use]
-    pub(crate) fn muted(self) -> Color {
+    pub(crate) const fn muted(self) -> Color {
         self.k.c.text_muted
     }
 
     #[must_use]
-    pub(crate) fn border(self) -> Color {
+    pub(crate) const fn border(self) -> Color {
         self.k.c.border_muted
     }
 
@@ -180,27 +180,27 @@ impl Paint {
     }
 
     #[must_use]
-    pub(crate) fn success_colors(self) -> StateColors {
+    pub(crate) const fn success_colors(self) -> StateColors {
         self.success
     }
 
     #[must_use]
-    pub(crate) fn warning_colors(self) -> StateColors {
+    pub(crate) const fn warning_colors(self) -> StateColors {
         self.warning
     }
 
     #[must_use]
-    pub(crate) fn danger_colors(self) -> StateColors {
+    pub(crate) const fn danger_colors(self) -> StateColors {
         self.danger
     }
 
     #[must_use]
-    pub(crate) fn info_colors(self) -> StateColors {
+    pub(crate) const fn info_colors(self) -> StateColors {
         self.info
     }
 
     #[must_use]
-    pub(crate) fn page_title(self) -> TextStyle {
+    pub(crate) const fn page_title(self) -> TextStyle {
         TextStyle {
             size: 18.0,
             tracking: -0.2,
@@ -210,7 +210,7 @@ impl Paint {
     }
 
     #[must_use]
-    pub(crate) fn detail_title(self) -> TextStyle {
+    pub(crate) const fn detail_title(self) -> TextStyle {
         TextStyle {
             size: 15.0,
             tracking: -0.1,
@@ -220,12 +220,12 @@ impl Paint {
     }
 
     #[must_use]
-    pub(crate) fn card_title(self) -> TextStyle {
+    pub(crate) const fn card_title(self) -> TextStyle {
         self.k.ty.ui_medium
     }
 
     #[must_use]
-    pub(crate) fn label(self) -> TextStyle {
+    pub(crate) const fn label(self) -> TextStyle {
         self.k.ty.small_medium
     }
 
