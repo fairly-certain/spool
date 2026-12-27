@@ -26,6 +26,7 @@ use spool_store::SpoolStore;
 const DEFAULT_GRAB_TIMEOUT: Duration = Duration::from_secs(60 * 30);
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_LIST_ROWS: usize = 200;
+const MAX_CONCURRENT_DOWNLOADS: usize = 3;
 
 const STOP_NONE: u8 = 0;
 const STOP_PAUSE: u8 = 1;
@@ -117,6 +118,16 @@ pub(crate) enum BackendEvent {
     Error(String),
 }
 
+/// Work item dispatched from the coordinator to the bounded download worker pool.
+#[derive(Debug)]
+struct DownloadWork {
+    job_id: JobId,
+    url: String,
+    preset: Preset,
+    quality: Option<VideoQuality>,
+    output_format: Option<OutputFormat>,
+}
+
 /// Non-blocking handle owned by `AppState` in live desktop mode.
 pub(crate) struct BackendHandle {
     tx: Sender<BackendCommand>,
@@ -142,16 +153,43 @@ impl std::fmt::Debug for BackendHandle {
 impl BackendHandle {
     #[expect(
         clippy::disallowed_methods,
-        reason = "home(backend-worker): BackendHandle owns and joins worker threads on Drop"
+        reason = "home(desktop-backend): BackendHandle owns and joins coordinator, download pool, and socket threads on Drop"
     )]
     pub(crate) fn spawn() -> Self {
         let paths = SpoolPaths::resolve();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (evt_tx, evt_rx) = mpsc::channel();
+        let (dl_tx, dl_rx) = mpsc::channel::<DownloadWork>();
+        let dl_rx = Arc::new(std::sync::Mutex::new(dl_rx));
         let cancel_flags: CancelMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let stop_modes: StopModeMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let waker: SharedWaker = Arc::new(std::sync::Mutex::new(None));
         let shutdown = Arc::new(AtomicBool::new(false));
+
+        let mut dl_workers = Vec::with_capacity(MAX_CONCURRENT_DOWNLOADS);
+        for idx in 0..MAX_CONCURRENT_DOWNLOADS {
+            let dl_paths = paths.clone();
+            let dl_rx = Arc::clone(&dl_rx);
+            let dl_evt = evt_tx.clone();
+            let dl_cancels = Arc::clone(&cancel_flags);
+            let dl_stop_modes = Arc::clone(&stop_modes);
+            let dl_waker = Arc::clone(&waker);
+            if let Ok(handle) = std::thread::Builder::new()
+                .name(format!("spool-dl-{idx}"))
+                .spawn(move || {
+                    run_download_worker(
+                        dl_paths,
+                        dl_rx,
+                        dl_evt,
+                        dl_cancels,
+                        dl_stop_modes,
+                        dl_waker,
+                    );
+                })
+            {
+                dl_workers.push(handle);
+            }
+        }
 
         let worker_paths = paths.clone();
         let worker_evt = evt_tx;
@@ -162,6 +200,8 @@ impl BackendHandle {
             run_worker(
                 worker_paths,
                 cmd_rx,
+                dl_tx,
+                dl_workers,
                 worker_evt,
                 worker_cancels,
                 worker_stop_modes,
@@ -199,30 +239,12 @@ impl BackendHandle {
     }
 
     pub(crate) fn pause_job(&self, job_id: JobId) {
-        if let Ok(modes) = self.stop_modes.lock()
-            && let Some(mode) = modes.get(&job_id)
-        {
-            mode.store(STOP_PAUSE, Ordering::SeqCst);
-        }
-        if let Ok(flags) = self.cancel_flags.lock()
-            && let Some(flag) = flags.get(&job_id)
-        {
-            flag.store(true, Ordering::SeqCst);
-        }
+        set_stop_state(&self.cancel_flags, &self.stop_modes, job_id, STOP_PAUSE);
     }
 
     pub(crate) fn send(&self, cmd: BackendCommand) {
         if let BackendCommand::CancelJob(job_id) = cmd {
-            if let Ok(modes) = self.stop_modes.lock()
-                && let Some(mode) = modes.get(&job_id)
-            {
-                mode.store(STOP_CANCEL, Ordering::SeqCst);
-            }
-            if let Ok(flags) = self.cancel_flags.lock()
-                && let Some(flag) = flags.get(&job_id)
-            {
-                flag.store(true, Ordering::SeqCst);
-            }
+            set_stop_state(&self.cancel_flags, &self.stop_modes, job_id, STOP_CANCEL);
         }
         drop(self.tx.send(cmd));
     }
@@ -245,9 +267,165 @@ impl Drop for BackendHandle {
     }
 }
 
+fn register_cancel_state(cancel_flags: &CancelMap, stop_modes: &StopModeMap, job_id: JobId) {
+    if let Ok(mut flags) = cancel_flags.lock() {
+        flags.insert(job_id, Arc::new(AtomicBool::new(false)));
+    }
+    if let Ok(mut modes) = stop_modes.lock() {
+        modes.insert(job_id, Arc::new(AtomicU8::new(STOP_NONE)));
+    }
+}
+
+fn cleanup_cancel_state(cancel_flags: &CancelMap, stop_modes: &StopModeMap, job_id: JobId) {
+    if let Ok(mut flags) = cancel_flags.lock() {
+        flags.remove(&job_id);
+    }
+    if let Ok(mut modes) = stop_modes.lock() {
+        modes.remove(&job_id);
+    }
+}
+
+fn set_stop_state(cancel_flags: &CancelMap, stop_modes: &StopModeMap, job_id: JobId, mode: u8) {
+    if let Ok(modes) = stop_modes.lock()
+        && let Some(entry) = modes.get(&job_id)
+    {
+        entry.store(mode, Ordering::SeqCst);
+    }
+    if let Ok(flags) = cancel_flags.lock()
+        && let Some(flag) = flags.get(&job_id)
+    {
+        flag.store(true, Ordering::SeqCst);
+    }
+}
+
+fn pause_all_active_downloads(cancel_flags: &CancelMap, stop_modes: &StopModeMap) {
+    if let Ok(modes) = stop_modes.lock() {
+        for mode in modes.values() {
+            mode.store(STOP_PAUSE, Ordering::SeqCst);
+        }
+    }
+    if let Ok(flags) = cancel_flags.lock() {
+        for flag in flags.values() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+fn check_queued_work_stopped(
+    store: &SpoolStore,
+    job_id: JobId,
+    cancel_flags: &CancelMap,
+    stop_modes: &StopModeMap,
+) -> Option<u8> {
+    let flag_set = cancel_flags
+        .lock()
+        .ok()
+        .and_then(|flags| flags.get(&job_id).map(|f| f.load(Ordering::SeqCst)))
+        .unwrap_or(false);
+    if flag_set {
+        let mode = stop_modes
+            .lock()
+            .ok()
+            .and_then(|modes| modes.get(&job_id).map(|m| m.load(Ordering::SeqCst)))
+            .unwrap_or(STOP_CANCEL);
+        return Some(mode);
+    }
+    match store.get_job(job_id) {
+        Ok(Some(job)) if job.state == JobState::Queued => None,
+        Ok(Some(_) | None) => Some(STOP_CANCEL),
+        Err(_) => None,
+    }
+}
+
+fn run_download_worker(
+    paths: SpoolPaths,
+    dl_rx: Arc<std::sync::Mutex<Receiver<DownloadWork>>>,
+    evt_tx: Sender<BackendEvent>,
+    cancel_flags: CancelMap,
+    stop_modes: StopModeMap,
+    waker: SharedWaker,
+) {
+    let store = match SpoolStore::open(&paths.db_path) {
+        Ok(store) => store,
+        Err(err) => {
+            emit(
+                &evt_tx,
+                &waker,
+                BackendEvent::Error(format!("Download worker failed to open database: {err}")),
+            );
+            return;
+        }
+    };
+    let doctor = ToolDoctor::standard();
+    let image_cache = ImageCache::new(Arc::new(|| {}));
+    let mut thumb_cache: HashMap<String, Image> = HashMap::new();
+
+    loop {
+        let work = {
+            let Ok(rx) = dl_rx.lock() else {
+                break;
+            };
+            rx.recv()
+        };
+        let Ok(work) = work else {
+            break;
+        };
+
+        if let Some(mode) =
+            check_queued_work_stopped(&store, work.job_id, &cancel_flags, &stop_modes)
+        {
+            cleanup_cancel_state(&cancel_flags, &stop_modes, work.job_id);
+            if mode == STOP_PAUSE {
+                drop(store.transition_job(
+                    work.job_id,
+                    JobState::Paused,
+                    None,
+                    None,
+                    None,
+                    now_ms(),
+                ));
+                if let Ok(snapshot) = load_snapshot(&store, &image_cache, &mut thumb_cache) {
+                    emit(&evt_tx, &waker, BackendEvent::Loaded(snapshot));
+                }
+                emit(
+                    &evt_tx,
+                    &waker,
+                    BackendEvent::Notice("Download paused. Click Resume to continue.".to_owned()),
+                );
+            }
+            continue;
+        }
+
+        handle_grab(
+            &store,
+            &doctor,
+            &paths,
+            GrabRequest {
+                existing_job_id: Some(work.job_id),
+                raw_url: &work.url,
+                preset: work.preset,
+                quality: work.quality,
+                output_format: work.output_format,
+            },
+            &evt_tx,
+            &waker,
+            &cancel_flags,
+            &stop_modes,
+            &image_cache,
+            &mut thumb_cache,
+        );
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "coordinator owns store, channels, worker handles, cancellation maps, and UI waker"
+)]
 fn run_worker(
     paths: SpoolPaths,
     cmd_rx: Receiver<BackendCommand>,
+    dl_tx: Sender<DownloadWork>,
+    dl_workers: Vec<JoinHandle<()>>,
     evt_tx: Sender<BackendEvent>,
     cancel_flags: CancelMap,
     stop_modes: StopModeMap,
@@ -329,26 +507,57 @@ fn run_worker(
                 quality,
                 output_format,
             } => {
-                handle_grab(
-                    &store,
-                    &doctor,
-                    &paths,
-                    GrabRequest {
-                        existing_job_id: None,
-                        raw_url: &url,
-                        preset,
-                        quality: Some(quality),
-                        output_format: Some(output_format),
-                    },
-                    &evt_tx,
-                    &waker,
-                    &cancel_flags,
-                    &stop_modes,
-                    &image_cache,
-                    &mut thumb_cache,
-                );
+                let validated_url = match validate_media_url(&url) {
+                    Ok(url) => url,
+                    Err(err) => {
+                        emit(
+                            &evt_tx,
+                            &waker,
+                            BackendEvent::Error(format!("Invalid URL: {err}")),
+                        );
+                        continue;
+                    }
+                };
+                let now = now_ms();
+                let job_id = JobId::new();
+                let job = JobRecord {
+                    id: job_id,
+                    url: validated_url.as_str().to_owned(),
+                    preset,
+                    state: JobState::Queued,
+                    source_agent: None,
+                    media_id: None,
+                    output_path: None,
+                    error: None,
+                    title: None,
+                    uploader: None,
+                    duration_seconds: None,
+                    thumbnail_path: None,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                };
+                if let Err(err) = store.insert_job(&job) {
+                    emit(
+                        &evt_tx,
+                        &waker,
+                        BackendEvent::Error(format!("Failed to queue job: {err}")),
+                    );
+                    continue;
+                }
+                register_cancel_state(&cancel_flags, &stop_modes, job_id);
+                if let Ok(snapshot) = load_snapshot(&store, &image_cache, &mut thumb_cache) {
+                    emit(&evt_tx, &waker, BackendEvent::Loaded(snapshot));
+                }
+                drop(dl_tx.send(DownloadWork {
+                    job_id,
+                    url: validated_url.as_str().to_owned(),
+                    preset,
+                    quality: Some(quality),
+                    output_format: Some(output_format),
+                }));
             }
             BackendCommand::CancelJob(job_id) => {
+                set_stop_state(&cancel_flags, &stop_modes, job_id, STOP_CANCEL);
                 let now = now_ms();
                 match store.transition_job(job_id, JobState::Cancelled, None, None, None, now) {
                     Ok(_) => {
@@ -382,29 +591,19 @@ fn run_worker(
                         match store.transition_job(job_id, JobState::Queued, None, None, None, now)
                         {
                             Ok(_) => {
+                                register_cancel_state(&cancel_flags, &stop_modes, job_id);
                                 if let Ok(snapshot) =
                                     load_snapshot(&store, &image_cache, &mut thumb_cache)
                                 {
                                     emit(&evt_tx, &waker, BackendEvent::Loaded(snapshot));
                                 }
-                                handle_grab(
-                                    &store,
-                                    &doctor,
-                                    &paths,
-                                    GrabRequest {
-                                        existing_job_id: Some(job_id),
-                                        raw_url: &job.url,
-                                        preset: job.preset,
-                                        quality: Some(quality),
-                                        output_format: Some(output_format),
-                                    },
-                                    &evt_tx,
-                                    &waker,
-                                    &cancel_flags,
-                                    &stop_modes,
-                                    &image_cache,
-                                    &mut thumb_cache,
-                                );
+                                drop(dl_tx.send(DownloadWork {
+                                    job_id,
+                                    url: job.url,
+                                    preset: job.preset,
+                                    quality: Some(quality),
+                                    output_format: Some(output_format),
+                                }));
                             }
                             Err(err) => {
                                 emit(
@@ -446,24 +645,19 @@ fn run_worker(
                             .transition_job(job_id, JobState::Queued, None, None, None, now)
                             .is_ok()
                         {
-                            handle_grab(
-                                &store,
-                                &doctor,
-                                &paths,
-                                GrabRequest {
-                                    existing_job_id: Some(job_id),
-                                    raw_url: &job.url,
-                                    preset: job.preset,
-                                    quality: None,
-                                    output_format: None,
-                                },
-                                &evt_tx,
-                                &waker,
-                                &cancel_flags,
-                                &stop_modes,
-                                &image_cache,
-                                &mut thumb_cache,
-                            );
+                            register_cancel_state(&cancel_flags, &stop_modes, job_id);
+                            if let Ok(snapshot) =
+                                load_snapshot(&store, &image_cache, &mut thumb_cache)
+                            {
+                                emit(&evt_tx, &waker, BackendEvent::Loaded(snapshot));
+                            }
+                            drop(dl_tx.send(DownloadWork {
+                                job_id,
+                                url: job.url,
+                                preset: job.preset,
+                                quality: None,
+                                output_format: None,
+                            }));
                         }
                     }
                     Ok(None) => {
@@ -546,6 +740,13 @@ fn run_worker(
             }
             BackendCommand::Shutdown => break,
         }
+    }
+
+    // Signal active downloads to pause cleanly, close the work queue, and join workers.
+    pause_all_active_downloads(&cancel_flags, &stop_modes);
+    drop(dl_tx);
+    for handle in dl_workers {
+        drop(handle.join());
     }
 }
 
@@ -660,13 +861,44 @@ fn handle_grab(
         (id, None)
     };
 
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let stop_mode = Arc::new(AtomicU8::new(STOP_NONE));
-    if let Ok(mut flags) = cancel_flags.lock() {
-        flags.insert(job_id, Arc::clone(&cancel_flag));
-    }
-    if let Ok(mut modes) = stop_modes.lock() {
-        modes.insert(job_id, Arc::clone(&stop_mode));
+    let cancel_flag = cancel_flags
+        .lock()
+        .ok()
+        .map(|mut flags| {
+            Arc::clone(
+                flags
+                    .entry(job_id)
+                    .or_insert_with(|| Arc::new(AtomicBool::new(false))),
+            )
+        })
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let stop_mode = stop_modes
+        .lock()
+        .ok()
+        .map(|mut modes| {
+            Arc::clone(
+                modes
+                    .entry(job_id)
+                    .or_insert_with(|| Arc::new(AtomicU8::new(STOP_NONE))),
+            )
+        })
+        .unwrap_or_else(|| Arc::new(AtomicU8::new(STOP_NONE)));
+
+    if cancel_flag.load(Ordering::SeqCst) {
+        let mode = stop_mode.load(Ordering::SeqCst);
+        cleanup_cancel_state(cancel_flags, stop_modes, job_id);
+        if mode == STOP_PAUSE {
+            drop(store.transition_job(job_id, JobState::Paused, None, None, None, now_ms()));
+            emit(
+                evt_tx,
+                waker,
+                BackendEvent::Notice("Download paused. Click Resume to continue.".to_owned()),
+            );
+            if let Ok(snapshot) = load_snapshot(store, image_cache, thumb_cache) {
+                emit(evt_tx, waker, BackendEvent::Loaded(snapshot));
+            }
+        }
+        return;
     }
 
     drop(store.transition_job(job_id, JobState::Probing, None, None, None, now_ms()));
@@ -726,12 +958,7 @@ fn handle_grab(
 
     if cancel_flag.load(Ordering::SeqCst) {
         let mode = stop_mode.load(Ordering::SeqCst);
-        if let Ok(mut flags) = cancel_flags.lock() {
-            flags.remove(&job_id);
-        }
-        if let Ok(mut modes) = stop_modes.lock() {
-            modes.remove(&job_id);
-        }
+        cleanup_cancel_state(cancel_flags, stop_modes, job_id);
         if mode == STOP_PAUSE {
             drop(store.transition_job(job_id, JobState::Paused, None, None, None, now_ms()));
             emit(
@@ -798,12 +1025,7 @@ fn handle_grab(
     );
 
     let mode = stop_mode.load(Ordering::SeqCst);
-    if let Ok(mut flags) = cancel_flags.lock() {
-        flags.remove(&job_id);
-    }
-    if let Ok(mut modes) = stop_modes.lock() {
-        modes.remove(&job_id);
-    }
+    cleanup_cancel_state(cancel_flags, stop_modes, job_id);
 
     match result {
         Ok(grab) => {
@@ -1115,5 +1337,91 @@ fn default_library_dir() -> PathBuf {
         home.join("Movies").join("Spool")
     } else {
         home.join("Videos").join("Spool")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_queued_job(id: JobId) -> JobRecord {
+        JobRecord {
+            id,
+            url: "https://example.com/watch?v=1".to_owned(),
+            preset: Preset::Best,
+            state: JobState::Queued,
+            source_agent: None,
+            media_id: None,
+            output_path: None,
+            error: None,
+            title: None,
+            uploader: None,
+            duration_seconds: None,
+            thumbnail_path: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn download_pool_constant_and_queued_cancel_state() {
+        assert_eq!(MAX_CONCURRENT_DOWNLOADS, 3);
+
+        let store = SpoolStore::open_in_memory().unwrap();
+        let cancel_flags: CancelMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let stop_modes: StopModeMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let (dl_tx, dl_rx) = mpsc::channel::<DownloadWork>();
+        let dl_rx = Arc::new(std::sync::Mutex::new(dl_rx));
+
+        let active_id = JobId::new();
+        let cancelled_id = JobId::new();
+        store.insert_job(&sample_queued_job(active_id)).unwrap();
+        store.insert_job(&sample_queued_job(cancelled_id)).unwrap();
+        register_cancel_state(&cancel_flags, &stop_modes, active_id);
+        register_cancel_state(&cancel_flags, &stop_modes, cancelled_id);
+
+        dl_tx
+            .send(DownloadWork {
+                job_id: active_id,
+                url: "https://example.com/watch?v=1".to_owned(),
+                preset: Preset::Best,
+                quality: Some(VideoQuality::Best),
+                output_format: Some(OutputFormat::Mp4),
+            })
+            .unwrap();
+        dl_tx
+            .send(DownloadWork {
+                job_id: cancelled_id,
+                url: "https://example.com/watch?v=2".to_owned(),
+                preset: Preset::Best,
+                quality: Some(VideoQuality::Best),
+                output_format: Some(OutputFormat::Mp4),
+            })
+            .unwrap();
+
+        // Cancel second job while still queued.
+        set_stop_state(&cancel_flags, &stop_modes, cancelled_id, STOP_CANCEL);
+        store
+            .transition_job(cancelled_id, JobState::Cancelled, None, None, None, 2_000)
+            .unwrap();
+
+        let first = dl_rx.lock().unwrap().recv().unwrap();
+        assert_eq!(first.job_id, active_id);
+        assert_eq!(
+            check_queued_work_stopped(&store, first.job_id, &cancel_flags, &stop_modes),
+            None
+        );
+
+        let second = dl_rx.lock().unwrap().recv().unwrap();
+        assert_eq!(second.job_id, cancelled_id);
+        assert_eq!(
+            check_queued_work_stopped(&store, second.job_id, &cancel_flags, &stop_modes),
+            Some(STOP_CANCEL)
+        );
+
+        cleanup_cancel_state(&cancel_flags, &stop_modes, active_id);
+        cleanup_cancel_state(&cancel_flags, &stop_modes, cancelled_id);
+        assert!(cancel_flags.lock().unwrap().is_empty());
+        assert!(stop_modes.lock().unwrap().is_empty());
     }
 }

@@ -36,8 +36,19 @@ impl ToolProbeReport {
     }
 }
 
-/// Preferred JS runtime search order for `yt-dlp`.
-const JS_RUNTIME_ORDER: [ToolKind; 3] = [ToolKind::Bun, ToolKind::Deno, ToolKind::Node];
+/// Returns `true` when the given Bun version string is within the range supported by `yt-dlp`
+/// (`1.0` through `1.3.*`). Returns `false` for `>= 1.4.0`, `< 1.0`, or unparseable strings.
+#[must_use]
+pub fn is_bun_supported_by_ytdlp(version: &str) -> bool {
+    let mut parts = version.trim().split('.');
+    let (Some(major_str), Some(minor_str)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let (Ok(major), Ok(minor)) = (major_str.parse::<u32>(), minor_str.parse::<u32>()) else {
+        return false;
+    };
+    major == 1 && minor <= 3
+}
 
 /// Locates and verifies `yt-dlp`, the preferred JS runtime (`bun`/`deno`/`node`),
 /// `ffmpeg`, and `ffprobe`.
@@ -112,26 +123,45 @@ impl ToolDoctor {
             .find(|candidate| is_executable(candidate))
     }
 
-    /// Checks `bun`, `deno`, and `node` in preference order and returns the first available runtime.
+    /// Checks `bun`, `deno`, and `node` in preference order and returns the best available runtime.
+    ///
+    /// Prefers `bun` only when its version satisfies [`is_bun_supported_by_ytdlp`] (`1.0`–`1.3.*`).
+    /// Otherwise tries `deno`, then `node`, and finally falls back to the available `bun` runtime
+    /// if neither `deno` nor `node` is installed.
     /// When none are available, returns a single unavailable `ToolKind::Bun` status.
     #[must_use]
     pub fn probe_js_runtime(&self) -> ToolStatus {
-        for tool in JS_RUNTIME_ORDER {
+        let mut unsupported_bun = None;
+        let bun_status = self.probe_one(ToolKind::Bun);
+        if bun_status.available {
+            if bun_status
+                .version
+                .as_deref()
+                .is_some_and(is_bun_supported_by_ytdlp)
+            {
+                return bun_status;
+            }
+            unsupported_bun = Some(bun_status);
+        }
+
+        for tool in [ToolKind::Deno, ToolKind::Node] {
             let status = self.probe_one(tool);
             if status.available {
                 return status;
             }
         }
-        ToolStatus {
+
+        unsupported_bun.unwrap_or_else(|| ToolStatus {
             tool: ToolKind::Bun,
             available: false,
             version: None,
             path: None,
             error: Some("no JS runtime found (checked bun, deno, node)".to_owned()),
-        }
+        })
     }
 
-    /// Resolves the best available JS runtime (`bun` -> `deno` -> `node`) and its binary path.
+    /// Resolves the best available JS runtime (supported `bun` -> `deno` -> `node` -> `bun`)
+    /// and its binary path.
     #[must_use]
     pub fn resolve_js_runtime(&self) -> Option<(ToolKind, PathBuf)> {
         let status = self.probe_js_runtime();
@@ -610,12 +640,61 @@ mod tests {
         assert_eq!(parse_tool_version(ToolKind::Bun, "   \n"), None);
     }
 
+    #[test]
+    fn is_bun_supported_by_ytdlp_checks_major_and_minor() {
+        assert!(is_bun_supported_by_ytdlp("1.0.0"));
+        assert!(is_bun_supported_by_ytdlp("1.3.14"));
+        assert!(is_bun_supported_by_ytdlp("1.3"));
+        assert!(!is_bun_supported_by_ytdlp("1.4.0"));
+        assert!(!is_bun_supported_by_ytdlp("1.4.3"));
+        assert!(!is_bun_supported_by_ytdlp("2.0.0"));
+        assert!(!is_bun_supported_by_ytdlp("0.9.9"));
+        assert!(!is_bun_supported_by_ytdlp(""));
+        assert!(!is_bun_supported_by_ytdlp("1"));
+        assert!(!is_bun_supported_by_ytdlp("unknown"));
+    }
+
     #[cfg(unix)]
     #[test]
-    fn probe_js_runtime_prefers_bun_over_node_and_falls_back() {
+    fn probe_js_runtime_selects_node_when_bun_is_unsupported() {
         let dir = TempDir::new().unwrap();
         write_tool(dir.path(), "bun", "echo '1.4.3'");
         write_tool(dir.path(), "node", "echo 'v26.15.0'");
+
+        let doctor = ToolDoctor::with_search_dirs(vec![], vec![dir.path().to_path_buf()]);
+        let status = doctor.probe_js_runtime();
+        assert_eq!(status.tool, ToolKind::Node);
+        assert!(status.available);
+        assert_eq!(status.version.as_deref(), Some("26.15.0"));
+        assert_eq!(
+            doctor.resolve_js_runtime(),
+            Some((ToolKind::Node, dir.path().join("node")))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_js_runtime_prefers_supported_bun_over_node() {
+        let dir = TempDir::new().unwrap();
+        write_tool(dir.path(), "bun", "echo '1.3.14'");
+        write_tool(dir.path(), "node", "echo 'v26.15.0'");
+
+        let doctor = ToolDoctor::with_search_dirs(vec![], vec![dir.path().to_path_buf()]);
+        let status = doctor.probe_js_runtime();
+        assert_eq!(status.tool, ToolKind::Bun);
+        assert!(status.available);
+        assert_eq!(status.version.as_deref(), Some("1.3.14"));
+        assert_eq!(
+            doctor.resolve_js_runtime(),
+            Some((ToolKind::Bun, dir.path().join("bun")))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_js_runtime_falls_back_to_unsupported_bun_when_alone_and_reports_missing() {
+        let dir = TempDir::new().unwrap();
+        write_tool(dir.path(), "bun", "echo '1.4.3'");
 
         let doctor = ToolDoctor::with_search_dirs(vec![], vec![dir.path().to_path_buf()]);
         let status = doctor.probe_js_runtime();
