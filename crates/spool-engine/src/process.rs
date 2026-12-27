@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::EngineError;
 
-const POLL_BACKOFF_MS: [u64; 3] = [2, 5, 15];
+const POLL_BACKOFF_MS: [u64; 4] = [1, 2, 5, 10];
 const KILL_GRACE_PERIOD: Duration = Duration::from_millis(250);
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_PENDING_LINE_BYTES: usize = 64 * 1024;
@@ -128,7 +128,7 @@ fn run_command_inner(
 
     let stdout_handle = child.stdout.take().map(|stdout| {
         let max_bytes = spec.max_stdout_bytes;
-        std::thread::spawn(move || read_bounded_stream(stdout, max_bytes, line_tx))
+        std::thread::spawn(move || read_bounded_stream(stdout, max_bytes, line_tx.as_ref()))
     });
 
     let stderr_handle = child.stderr.take().map(|stderr| {
@@ -226,7 +226,7 @@ fn join_capture(handle: Option<JoinHandle<StreamCapture>>) -> StreamCapture {
 fn read_bounded_stream<R: Read>(
     mut reader: R,
     max_bytes: usize,
-    line_tx: Option<mpsc::SyncSender<String>>,
+    line_tx: Option<&mpsc::SyncSender<String>>,
 ) -> StreamCapture {
     let mut buf = vec![0u8; READ_CHUNK_BYTES];
     let mut captured = Vec::new();
@@ -254,7 +254,7 @@ fn read_bounded_stream<R: Read>(
                     forward_lines(tx, &mut pending_line, chunk);
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => break,
         }
     }
@@ -349,7 +349,11 @@ fn signal_process_group(child: &mut Child, force: bool) {
             rustix::process::Signal::TERM
         };
         // Best-effort: ESRCH means the process group already exited.
-        let _ = rustix::process::kill_process_group(pgid, signal).ok();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort signal delivery; ESRCH means the process group already exited"
+        )]
+        let _: Result<(), _> = rustix::process::kill_process_group(pgid, signal);
     }
     if force {
         drop(child.kill());

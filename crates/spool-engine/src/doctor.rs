@@ -95,7 +95,7 @@ impl ToolDoctor {
 
     /// Creates a doctor checking an explicit set of tools within explicit search directories.
     #[must_use]
-    pub fn with_search_dirs(tools: Vec<ToolKind>, search_dirs: Vec<PathBuf>) -> Self {
+    pub const fn with_search_dirs(tools: Vec<ToolKind>, search_dirs: Vec<PathBuf>) -> Self {
         Self {
             tools,
             search_dirs,
@@ -130,6 +130,11 @@ impl ToolDoctor {
             }
             let candidate = dir.join(name);
             if is_executable(&candidate) {
+                if tool == ToolKind::Node
+                    && let Some(real) = resolve_mise_node_shim(&candidate)
+                {
+                    return Some(real);
+                }
                 return Some(candidate);
             }
         }
@@ -344,7 +349,7 @@ impl ToolDoctor {
     /// verifies it with `--version`, and only then atomically swaps it into place so a working
     /// `yt-dlp` is never clobbered.
     ///
-    /// On macOS, installs the PyInstaller onedir bundle (`yt-dlp_macos.zip`) into
+    /// On macOS, installs the `PyInstaller` onedir bundle (`yt-dlp_macos.zip`) into
     /// `<dest_dir>/yt-dlp-bundle` and symlinks `<dest_dir>/yt-dlp` to
     /// `yt-dlp-bundle/yt-dlp_macos` for fast warm startup (~0.37s vs ~6s for onefile).
     pub fn install_yt_dlp(&self, dest_dir: &Path) -> Result<PathBuf, EngineError> {
@@ -636,7 +641,7 @@ fn yt_dlp_release_asset() -> Result<&'static str, EngineError> {
     }
 }
 
-fn version_flag(tool: ToolKind) -> &'static str {
+const fn version_flag(tool: ToolKind) -> &'static str {
     match tool {
         ToolKind::YtDlp | ToolKind::Bun | ToolKind::Deno | ToolKind::Node => "--version",
         ToolKind::Ffmpeg | ToolKind::Ffprobe => "-version",
@@ -708,6 +713,72 @@ fn push_unique(dirs: &mut Vec<PathBuf>, candidate: PathBuf) {
     }
 }
 
+fn is_mise_shim(path: &Path, binary_name: &str) -> bool {
+    if path.file_name().and_then(std::ffi::OsStr::to_str) != Some(binary_name) {
+        return false;
+    }
+    let Some(shims_dir) = path.parent() else {
+        return false;
+    };
+    if shims_dir.file_name().and_then(std::ffi::OsStr::to_str) != Some("shims") {
+        return false;
+    }
+    shims_dir
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(std::ffi::OsStr::to_str)
+        == Some("mise")
+}
+
+/// Resolves a `.../mise/shims/node` shim to the real underlying `node` executable without
+/// spawning subprocesses. Returns `None` if `candidate` is not a mise shim, if no real binary
+/// exists, or if multiple distinct installations make the choice ambiguous.
+fn resolve_mise_node_shim(candidate: &Path) -> Option<PathBuf> {
+    if !is_mise_shim(candidate, "node") {
+        return None;
+    }
+
+    if let Ok(target) = std::fs::read_link(candidate) {
+        let resolved = if target.is_absolute() {
+            target
+        } else if let Some(parent) = candidate.parent() {
+            parent.join(target)
+        } else {
+            target
+        };
+        // Modern mise shims symlink directly to the `mise` binary (dispatching by argv[0]).
+        // Only follow a symlink when it actually points to a `node` executable, never `mise`.
+        if resolved.file_name().and_then(|name| name.to_str()) == Some("node")
+            && is_executable(&resolved)
+            && !is_mise_shim(&resolved, "node")
+        {
+            return Some(resolved);
+        }
+    }
+
+    let mise_dir = candidate.parent()?.parent()?;
+    let installs_dir = mise_dir.join("installs").join("node");
+    let entries = std::fs::read_dir(installs_dir).ok()?;
+
+    let mut unique_bins: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let bin = entry.path().join("bin").join("node");
+        if !is_executable(&bin) {
+            continue;
+        }
+        let key = std::fs::canonicalize(&bin).unwrap_or_else(|_| bin.clone());
+        if !unique_bins.iter().any(|(existing, _)| existing == &key) {
+            unique_bins.push((key, bin));
+        }
+    }
+
+    if unique_bins.len() == 1 {
+        return unique_bins.into_iter().next().map(|(_, bin)| bin);
+    }
+
+    None
+}
+
 fn is_executable(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
@@ -738,13 +809,16 @@ fn concise_probe_error(err: &EngineError) -> String {
         EngineError::ProcessFailed {
             exit_code, stderr, ..
         } => {
-            if let Some(line) = first_non_empty_line(stderr) {
-                line
-            } else {
-                format!("exited with code {exit_code}")
-            }
+            first_non_empty_line(stderr).unwrap_or_else(|| format!("exited with code {exit_code}"))
         }
-        other => other.to_string(),
+        other @ (EngineError::InvalidUrl(_)
+        | EngineError::InvalidArgument(_)
+        | EngineError::ToolUnavailable { .. }
+        | EngineError::SpawnFailed { .. }
+        | EngineError::TimedOut { .. }
+        | EngineError::Cancelled { .. }
+        | EngineError::Io { .. }
+        | EngineError::ParseError { .. }) => other.to_string(),
     }
 }
 
@@ -1030,5 +1104,82 @@ mod tests {
         if let Some(dir) = default_spool_bin_dir() {
             assert!(dir.ends_with(".local/share/spool/bin"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_binary_unwraps_mise_node_shim_when_unambiguous() {
+        let dir = TempDir::new().unwrap();
+        let shims = dir.path().join("mise/shims");
+        let install_bin = dir.path().join("mise/installs/node/26.15.0/bin");
+        std::fs::create_dir_all(&shims).unwrap();
+        std::fs::create_dir_all(&install_bin).unwrap();
+        write_tool(&shims, "node", "echo 'shim'");
+        write_tool(&install_bin, "node", "echo 'v26.15.0'");
+
+        // Symlink alias like mise's `latest` must deduplicate cleanly.
+        let latest_link = dir.path().join("mise/installs/node/latest");
+        std::os::unix::fs::symlink(dir.path().join("mise/installs/node/26.15.0"), &latest_link)
+            .unwrap();
+
+        let doctor = ToolDoctor::with_search_dirs(vec![ToolKind::Node], vec![shims.clone()]);
+        assert_eq!(
+            doctor.resolve_binary(ToolKind::Node),
+            Some(install_bin.join("node"))
+        );
+
+        // Multiple distinct installed versions fall back safely to the shim.
+        let other_bin = dir.path().join("mise/installs/node/20.10.0/bin");
+        std::fs::create_dir_all(&other_bin).unwrap();
+        write_tool(&other_bin, "node", "echo 'v20.10.0'");
+        assert_eq!(
+            doctor.resolve_binary(ToolKind::Node),
+            Some(shims.join("node"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_binary_does_not_unwrap_mise_symlink_to_mise_binary() {
+        let dir = TempDir::new().unwrap();
+        let fake_bin = dir.path().join("bin");
+        let shims = dir.path().join("mise/shims");
+        let install_bin = dir.path().join("mise/installs/node/26.15.0/bin");
+        std::fs::create_dir_all(&fake_bin).unwrap();
+        std::fs::create_dir_all(&shims).unwrap();
+        std::fs::create_dir_all(&install_bin).unwrap();
+        write_tool(&fake_bin, "mise", "echo '2026.11.8'");
+        write_tool(&install_bin, "node", "echo 'v26.15.0'");
+        std::os::unix::fs::symlink(fake_bin.join("mise"), shims.join("node")).unwrap();
+
+        let doctor = ToolDoctor::with_search_dirs(vec![ToolKind::Node], vec![shims.clone()]);
+        assert_eq!(
+            doctor.resolve_binary(ToolKind::Node),
+            Some(install_bin.join("node"))
+        );
+
+        // If no unique node install exists, keep the shim symlink rather than returning `mise`.
+        let other_bin = dir.path().join("mise/installs/node/20.10.0/bin");
+        std::fs::create_dir_all(&other_bin).unwrap();
+        write_tool(&other_bin, "node", "echo 'v20.10.0'");
+        assert_eq!(
+            doctor.resolve_binary(ToolKind::Node),
+            Some(shims.join("node"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_binary_falls_back_to_mise_shim_when_no_install_exists() {
+        let dir = TempDir::new().unwrap();
+        let shims = dir.path().join("mise/shims");
+        std::fs::create_dir_all(&shims).unwrap();
+        write_tool(&shims, "node", "echo 'shim'");
+
+        let doctor = ToolDoctor::with_search_dirs(vec![ToolKind::Node], vec![shims.clone()]);
+        assert_eq!(
+            doctor.resolve_binary(ToolKind::Node),
+            Some(shims.join("node"))
+        );
     }
 }

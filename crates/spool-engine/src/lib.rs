@@ -15,7 +15,10 @@ pub use doctor::{
     ToolDoctor, ToolProbeReport, default_spool_bin_dir, is_bun_supported_by_ytdlp,
     parse_tool_version,
 };
-pub use ffmpeg::{FrameExtractOptions, build_single_frame_args, clip_media, extract_frames};
+pub use ffmpeg::{
+    FrameExtractOptions, build_single_frame_args, clip_media, extract_frames,
+    extract_frames_with_duration,
+};
 pub use process::{CommandOutput, CommandSpec, run_command, run_command_streaming};
 pub use seams::{read_url_from_shelf, resolve_route_proxy, run_offload_grab, send_text_to_shelf};
 pub use ytdlp::{

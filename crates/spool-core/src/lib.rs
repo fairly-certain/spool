@@ -75,7 +75,7 @@ pub fn validate_sub_langs(raw: &str) -> Result<&str, CoreError> {
     Ok(trimmed)
 }
 
-/// Strips WebVTT headers, cue timestamps, inline tags, and collapses adjacent duplicate lines.
+/// Strips `WebVTT` headers, cue timestamps, inline tags, and collapses adjacent duplicate lines.
 #[must_use]
 pub fn clean_vtt_transcript(vtt: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -125,11 +125,11 @@ pub fn clean_vtt_transcript(vtt: &str) -> Vec<String> {
     out
 }
 
-/// Parses a WebVTT document into clean, deduplicated timestamped [`TranscriptSegment`]s.
+/// Parses a `WebVTT` document into clean, deduplicated timestamped [`TranscriptSegment`]s.
 ///
 /// Handles `HH:MM:SS.mmm --> HH:MM:SS.mmm` and `MM:SS.mmm --> MM:SS.mmm` cues (with optional
 /// trailing cue settings), strips inline angle tags and common HTML entities, and collapses
-/// YouTube rolling-caption overlap.
+/// `YouTube` rolling-caption overlap.
 #[must_use]
 pub fn parse_vtt_segments(vtt: &str) -> Vec<TranscriptSegment> {
     parse_cue_segments(vtt, true)
@@ -144,7 +144,7 @@ pub fn parse_srt_segments(srt: &str) -> Vec<TranscriptSegment> {
     parse_cue_segments(srt, false)
 }
 
-/// Auto-detects WebVTT vs SRT input and returns `(segments, plain_text)`.
+/// Auto-detects `WebVTT` vs SRT input and returns `(segments, plain_text)`.
 #[must_use]
 pub fn clean_subtitles(raw: &str) -> (Vec<TranscriptSegment>, String) {
     let trimmed = raw.trim_start_matches('\u{feff}').trim_start();
@@ -203,7 +203,7 @@ pub fn parse_timestamp_seconds(input: &str) -> Result<u64, CoreError> {
 }
 
 /// Validates a clip range against ordering and optional media duration.
-pub fn validate_clip_range(
+pub const fn validate_clip_range(
     start_sec: u64,
     end_sec: u64,
     duration_sec: Option<u64>,
@@ -546,29 +546,25 @@ fn strip_angle_tags(input: &str) -> Cow<'_, str> {
         if let Some(end) = close_idx
             && is_vtt_or_html_tag(&after_open[..end])
         {
-            match &mut out {
-                Some(buf) => buf.push_str(&input[cursor..open]),
-                None => {
-                    let mut buf = String::with_capacity(input.len());
-                    buf.push_str(&input[..open]);
-                    out = Some(buf);
-                }
+            if let Some(buf) = &mut out {
+                buf.push_str(&input[cursor..open]);
+            } else {
+                let mut buf = String::with_capacity(input.len());
+                buf.push_str(&input[..open]);
+                out = Some(buf);
             }
             cursor = open + 1 + end + 1;
             continue;
         }
         if let Some(buf) = &mut out {
-            buf.push_str(&input[cursor..open + 1]);
+            buf.push_str(&input[cursor..=open]);
         }
         cursor = open + 1;
     }
-    match out {
-        Some(mut buf) => {
-            buf.push_str(&input[cursor..]);
-            Cow::Owned(buf)
-        }
-        None => Cow::Borrowed(input),
-    }
+    out.map_or(Cow::Borrowed(input), |mut buf| {
+        buf.push_str(&input[cursor..]);
+        Cow::Owned(buf)
+    })
 }
 
 fn is_vtt_or_html_tag(inner: &str) -> bool {
@@ -645,33 +641,27 @@ fn decode_html_entities(input: &str) -> Cow<'_, str> {
         }
 
         if let Some(ch) = decoded {
-            let buf = match &mut out {
-                Some(buf) => {
-                    buf.push_str(&input[cursor..amp]);
-                    buf
-                }
-                None => {
-                    let mut buf = String::with_capacity(input.len());
-                    buf.push_str(&input[..amp]);
-                    out.insert(buf)
-                }
+            let buf = if let Some(buf) = &mut out {
+                buf.push_str(&input[cursor..amp]);
+                buf
+            } else {
+                let mut buf = String::with_capacity(input.len());
+                buf.push_str(&input[..amp]);
+                out.insert(buf)
             };
             buf.push(ch);
             cursor = end_offset;
         } else {
             if let Some(buf) = &mut out {
-                buf.push_str(&input[cursor..amp + 1]);
+                buf.push_str(&input[cursor..=amp]);
             }
             cursor = amp + 1;
         }
     }
-    match out {
-        Some(mut buf) => {
-            buf.push_str(&input[cursor..]);
-            Cow::Owned(buf)
-        }
-        None => Cow::Borrowed(input),
-    }
+    out.map_or(Cow::Borrowed(input), |mut buf| {
+        buf.push_str(&input[cursor..]);
+        Cow::Owned(buf)
+    })
 }
 
 #[cfg(test)]
@@ -1029,5 +1019,115 @@ Final line\n";
         assert_eq!(segments.len(), 2_000);
         assert!(plain.starts_with("Line & cue 0\nLine & cue 1\n"));
         assert!(plain.ends_with("\nLine & cue 1999"));
+    }
+
+    #[test]
+    fn handles_utf8_cjk_emoji_and_irish_accents_across_text_helpers() {
+        // sanitize_filename preserves CJK, emoji, and Irish fadas while stripping reserved chars.
+        assert_eq!(
+            sanitize_filename("Céad míle fáilte: 東京/動画 🎬?"),
+            "Céad míle fáilte-東京-動画 🎬"
+        );
+        let long_cjk = "漢".repeat(150);
+        let sanitized_cjk = sanitize_filename(&long_cjk);
+        assert_eq!(sanitized_cjk.chars().count(), MAX_FILENAME_CHARS);
+        assert!(sanitized_cjk.chars().all(|c| c == '漢'));
+
+        let long_irish = "é".repeat(150);
+        assert_eq!(
+            sanitize_filename(&long_irish).chars().count(),
+            MAX_FILENAME_CHARS
+        );
+
+        // strip_angle_tags with multi-byte chars immediately adjacent to '<' and '>'.
+        assert_eq!(
+            strip_angle_tags("日本語<c>東京</c>🎬<b>fáilte</b>"),
+            "日本語東京🎬fáilte"
+        );
+        assert_eq!(
+            strip_angle_tags("Seán<00:00:01.250><c.colorFFFFFF>ó</c>中文<3🎉"),
+            "Seánó中文<3🎉"
+        );
+        assert_eq!(strip_angle_tags("á<é"), "á<é");
+        assert_eq!(
+            strip_angle_tags("<v Siobhán>Dia dhuit! ☘️</v>"),
+            "Dia dhuit! ☘️"
+        );
+
+        // decode_html_entities with multi-byte chars adjacent to named and numeric entities.
+        assert_eq!(
+            decode_html_entities("日本語&amp;東京&lt;🎬&gt;&#233;ir&#xE9;&#x1F3AC;"),
+            "日本語&東京<🎬>éiré🎬"
+        );
+        assert_eq!(
+            decode_html_entities("Fáilte&#32;&quot;Céad&quot;&nbsp;míle&apos;s&#8212;動画"),
+            "Fáilte \"Céad\" míle's\u{2014}動画"
+        );
+        assert_eq!(
+            decode_html_entities("動画&unknown;中文&lt;é"),
+            "動画&unknown;中文<é"
+        );
+
+        // clean_vtt_transcript and parse_cue_segments with CJK, emoji, and Irish accents.
+        let vtt = "\u{feff}WEBVTT\n\
+Kind: captions\n\
+Language: ga\n\
+\n\
+00:00:00.000 --> 00:00:02.000\n\
+<c>Céad</c> <00:00:00.500>míle &amp; fáilte ☘️\n\
+\n\
+00:00:02.000 --> 00:00:04.000\n\
+Céad míle &amp; fáilte ☘️\n\
+日本語&lt;字幕&gt;&#x1F3AC;\n\
+\n\
+00:00:04.000 --> 00:00:06.000\n\
+日本語<字幕>🎬\n\
+";
+        let lines = clean_vtt_transcript(vtt);
+        assert_eq!(lines, vec!["Céad míle & fáilte ☘️", "日本語<字幕>🎬"]);
+
+        let vtt_segments = parse_cue_segments(vtt, true);
+        assert_eq!(
+            vtt_segments,
+            vec![
+                TranscriptSegment {
+                    start_ms: 0,
+                    end_ms: 2_000,
+                    text: "Céad míle & fáilte ☘️".to_owned(),
+                },
+                TranscriptSegment {
+                    start_ms: 2_000,
+                    end_ms: 6_000,
+                    text: "日本語<字幕>🎬".to_owned(),
+                },
+            ]
+        );
+
+        let srt = "\
+1
+00:00:00,500 --> 00:00:02,000
+<b>Slán</b>&#32;東京🎉
+
+2
+00:00:02,000 --> 00:00:04,500
+Slán 東京🎉
+Go raibh míle &amp; maith agat
+";
+        let srt_segments = parse_cue_segments(srt, false);
+        assert_eq!(
+            srt_segments,
+            vec![
+                TranscriptSegment {
+                    start_ms: 500,
+                    end_ms: 2_000,
+                    text: "Slán 東京🎉".to_owned(),
+                },
+                TranscriptSegment {
+                    start_ms: 2_000,
+                    end_ms: 4_500,
+                    text: "Go raibh míle & maith agat".to_owned(),
+                },
+            ]
+        );
     }
 }

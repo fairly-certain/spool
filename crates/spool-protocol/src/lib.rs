@@ -151,7 +151,7 @@ impl JobState {
 
     /// Returns `true` when transitioning from `self` to `next` is permitted.
     #[must_use]
-    pub fn can_transition_to(self, next: Self) -> bool {
+    pub const fn can_transition_to(self, next: Self) -> bool {
         matches!(
             (self, next),
             (
@@ -177,7 +177,7 @@ impl JobState {
 
     /// Returns `true` if the job will not perform more work without an explicit retry.
     #[must_use]
-    pub fn is_terminal(self) -> bool {
+    pub const fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
     }
 }

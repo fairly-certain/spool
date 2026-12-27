@@ -23,6 +23,7 @@ const META_PREFIX: &str = "spool-meta:";
 const FILEPATH_PREFIX: &str = "spool-filepath:";
 const FILEPATH_PRINT_TEMPLATE: &str = "after_move:spool-filepath:%(filepath)j";
 const CONCURRENT_FRAGMENTS: &str = "4";
+const DOWNLOAD_BUFFER_SIZE: &str = "16K";
 const SUBTITLE_TIMEOUT: Duration = Duration::from_secs(120);
 const PLAYLIST_TIMEOUT: Duration = Duration::from_secs(120);
 const THUMBNAIL_TIMEOUT: Duration = Duration::from_secs(20);
@@ -93,7 +94,7 @@ fn validate_optional_ffmpeg(ffmpeg_path: Option<&Path>) -> Result<Option<&Path>,
         return Ok(None);
     };
     let raw = path.display().to_string();
-    let _ = validate_option_value(&raw, "ffmpeg location")?;
+    let _: &str = validate_option_value(&raw, "ffmpeg location")?;
     Ok(Some(path))
 }
 
@@ -293,42 +294,41 @@ pub fn build_format_args(
         Some(VideoQuality::Fhd1080p) => Some(1080),
         Some(VideoQuality::Hd720p) => Some(720),
         Some(VideoQuality::Sd480p) => Some(480),
-        Some(VideoQuality::Best | VideoQuality::AudioOnly) => None,
         None if preset == Preset::Video1080p => Some(1080),
-        None => None,
+        Some(VideoQuality::Best | VideoQuality::AudioOnly) | None => None,
     };
 
     let mut args = Vec::new();
     match output_format {
         Some(OutputFormat::Mp4) => {
-            let selector = match max_height {
-                Some(h) => {
+            let selector = max_height.map_or_else(
+                || "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b".to_owned(),
+                |h| {
                     format!(
                         "bv*[height<={h}][ext=mp4]+ba[ext=m4a]/bv*[height<={h}]+ba/b[height<={h}]/b"
                     )
-                }
-                None => "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b".to_owned(),
-            };
+                },
+            );
             args.push("-f".to_owned());
             args.push(selector);
             args.push("--merge-output-format".to_owned());
             args.push("mp4".to_owned());
         }
         Some(fmt @ (OutputFormat::Mkv | OutputFormat::Webm)) => {
-            let selector = match max_height {
-                Some(h) => format!("bv*[height<={h}]+ba/b[height<={h}]/b"),
-                None => "bv*+ba/b".to_owned(),
-            };
+            let selector = max_height.map_or_else(
+                || "bv*+ba/b".to_owned(),
+                |h| format!("bv*[height<={h}]+ba/b[height<={h}]/b"),
+            );
             args.push("-f".to_owned());
             args.push(selector);
             args.push("--merge-output-format".to_owned());
             args.push(fmt.as_str().to_owned());
         }
         _ => {
-            let selector = match max_height {
-                Some(h) => format!("bv*[height<={h}]+ba/b[height<={h}]/b"),
-                None => "bv*+ba/b".to_owned(),
-            };
+            let selector = max_height.map_or_else(
+                || "bv*+ba/b".to_owned(),
+                |h| format!("bv*[height<={h}]+ba/b[height<={h}]/b"),
+            );
             args.push("-f".to_owned());
             args.push(selector);
         }
@@ -371,6 +371,8 @@ pub fn build_grab_args_full(
     if preset != Preset::SubsOnly {
         args.push("-N".to_owned());
         args.push(CONCURRENT_FRAGMENTS.to_owned());
+        args.push("--buffer-size".to_owned());
+        args.push(DOWNLOAD_BUFFER_SIZE.to_owned());
     }
 
     if let Some((tool, path)) = js_runtime {
@@ -416,6 +418,8 @@ pub fn build_grab_args_with_js_runtime(
     if preset != Preset::SubsOnly {
         args.push("-N".to_owned());
         args.push(CONCURRENT_FRAGMENTS.to_owned());
+        args.push("--buffer-size".to_owned());
+        args.push(DOWNLOAD_BUFFER_SIZE.to_owned());
     }
 
     if let Some((tool, path)) = js_runtime {
@@ -564,7 +568,7 @@ pub fn parse_probe_json(raw: &str) -> Result<MediaProbe, EngineError> {
     let chapters = value
         .get("chapters")
         .and_then(Value::as_array)
-        .map(|items| {
+        .map_or_else(Vec::new, |items| {
             items
                 .iter()
                 .filter_map(|item| {
@@ -578,13 +582,12 @@ pub fn parse_probe_json(raw: &str) -> Result<MediaProbe, EngineError> {
                     })
                 })
                 .collect()
-        })
-        .unwrap_or_default();
+        });
 
     let formats = value
         .get("formats")
         .and_then(Value::as_array)
-        .map(|items| {
+        .map_or_else(Vec::new, |items| {
             items
                 .iter()
                 .filter_map(|item| {
@@ -611,8 +614,7 @@ pub fn parse_probe_json(raw: &str) -> Result<MediaProbe, EngineError> {
                     })
                 })
                 .collect()
-        })
-        .unwrap_or_default();
+        });
 
     let mut sub_langs = BTreeSet::new();
     for key in ["subtitles", "automatic_captions"] {
@@ -1274,10 +1276,13 @@ pub fn fetch_thumbnail(thumbnail_url: &str, dest_path: &Path) -> Result<PathBuf,
     }
 
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = match dest_path.file_name().and_then(std::ffi::OsStr::to_str) {
-        Some(name) => format!("{name}.tmp.{}.{seq}", std::process::id()),
-        None => format!("thumb.tmp.{}.{seq}", std::process::id()),
-    };
+    let tmp_name = dest_path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .map_or_else(
+            || format!("thumb.tmp.{}.{seq}", std::process::id()),
+            |name| format!("{name}.tmp.{}.{seq}", std::process::id()),
+        );
     let tmp_path = dest_path.with_file_name(tmp_name);
 
     let spec = CommandSpec {
@@ -1854,6 +1859,7 @@ not json at all
         );
         assert!(args.contains(&"--no-warnings".to_owned()));
         assert!(args.windows(2).any(|w| w == ["-N", "4"]));
+        assert!(args.windows(2).any(|w| w == ["--buffer-size", "16K"]));
         assert!(args.contains(&"--progress".to_owned()));
         assert!(args.contains(&"--continue".to_owned()));
         assert!(args.contains(&"--progress-delta".to_owned()));
@@ -1879,6 +1885,7 @@ not json at all
         );
         assert!(subs_args.contains(&"--no-warnings".to_owned()));
         assert!(!subs_args.contains(&"-N".to_owned()));
+        assert!(!subs_args.contains(&"--buffer-size".to_owned()));
 
         let subs_runtime = build_grab_args_with_js_runtime(
             &url,
@@ -1889,6 +1896,16 @@ not json at all
         );
         assert!(subs_runtime.contains(&"--no-warnings".to_owned()));
         assert!(!subs_runtime.contains(&"-N".to_owned()));
+        assert!(!subs_runtime.contains(&"--buffer-size".to_owned()));
+
+        let best_runtime =
+            build_grab_args_with_js_runtime(&url, Preset::Best, Path::new("/tmp/out"), None, None);
+        assert!(best_runtime.windows(2).any(|w| w == ["-N", "4"]));
+        assert!(
+            best_runtime
+                .windows(2)
+                .any(|w| w == ["--buffer-size", "16K"])
+        );
     }
 
     #[test]

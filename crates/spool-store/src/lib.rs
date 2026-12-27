@@ -203,21 +203,24 @@ impl SpoolStore {
 
         let user_version: i32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
         if user_version < USER_SCHEMA_VERSION {
+            // SQLite forbids changing journal_mode inside a transaction.
             conn.execute_batch("PRAGMA journal_mode = WAL;")?;
-            conn.execute_batch(SCHEMA_SQL)?;
-            ensure_column(&conn, "jobs", "title", "TEXT")?;
-            ensure_column(&conn, "jobs", "uploader", "TEXT")?;
-            ensure_column(&conn, "jobs", "duration_seconds", "INTEGER")?;
-            ensure_column(&conn, "jobs", "thumbnail_path", "TEXT")?;
-            ensure_column(&conn, "jobs", "quality", "TEXT")?;
-            ensure_column(&conn, "jobs", "output_format", "TEXT")?;
-            ensure_column(&conn, "jobs", "cookies", "TEXT")?;
-            ensure_column(&conn, "media_items", "thumbnail_path", "TEXT")?;
-            conn.execute(
+            let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+            tx.execute_batch(SCHEMA_SQL)?;
+            ensure_column(&tx, "jobs", "title", "TEXT")?;
+            ensure_column(&tx, "jobs", "uploader", "TEXT")?;
+            ensure_column(&tx, "jobs", "duration_seconds", "INTEGER")?;
+            ensure_column(&tx, "jobs", "thumbnail_path", "TEXT")?;
+            ensure_column(&tx, "jobs", "quality", "TEXT")?;
+            ensure_column(&tx, "jobs", "output_format", "TEXT")?;
+            ensure_column(&tx, "jobs", "cookies", "TEXT")?;
+            ensure_column(&tx, "media_items", "thumbnail_path", "TEXT")?;
+            tx.execute(
                 "INSERT OR REPLACE INTO schema_version (version) VALUES (?1)",
                 [SCHEMA_VERSION],
             )?;
-            conn.execute_batch(&format!("PRAGMA user_version = {USER_SCHEMA_VERSION};"))?;
+            tx.execute_batch(&format!("PRAGMA user_version = {USER_SCHEMA_VERSION};"))?;
+            tx.commit()?;
         }
         Ok(Self { conn })
     }
@@ -284,7 +287,7 @@ impl SpoolStore {
         thumbnail_path: Option<&str>,
         now_ms: i64,
     ) -> Result<(), StoreError> {
-        let affected = self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "UPDATE jobs
              SET title = COALESCE(?1, title),
                  uploader = COALESCE(?2, uploader),
@@ -292,15 +295,15 @@ impl SpoolStore {
                  thumbnail_path = COALESCE(?4, thumbnail_path),
                  updated_at_ms = ?5
              WHERE id = ?6",
-            params![
-                title,
-                uploader,
-                duration_seconds.map(u64_to_i64),
-                thumbnail_path,
-                now_ms,
-                id.to_string(),
-            ],
         )?;
+        let affected = stmt.execute(params![
+            title,
+            uploader,
+            duration_seconds.map(u64_to_i64),
+            thumbnail_path,
+            now_ms,
+            id.to_string(),
+        ])?;
         if affected == 0 {
             return Err(StoreError::JobNotFound(id));
         }
@@ -335,37 +338,34 @@ impl SpoolStore {
         }
         let limit_i64 = usize_to_i64(limit);
         let mut results = Vec::new();
-        match state_filter {
-            Some(state) => {
-                let mut stmt = self.conn.prepare_cached(
-                    "SELECT id, url, preset, quality, output_format, cookies,
-                            state, source_agent, media_id, output_path, error,
-                            title, uploader, duration_seconds, thumbnail_path,
-                            created_at_ms, updated_at_ms
-                     FROM jobs
-                     WHERE state = ?1
-                     ORDER BY created_at_ms DESC, rowid DESC
-                     LIMIT ?2",
-                )?;
-                let rows = stmt.query_map(params![state.as_str(), limit_i64], read_job_row)?;
-                for row in rows {
-                    results.push(row??);
-                }
+        if let Some(state) = state_filter {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id, url, preset, quality, output_format, cookies,
+                        state, source_agent, media_id, output_path, error,
+                        title, uploader, duration_seconds, thumbnail_path,
+                        created_at_ms, updated_at_ms
+                 FROM jobs
+                 WHERE state = ?1
+                 ORDER BY created_at_ms DESC, rowid DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![state.as_str(), limit_i64], read_job_row)?;
+            for row in rows {
+                results.push(row??);
             }
-            None => {
-                let mut stmt = self.conn.prepare_cached(
-                    "SELECT id, url, preset, quality, output_format, cookies,
-                            state, source_agent, media_id, output_path, error,
-                            title, uploader, duration_seconds, thumbnail_path,
-                            created_at_ms, updated_at_ms
-                     FROM jobs
-                     ORDER BY created_at_ms DESC, rowid DESC
-                     LIMIT ?1",
-                )?;
-                let rows = stmt.query_map([limit_i64], read_job_row)?;
-                for row in rows {
-                    results.push(row??);
-                }
+        } else {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id, url, preset, quality, output_format, cookies,
+                        state, source_agent, media_id, output_path, error,
+                        title, uploader, duration_seconds, thumbnail_path,
+                        created_at_ms, updated_at_ms
+                 FROM jobs
+                 ORDER BY created_at_ms DESC, rowid DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map([limit_i64], read_job_row)?;
+            for row in rows {
+                results.push(row??);
             }
         }
         Ok(results)
@@ -387,70 +387,69 @@ impl SpoolStore {
         now_ms: i64,
     ) -> Result<JobRecord, StoreError> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let current_state_raw: Option<String> = tx
-            .query_row(
-                "SELECT state FROM jobs WHERE id = ?1",
-                [id.to_string()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let current_raw = current_state_raw.ok_or(StoreError::JobNotFound(id))?;
-        let current = parse_job_state(&current_raw)?;
-        if !current.can_transition_to(next) {
-            return Err(StoreError::InvalidTransition {
-                from: current,
-                to: next,
-            });
-        }
+        let updated = {
+            let mut select_state = tx.prepare_cached("SELECT state FROM jobs WHERE id = ?1")?;
+            let current_state_raw: Option<String> = select_state
+                .query_row([id.to_string()], |row| row.get(0))
+                .optional()?;
+            let current_raw = current_state_raw.ok_or(StoreError::JobNotFound(id))?;
+            let current = parse_job_state(&current_raw)?;
+            if !current.can_transition_to(next) {
+                return Err(StoreError::InvalidTransition {
+                    from: current,
+                    to: next,
+                });
+            }
 
-        let clear_error = error.is_none() && matches!(next, JobState::Queued | JobState::Completed);
-        if clear_error {
-            tx.execute(
-                "UPDATE jobs
-                 SET state = ?1,
-                     output_path = COALESCE(?2, output_path),
-                     media_id = COALESCE(?3, media_id),
-                     error = NULL,
-                     updated_at_ms = ?4
-                 WHERE id = ?5",
-                params![
+            let clear_error =
+                error.is_none() && matches!(next, JobState::Queued | JobState::Completed);
+            if clear_error {
+                let mut update_stmt = tx.prepare_cached(
+                    "UPDATE jobs
+                     SET state = ?1,
+                         output_path = COALESCE(?2, output_path),
+                         media_id = COALESCE(?3, media_id),
+                         error = NULL,
+                         updated_at_ms = ?4
+                     WHERE id = ?5",
+                )?;
+                update_stmt.execute(params![
                     next.as_str(),
                     output_path,
                     media_id.map(|m| m.to_string()),
                     now_ms,
                     id.to_string(),
-                ],
-            )?;
-        } else {
-            tx.execute(
-                "UPDATE jobs
-                 SET state = ?1,
-                     output_path = COALESCE(?2, output_path),
-                     media_id = COALESCE(?3, media_id),
-                     error = COALESCE(?4, error),
-                     updated_at_ms = ?5
-                 WHERE id = ?6",
-                params![
+                ])?;
+            } else {
+                let mut update_stmt = tx.prepare_cached(
+                    "UPDATE jobs
+                     SET state = ?1,
+                         output_path = COALESCE(?2, output_path),
+                         media_id = COALESCE(?3, media_id),
+                         error = COALESCE(?4, error),
+                         updated_at_ms = ?5
+                     WHERE id = ?6",
+                )?;
+                update_stmt.execute(params![
                     next.as_str(),
                     output_path,
                     media_id.map(|m| m.to_string()),
                     error,
                     now_ms,
                     id.to_string(),
-                ],
-            )?;
-        }
+                ])?;
+            }
 
-        let updated = tx.query_row(
-            "SELECT id, url, preset, quality, output_format, cookies,
-                    state, source_agent, media_id, output_path, error,
-                    title, uploader, duration_seconds, thumbnail_path,
-                    created_at_ms, updated_at_ms
-             FROM jobs
-             WHERE id = ?1",
-            [id.to_string()],
-            read_job_row,
-        )??;
+            let mut fetch_stmt = tx.prepare_cached(
+                "SELECT id, url, preset, quality, output_format, cookies,
+                        state, source_agent, media_id, output_path, error,
+                        title, uploader, duration_seconds, thumbnail_path,
+                        created_at_ms, updated_at_ms
+                 FROM jobs
+                 WHERE id = ?1",
+            )?;
+            fetch_stmt.query_row([id.to_string()], read_job_row)??
+        };
         tx.commit()?;
         Ok(updated)
     }
@@ -459,14 +458,14 @@ impl SpoolStore {
     ///
     /// Intended for application startup so crashed or killed sessions never leave zombie active jobs.
     pub fn recover_interrupted_jobs(&self, now_ms: i64) -> Result<usize, StoreError> {
-        let affected = self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "UPDATE jobs
              SET state = 'paused',
                  error = NULL,
                  updated_at_ms = ?1
              WHERE state IN ('probing', 'downloading', 'post_processing', 'queued')",
-            [now_ms],
         )?;
+        let affected = stmt.execute([now_ms])?;
         Ok(affected)
     }
 
@@ -476,24 +475,24 @@ impl SpoolStore {
     /// `post_processing`. Returns `true` when a row was deleted.
     pub fn delete_job(&self, id: JobId) -> Result<bool, StoreError> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let current_raw: Option<String> = tx
-            .query_row(
-                "SELECT state FROM jobs WHERE id = ?1",
-                [id.to_string()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(state_raw) = current_raw else {
-            return Ok(false);
+        let affected = {
+            let mut select_stmt = tx.prepare_cached("SELECT state FROM jobs WHERE id = ?1")?;
+            let current_raw: Option<String> = select_stmt
+                .query_row([id.to_string()], |row| row.get(0))
+                .optional()?;
+            let Some(state_raw) = current_raw else {
+                return Ok(false);
+            };
+            let state = parse_job_state(&state_raw)?;
+            if matches!(
+                state,
+                JobState::Probing | JobState::Downloading | JobState::PostProcessing
+            ) {
+                return Err(StoreError::JobInFlight(id));
+            }
+            let mut delete_stmt = tx.prepare_cached("DELETE FROM jobs WHERE id = ?1")?;
+            delete_stmt.execute([id.to_string()])?
         };
-        let state = parse_job_state(&state_raw)?;
-        if matches!(
-            state,
-            JobState::Probing | JobState::Downloading | JobState::PostProcessing
-        ) {
-            return Err(StoreError::JobInFlight(id));
-        }
-        let affected = tx.execute("DELETE FROM jobs WHERE id = ?1", [id.to_string()])?;
         tx.commit()?;
         Ok(affected > 0)
     }
@@ -516,16 +515,13 @@ impl SpoolStore {
         if deletable.is_empty() {
             return Ok(0);
         }
-        let placeholders = (1..=deletable.len())
-            .map(|i| format!("?{i}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
-            "DELETE FROM jobs WHERE state IN ({placeholders}) AND state NOT IN ('probing', 'downloading', 'post_processing')"
-        );
-        let affected = self
-            .conn
-            .execute(&sql, rusqlite::params_from_iter(deletable))?;
+        let states_json = serde_json::to_string(&deletable)?;
+        let mut stmt = self.conn.prepare_cached(
+            "DELETE FROM jobs
+             WHERE state IN (SELECT value FROM json_each(?1))
+               AND state NOT IN ('probing', 'downloading', 'post_processing')",
+        )?;
+        let affected = stmt.execute([states_json])?;
         Ok(affected)
     }
 
@@ -553,24 +549,24 @@ impl SpoolStore {
 
     /// Inserts a new media item into the library.
     pub fn insert_media(&self, media: &MediaRecord) -> Result<(), StoreError> {
-        self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "INSERT INTO media_items (
                 id, url, title, uploader, duration_seconds, file_path, codec, size_bytes,
                 thumbnail_path, created_at_ms
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                media.id.to_string(),
-                media.url,
-                media.title,
-                media.uploader,
-                media.duration_seconds.map(u64_to_i64),
-                media.file_path,
-                media.codec,
-                u64_to_i64(media.size_bytes),
-                media.thumbnail_path,
-                media.created_at_ms,
-            ],
         )?;
+        stmt.execute(params![
+            media.id.to_string(),
+            media.url,
+            media.title,
+            media.uploader,
+            media.duration_seconds.map(u64_to_i64),
+            media.file_path,
+            media.codec,
+            u64_to_i64(media.size_bytes),
+            media.thumbnail_path,
+            media.created_at_ms,
+        ])?;
         Ok(())
     }
 
@@ -662,12 +658,8 @@ impl SpoolStore {
         if media_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let id_strings: Vec<String> = media_ids.iter().map(ToString::to_string).collect();
-        let placeholders = (1..=id_strings.len())
-            .map(|i| format!("?{i}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
+        let ids_json = serde_json::to_string(media_ids)?;
+        let mut stmt = self.conn.prepare_cached(
             "SELECT m.id,
                     COALESCE(t.has_transcript, 0) AS has_transcript,
                     COALESCE(c.clip_count, 0) AS clip_count,
@@ -678,48 +670,48 @@ impl SpoolStore {
                         1 AS has_transcript,
                         MAX(created_at_ms) AS transcript_updated_at_ms
                  FROM transcripts
-                 WHERE media_id IN ({placeholders})
+                 WHERE media_id IN (SELECT value FROM json_each(?1))
                  GROUP BY media_id
              ) t ON t.media_id = m.id
              LEFT JOIN (
                  SELECT media_id,
                         COUNT(*) AS clip_count
                  FROM clips
-                 WHERE media_id IN ({placeholders})
+                 WHERE media_id IN (SELECT value FROM json_each(?1))
                  GROUP BY media_id
              ) c ON c.media_id = m.id
-             WHERE m.id IN ({placeholders})
-             ORDER BY m.created_at_ms DESC, m.rowid DESC"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        read_media_meta_rows(&mut stmt, rusqlite::params_from_iter(id_strings))
+             WHERE m.id IN (SELECT value FROM json_each(?1))
+             ORDER BY m.created_at_ms DESC, m.rowid DESC",
+        )?;
+        read_media_meta_rows(&mut stmt, [ids_json])
     }
 
     /// Deletes a media item and cascades to its transcripts, FTS5 entries, and clips.
     ///
     /// Returns `true` when a row was deleted.
     pub fn delete_media(&self, id: MediaId) -> Result<bool, StoreError> {
-        let affected = self
+        let mut stmt = self
             .conn
-            .execute("DELETE FROM media_items WHERE id = ?1", [id.to_string()])?;
+            .prepare_cached("DELETE FROM media_items WHERE id = ?1")?;
+        let affected = stmt.execute([id.to_string()])?;
         Ok(affected > 0)
     }
 
     /// Inserts a clip derived from a media item.
     pub fn insert_clip(&self, clip: &ClipRecord) -> Result<(), StoreError> {
-        self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "INSERT INTO clips (
                 id, media_id, start_seconds, end_seconds, file_path, created_at_ms
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                clip.id.to_string(),
-                clip.media_id.to_string(),
-                u64_to_i64(clip.start_seconds),
-                u64_to_i64(clip.end_seconds),
-                clip.file_path,
-                clip.created_at_ms,
-            ],
         )?;
+        stmt.execute(params![
+            clip.id.to_string(),
+            clip.media_id.to_string(),
+            u64_to_i64(clip.start_seconds),
+            u64_to_i64(clip.end_seconds),
+            clip.file_path,
+            clip.created_at_ms,
+        ])?;
         Ok(())
     }
 
@@ -742,21 +734,21 @@ impl SpoolStore {
     /// Inserts or updates a transcript for `(media_id, language)` and keeps FTS5 in sync.
     pub fn upsert_transcript(&self, record: &TranscriptRecord) -> Result<(), StoreError> {
         let segments_json = serde_json::to_string(&record.segments)?;
-        self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "INSERT INTO transcripts (media_id, language, plain_text, segments_json, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(media_id, language) DO UPDATE SET
                  plain_text = excluded.plain_text,
                  segments_json = excluded.segments_json,
                  created_at_ms = excluded.created_at_ms",
-            params![
-                record.media_id.to_string(),
-                record.language,
-                record.plain_text,
-                segments_json,
-                record.created_at_ms,
-            ],
         )?;
+        stmt.execute(params![
+            record.media_id.to_string(),
+            record.language,
+            record.plain_text,
+            segments_json,
+            record.created_at_ms,
+        ])?;
         Ok(())
     }
 
@@ -766,29 +758,26 @@ impl SpoolStore {
         media_id: MediaId,
         language: Option<&str>,
     ) -> Result<Option<TranscriptRecord>, StoreError> {
-        let row = match language {
-            Some(lang) => {
-                let mut stmt = self.conn.prepare_cached(
-                    "SELECT media_id, language, plain_text, segments_json, created_at_ms
-                     FROM transcripts
-                     WHERE media_id = ?1 AND language = ?2",
-                )?;
-                stmt.query_row(params![media_id.to_string(), lang], read_transcript_row)
-                    .optional()?
-                    .transpose()?
-            }
-            None => {
-                let mut stmt = self.conn.prepare_cached(
-                    "SELECT media_id, language, plain_text, segments_json, created_at_ms
-                     FROM transcripts
-                     WHERE media_id = ?1
-                     ORDER BY created_at_ms DESC, rowid DESC
-                     LIMIT 1",
-                )?;
-                stmt.query_row([media_id.to_string()], read_transcript_row)
-                    .optional()?
-                    .transpose()?
-            }
+        let row = if let Some(lang) = language {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT media_id, language, plain_text, segments_json, created_at_ms
+                 FROM transcripts
+                 WHERE media_id = ?1 AND language = ?2",
+            )?;
+            stmt.query_row(params![media_id.to_string(), lang], read_transcript_row)
+                .optional()?
+                .transpose()?
+        } else {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT media_id, language, plain_text, segments_json, created_at_ms
+                 FROM transcripts
+                 WHERE media_id = ?1
+                 ORDER BY created_at_ms DESC, rowid DESC
+                 LIMIT 1",
+            )?;
+            stmt.query_row([media_id.to_string()], read_transcript_row)
+                .optional()?
+                .transpose()?
         };
         Ok(row)
     }
@@ -893,8 +882,7 @@ impl SpoolStore {
         }
         let checked_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-            .unwrap_or(0);
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         {
             let mut stmt = tx.prepare_cached(
@@ -924,7 +912,7 @@ impl SpoolStore {
 
     /// Lists all recorded tool health check snapshots ordered by tool name.
     pub fn list_tool_statuses(&self) -> Result<Vec<ToolStatus>, StoreError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT tool, available, version, path, error
              FROM tool_checks
              ORDER BY tool ASC",
@@ -945,11 +933,11 @@ impl SpoolStore {
         target: &str,
         now_ms: i64,
     ) -> Result<i64, StoreError> {
-        self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "INSERT INTO agent_audit (agent_name, action, target, created_at_ms)
              VALUES (?1, ?2, ?3, ?4)",
-            params![agent_name, action, target, now_ms],
         )?;
+        stmt.execute(params![agent_name, action, target, now_ms])?;
         Ok(self.conn.last_insert_rowid())
     }
 
@@ -982,18 +970,18 @@ impl SpoolStore {
 
     /// Inserts a new channel or playlist subscription.
     pub fn insert_subscription(&self, sub: &SubscriptionRecord) -> Result<(), StoreError> {
-        self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "INSERT INTO subscriptions (id, url, title, preset, last_checked_ms, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                sub.id.to_string(),
-                sub.url,
-                sub.title,
-                sub.preset.as_str(),
-                sub.last_checked_ms,
-                sub.created_at_ms,
-            ],
         )?;
+        stmt.execute(params![
+            sub.id.to_string(),
+            sub.url,
+            sub.title,
+            sub.preset.as_str(),
+            sub.last_checked_ms,
+            sub.created_at_ms,
+        ])?;
         Ok(())
     }
 
@@ -1014,9 +1002,10 @@ impl SpoolStore {
 
     /// Deletes a subscription by ID. Returns `true` when a row was deleted.
     pub fn delete_subscription(&self, id: SubscriptionId) -> Result<bool, StoreError> {
-        let affected = self
+        let mut stmt = self
             .conn
-            .execute("DELETE FROM subscriptions WHERE id = ?1", [id.to_string()])?;
+            .prepare_cached("DELETE FROM subscriptions WHERE id = ?1")?;
+        let affected = stmt.execute([id.to_string()])?;
         Ok(affected > 0)
     }
 
@@ -1026,25 +1015,24 @@ impl SpoolStore {
         id: SubscriptionId,
         checked_at_ms: i64,
     ) -> Result<(), StoreError> {
-        self.conn.execute(
-            "UPDATE subscriptions SET last_checked_ms = ?1 WHERE id = ?2",
-            params![checked_at_ms, id.to_string()],
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare_cached("UPDATE subscriptions SET last_checked_ms = ?1 WHERE id = ?2")?;
+        stmt.execute(params![checked_at_ms, id.to_string()])?;
         Ok(())
     }
 
     /// Returns `true` if `url` already exists in `media_items` or in a non-failed,
     /// non-cancelled `jobs` row so subscription polling avoids duplicate grabs.
     pub fn has_media_url(&self, url: &str) -> Result<bool, StoreError> {
-        let exists: i64 = self.conn.query_row(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT EXISTS(
                 SELECT 1 FROM media_items WHERE url = ?1
                 UNION ALL
                 SELECT 1 FROM jobs WHERE url = ?1 AND state NOT IN ('failed', 'cancelled')
             )",
-            [url],
-            |row| row.get(0),
         )?;
+        let exists: i64 = stmt.query_row([url], |row| row.get(0))?;
         Ok(exists != 0)
     }
 }
@@ -1817,10 +1805,10 @@ mod tests {
         assert_eq!(retried.state, JobState::Queued);
         assert_eq!(retried.error, None);
 
-        let _ = store
+        let _: JobRecord = store
             .transition_job(job.id, JobState::Probing, None, None, None, 130)
             .unwrap();
-        let _ = store
+        let _: JobRecord = store
             .transition_job(
                 job.id,
                 JobState::Downloading,
@@ -2193,5 +2181,126 @@ mod tests {
         assert_eq!(loaded.quality, Some(VideoQuality::Fhd1080p));
         assert_eq!(loaded.output_format, Some(OutputFormat::Mp4));
         assert_eq!(loaded.cookies, BrowserCookies::Firefox);
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test constructs a legacy v1 SQLite database fixture before opening via SpoolStore"
+    )]
+    fn migrates_v1_schema_transactionally_to_v2() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v1.sqlite");
+        let job_id = JobId::new();
+        let media_id = MediaId::new();
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE jobs (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    preset TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    source_agent TEXT,
+                    media_id TEXT,
+                    output_path TEXT,
+                    error TEXT,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE media_items (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    uploader TEXT,
+                    duration_seconds INTEGER,
+                    file_path TEXT NOT NULL,
+                    codec TEXT,
+                    size_bytes INTEGER NOT NULL,
+                    created_at_ms INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO media_items (
+                    id, url, title, uploader, duration_seconds, file_path, codec, size_bytes, created_at_ms
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    media_id.to_string(),
+                    "https://example.com/v1-media",
+                    "Legacy Video",
+                    Some("Legacy Channel"),
+                    Some(90_i64),
+                    "/tmp/legacy.mp4",
+                    Some("h264"),
+                    2048_i64,
+                    1_000_i64,
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO jobs (
+                    id, url, preset, state, source_agent, media_id, output_path, error, created_at_ms, updated_at_ms
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    job_id.to_string(),
+                    "https://example.com/v1-job",
+                    "best",
+                    "completed",
+                    Some("codex"),
+                    Some(media_id.to_string()),
+                    Some("/tmp/legacy.mp4"),
+                    Option::<String>::None,
+                    1_000_i64,
+                    1_100_i64,
+                ],
+            )
+            .unwrap();
+            let v: i32 = conn
+                .query_row("PRAGMA user_version;", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(v, 0);
+        }
+
+        let store = SpoolStore::open(&db_path).unwrap();
+        let user_version: i32 = store
+            .conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, USER_SCHEMA_VERSION);
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+
+        let loaded_job = store.get_job(job_id).unwrap().unwrap();
+        assert_eq!(loaded_job.url, "https://example.com/v1-job");
+        assert_eq!(loaded_job.quality, None);
+        assert_eq!(loaded_job.output_format, None);
+        assert_eq!(loaded_job.cookies, BrowserCookies::None);
+        assert_eq!(loaded_job.title, None);
+        assert_eq!(loaded_job.uploader, None);
+        assert_eq!(loaded_job.duration_seconds, None);
+        assert_eq!(loaded_job.thumbnail_path, None);
+
+        let loaded_media = store.get_media(media_id).unwrap().unwrap();
+        assert_eq!(loaded_media.title, "Legacy Video");
+        assert_eq!(loaded_media.thumbnail_path, None);
+    }
+
+    #[test]
+    fn get_transcript_errors_cleanly_on_corrupt_segments_json() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let media = sample_media("CorruptTranscript", 100);
+        store.insert_media(&media).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO transcripts (media_id, language, plain_text, segments_json, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![media.id.to_string(), "en", "hello", "{not valid json", 110_i64],
+            )
+            .unwrap();
+
+        let err = store.get_transcript(media.id, Some("en")).unwrap_err();
+        assert!(matches!(err, StoreError::Json(_)));
     }
 }

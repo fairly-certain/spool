@@ -14,6 +14,8 @@ use crate::process::{
 
 const MAX_PARALLEL_FRAME_WORKERS: usize = 4;
 const FAST_SEEK_INTERVAL_THRESHOLD_SECONDS: u64 = 15;
+const FAST_SEEK_MIN_DURATION_SECONDS: f64 = 60.0;
+const FAST_SEEK_MIN_EXPECTED_FRAMES: usize = 3;
 
 /// Options controlling bounded frame extraction with `ffmpeg`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,12 +242,31 @@ pub fn clip_media(
 ///
 /// Uses bounded-parallel fast keyframe input seeking (`-ss` before `-i`) for explicit timestamps
 /// and sparse intervals (`every_seconds >= 15`) when `output_pattern` contains a printf frame
-/// specifier such as `frame-%03d.jpg`. Falls back to single-pass decoding for dense intervals.
+/// specifier such as `frame-%03d.jpg`. Falls back to single-pass decoding for dense intervals or
+/// short clips.
 pub fn extract_frames(
     ffmpeg: &Path,
     input: &Path,
     output_pattern: &Path,
     opts: &FrameExtractOptions,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<CommandOutput, EngineError> {
+    extract_frames_with_duration(ffmpeg, input, output_pattern, opts, None, timeout, cancel)
+}
+
+/// Extracts bounded frames from a local media file using `ffmpeg`, optionally reusing a
+/// caller-supplied `known_duration_seconds` to avoid spawning `ffprobe`.
+///
+/// Uses single-pass `fps=1/{every}` when `every_seconds < 15`, when duration is `< 60` seconds,
+/// or when the expected frame count is `<= 2`, avoiding multi-process spawn overhead on short
+/// clips while keeping bounded-parallel `-ss` seeking for longer sparse videos.
+pub fn extract_frames_with_duration(
+    ffmpeg: &Path,
+    input: &Path,
+    output_pattern: &Path,
+    opts: &FrameExtractOptions,
+    known_duration_seconds: Option<u64>,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Result<CommandOutput, EngineError> {
@@ -259,8 +280,8 @@ pub fn extract_frames(
             "width must be at least 1".to_owned(),
         ));
     }
-    let _ = validate_ffmpeg_path(input, "input path")?;
-    let _ = validate_ffmpeg_path(output_pattern, "output pattern")?;
+    let _: String = validate_ffmpeg_path(input, "input path")?;
+    let _: String = validate_ffmpeg_path(output_pattern, "output pattern")?;
 
     if !opts.timestamps_seconds.is_empty() && has_frame_index_placeholder(output_pattern) {
         let mut timestamps = opts.timestamps_seconds.clone();
@@ -289,9 +310,12 @@ pub fn extract_frames(
         && every >= FAST_SEEK_INTERVAL_THRESHOLD_SECONDS
         && has_frame_index_placeholder(output_pattern)
     {
-        let duration = probe_media_duration_seconds(ffmpeg, input, cancel);
+        let duration = known_duration_seconds.map_or_else(
+            || probe_media_duration_seconds(ffmpeg, input, cancel),
+            |dur| Some(u64_to_f64(dur)),
+        );
         let timestamps = build_interval_timestamps(every, opts.max_frames, duration);
-        if !timestamps.is_empty() {
+        if should_use_fast_seek_for_interval(every, duration, timestamps.len()) {
             return extract_frames_at_timestamps(
                 ffmpeg,
                 input,
@@ -315,6 +339,28 @@ pub fn extract_frames(
         max_stderr_bytes: DEFAULT_MAX_STDERR_BYTES,
     };
     run_command(&spec, cancel)
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "media duration in seconds is well below 2^53 in practice"
+)]
+const fn u64_to_f64(value: u64) -> f64 {
+    value as f64
+}
+
+fn should_use_fast_seek_for_interval(
+    every_seconds: u64,
+    duration_seconds: Option<f64>,
+    expected_frames: usize,
+) -> bool {
+    if every_seconds < FAST_SEEK_INTERVAL_THRESHOLD_SECONDS {
+        return false;
+    }
+    if duration_seconds.is_some_and(|dur| dur < FAST_SEEK_MIN_DURATION_SECONDS) {
+        return false;
+    }
+    expected_frames >= FAST_SEEK_MIN_EXPECTED_FRAMES
 }
 
 /// Extracts frames at explicit sorted timestamps using fast input seeking and returns the
@@ -552,7 +598,7 @@ fn format_frame_output_path(pattern: &Path, index_one_based: usize) -> Option<Pa
             continue;
         }
         if matches!(chars.peek(), Some((_, '%'))) {
-            let _ = chars.next();
+            let _: Option<(usize, char)> = chars.next();
             continue;
         }
         let mut width: usize = 0;
@@ -834,5 +880,15 @@ mod tests {
             ),
             Err(EngineError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn fast_seek_threshold_guards_dense_short_and_tiny_extractions() {
+        assert!(!should_use_fast_seek_for_interval(10, Some(300.0), 10));
+        assert!(!should_use_fast_seek_for_interval(15, Some(59.0), 4));
+        assert!(!should_use_fast_seek_for_interval(30, Some(120.0), 2));
+        assert!(!should_use_fast_seek_for_interval(30, None, 2));
+        assert!(should_use_fast_seek_for_interval(15, Some(60.0), 4));
+        assert!(should_use_fast_seek_for_interval(15, None, 3));
     }
 }
