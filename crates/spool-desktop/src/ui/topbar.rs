@@ -22,6 +22,7 @@ pub(crate) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
             s.quality_select_open = next;
             if next {
                 s.format_select_open = false;
+                s.cookies_select_open = false;
             }
         })
         .on_close(|s: &mut AppState| s.quality_select_open = false)
@@ -42,6 +43,7 @@ pub(crate) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
             s.format_select_open = next;
             if next {
                 s.quality_select_open = false;
+                s.cookies_select_open = false;
             }
         })
         .on_close(|s: &mut AppState| s.format_select_open = false)

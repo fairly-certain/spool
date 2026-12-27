@@ -19,18 +19,20 @@ use spool_core::{
     clean_subtitles, parse_timestamp_seconds, validate_clip_range, validate_media_url,
 };
 use spool_engine::{
-    EngineError, ToolDoctor, clip_media, fetch_subtitles_with_js_runtime, fetch_thumbnail,
-    grab_url_full, probe_url_routed,
+    EngineError, ToolDoctor, clip_media, fetch_subtitles_with_cookies, fetch_thumbnail,
+    grab_url_with_cookies, list_playlist_entries, probe_url_with_options,
 };
 use spool_protocol::{
-    ClipId, ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord, OutputFormat, Preset,
-    ProgressEvent, ToolKind, ToolStatus, TranscriptRecord, VideoQuality,
+    BrowserCookies, ClipId, ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord,
+    OutputFormat, Preset, ProgressEvent, SubscriptionId, SubscriptionRecord, ToolKind, ToolStatus,
+    TranscriptRecord, VideoQuality,
 };
 use spool_store::SpoolStore;
 
 const DEFAULT_GRAB_TIMEOUT: Duration = Duration::from_secs(60 * 30);
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_CLIP_TIMEOUT: Duration = Duration::from_secs(60 * 10);
+const DEFAULT_SUBSCRIPTION_POLL_LIMIT: usize = 25;
 const MAX_LIST_ROWS: usize = 200;
 const MAX_CONCURRENT_DOWNLOADS: usize = 3;
 
@@ -81,6 +83,7 @@ impl SpoolPaths {
 pub(crate) struct StoreSnapshot {
     pub(crate) jobs: Vec<JobRecord>,
     pub(crate) media: Vec<MediaRecord>,
+    pub(crate) subscriptions: Vec<SubscriptionRecord>,
     pub(crate) transcripts: HashMap<MediaId, TranscriptRecord>,
     pub(crate) clips: HashMap<MediaId, Vec<ClipRecord>>,
     pub(crate) tools: Vec<ToolStatus>,
@@ -96,25 +99,40 @@ pub(crate) enum BackendCommand {
         preset: Preset,
         quality: VideoQuality,
         output_format: OutputFormat,
+        cookies: BrowserCookies,
     },
     CancelJob(JobId),
     ResumeJob {
         job_id: JobId,
         quality: VideoQuality,
         output_format: OutputFormat,
+        cookies: BrowserCookies,
     },
-    RetryJob(JobId),
+    RetryJob {
+        job_id: JobId,
+        cookies: BrowserCookies,
+    },
     DeleteJob(JobId),
     ClearJobs(Vec<JobState>),
     DeleteMedia(MediaId),
     FetchTranscript {
         media_id: MediaId,
         language: String,
+        cookies: BrowserCookies,
     },
     CreateClip {
         media_id: MediaId,
         from: String,
         to: String,
+    },
+    AddSubscription {
+        url: String,
+        preset: Preset,
+    },
+    DeleteSubscription(SubscriptionId),
+    PollSubscriptions {
+        grab: bool,
+        cookies: BrowserCookies,
     },
     OpenPath(String),
     RevealPath(String),
@@ -140,11 +158,16 @@ enum WorkerWork {
     FetchTranscript {
         media_id: MediaId,
         language: String,
+        cookies: BrowserCookies,
     },
     CreateClip {
         media_id: MediaId,
         from: String,
         to: String,
+    },
+    PollSubscriptions {
+        grab: bool,
+        cookies: BrowserCookies,
     },
 }
 
@@ -155,6 +178,7 @@ struct DownloadWork {
     preset: Preset,
     quality: Option<VideoQuality>,
     output_format: Option<OutputFormat>,
+    cookies: BrowserCookies,
 }
 
 /// Non-blocking handle owned by `AppState` in live desktop mode.
@@ -199,6 +223,7 @@ impl BackendHandle {
         for idx in 0..MAX_CONCURRENT_DOWNLOADS {
             let dl_paths = paths.clone();
             let dl_rx = Arc::clone(&dl_rx);
+            let dl_tx_worker = dl_tx.clone();
             let dl_evt = evt_tx.clone();
             let dl_cancels = Arc::clone(&cancel_flags);
             let dl_stop_modes = Arc::clone(&stop_modes);
@@ -209,6 +234,7 @@ impl BackendHandle {
                     run_download_worker(
                         dl_paths,
                         dl_rx,
+                        dl_tx_worker,
                         dl_evt,
                         dl_cancels,
                         dl_stop_modes,
@@ -369,6 +395,7 @@ fn check_queued_work_stopped(
 fn run_download_worker(
     paths: SpoolPaths,
     dl_rx: Arc<std::sync::Mutex<Receiver<WorkerWork>>>,
+    dl_tx: Sender<WorkerWork>,
     evt_tx: Sender<BackendEvent>,
     cancel_flags: CancelMap,
     stop_modes: StopModeMap,
@@ -402,13 +429,18 @@ fn run_download_worker(
 
         let work = match work {
             WorkerWork::Download(dl) => dl,
-            WorkerWork::FetchTranscript { media_id, language } => {
+            WorkerWork::FetchTranscript {
+                media_id,
+                language,
+                cookies,
+            } => {
                 handle_fetch_transcript(
                     &store,
                     &doctor,
                     &paths,
                     media_id,
                     &language,
+                    cookies,
                     &evt_tx,
                     &waker,
                     &image_cache,
@@ -424,6 +456,22 @@ fn run_download_worker(
                     media_id,
                     &from,
                     &to,
+                    &evt_tx,
+                    &waker,
+                    &image_cache,
+                    &mut thumb_cache,
+                );
+                continue;
+            }
+            WorkerWork::PollSubscriptions { grab, cookies } => {
+                handle_poll_subscriptions(
+                    &store,
+                    &doctor,
+                    &dl_tx,
+                    grab,
+                    cookies,
+                    &cancel_flags,
+                    &stop_modes,
                     &evt_tx,
                     &waker,
                     &image_cache,
@@ -468,6 +516,7 @@ fn run_download_worker(
                 preset: work.preset,
                 quality: work.quality,
                 output_format: work.output_format,
+                cookies: work.cookies,
             },
             &evt_tx,
             &waker,
@@ -568,6 +617,7 @@ fn run_worker(
                 preset,
                 quality,
                 output_format,
+                cookies,
             } => {
                 let validated_url = match validate_media_url(&url) {
                     Ok(url) => url,
@@ -616,6 +666,7 @@ fn run_worker(
                     preset,
                     quality: Some(quality),
                     output_format: Some(output_format),
+                    cookies,
                 })));
             }
             BackendCommand::CancelJob(job_id) => {
@@ -646,6 +697,7 @@ fn run_worker(
                 job_id,
                 quality,
                 output_format,
+                cookies,
             } => {
                 let now = now_ms();
                 match store.get_job(job_id) {
@@ -665,6 +717,7 @@ fn run_worker(
                                     preset: job.preset,
                                     quality: Some(quality),
                                     output_format: Some(output_format),
+                                    cookies,
                                 })));
                             }
                             Err(err) => {
@@ -699,7 +752,7 @@ fn run_worker(
                     }
                 }
             }
-            BackendCommand::RetryJob(job_id) => {
+            BackendCommand::RetryJob { job_id, cookies } => {
                 let now = now_ms();
                 match store.get_job(job_id) {
                     Ok(Some(job)) => {
@@ -719,6 +772,7 @@ fn run_worker(
                                 preset: job.preset,
                                 quality: None,
                                 output_format: None,
+                                cookies,
                             })));
                         }
                     }
@@ -794,13 +848,21 @@ fn run_worker(
                     );
                 }
             },
-            BackendCommand::FetchTranscript { media_id, language } => {
+            BackendCommand::FetchTranscript {
+                media_id,
+                language,
+                cookies,
+            } => {
                 emit(
                     &evt_tx,
                     &waker,
                     BackendEvent::Notice("Fetching transcript...".to_owned()),
                 );
-                drop(dl_tx.send(WorkerWork::FetchTranscript { media_id, language }));
+                drop(dl_tx.send(WorkerWork::FetchTranscript {
+                    media_id,
+                    language,
+                    cookies,
+                }));
             }
             BackendCommand::CreateClip { media_id, from, to } => {
                 emit(
@@ -809,6 +871,76 @@ fn run_worker(
                     BackendEvent::Notice("Creating clip...".to_owned()),
                 );
                 drop(dl_tx.send(WorkerWork::CreateClip { media_id, from, to }));
+            }
+            BackendCommand::AddSubscription { url, preset } => {
+                let validated_url = match validate_media_url(&url) {
+                    Ok(url) => url,
+                    Err(err) => {
+                        emit(
+                            &evt_tx,
+                            &waker,
+                            BackendEvent::Error(format!("Invalid subscription URL: {err}")),
+                        );
+                        continue;
+                    }
+                };
+                let sub = SubscriptionRecord {
+                    id: SubscriptionId::new(),
+                    url: validated_url.as_str().to_owned(),
+                    title: None,
+                    preset,
+                    last_checked_ms: None,
+                    created_at_ms: now_ms(),
+                };
+                match store.insert_subscription(&sub) {
+                    Ok(()) => {
+                        if let Ok(snapshot) = load_snapshot(&store, &image_cache, &mut thumb_cache)
+                        {
+                            emit(&evt_tx, &waker, BackendEvent::Loaded(snapshot));
+                        }
+                        emit(
+                            &evt_tx,
+                            &waker,
+                            BackendEvent::Notice("Added subscription.".to_owned()),
+                        );
+                    }
+                    Err(err) => {
+                        emit(
+                            &evt_tx,
+                            &waker,
+                            BackendEvent::Error(format!("Failed to add subscription: {err}")),
+                        );
+                    }
+                }
+            }
+            BackendCommand::DeleteSubscription(sub_id) => match store.delete_subscription(sub_id) {
+                Ok(deleted) => {
+                    if let Ok(snapshot) = load_snapshot(&store, &image_cache, &mut thumb_cache) {
+                        emit(&evt_tx, &waker, BackendEvent::Loaded(snapshot));
+                    }
+                    let msg = if deleted {
+                        "Removed subscription."
+                    } else {
+                        "Subscription was not found."
+                    };
+                    emit(&evt_tx, &waker, BackendEvent::Notice(msg.to_owned()));
+                }
+                Err(err) => {
+                    emit(
+                        &evt_tx,
+                        &waker,
+                        BackendEvent::Error(format!("Could not remove subscription: {err}")),
+                    );
+                }
+            },
+            BackendCommand::PollSubscriptions { grab, cookies } => {
+                let msg = if grab {
+                    "Polling subscriptions and queueing new items..."
+                } else {
+                    "Polling subscriptions..."
+                };
+                emit(&evt_tx, &waker, BackendEvent::Notice(msg.to_owned()));
+                drop(dl_tx.send(WorkerWork::PollSubscriptions { grab, cookies }));
             }
             BackendCommand::OpenPath(path) => {
                 open_or_reveal_path(&path, false, &evt_tx, &waker);
@@ -852,6 +984,7 @@ struct GrabRequest<'a> {
     preset: Preset,
     quality: Option<VideoQuality>,
     output_format: Option<OutputFormat>,
+    cookies: BrowserCookies,
 }
 
 #[expect(
@@ -876,6 +1009,7 @@ fn handle_grab(
         preset,
         quality,
         output_format,
+        cookies,
     } = req;
     let url = match validate_media_url(raw_url) {
         Ok(url) => url,
@@ -1004,10 +1138,11 @@ fn handle_grab(
     let probe = if has_existing_meta {
         None
     } else {
-        probe_url_routed(
+        probe_url_with_options(
             &yt_dlp,
             &url,
             None,
+            cookies,
             DEFAULT_PROBE_TIMEOUT,
             Some(&cancel_flag),
         )
@@ -1081,7 +1216,7 @@ fn handle_grab(
 
     let progress_tx = evt_tx.clone();
     let progress_waker = Arc::clone(waker);
-    let result = grab_url_full(
+    let result = grab_url_with_cookies(
         &yt_dlp,
         job_id,
         &url,
@@ -1095,6 +1230,7 @@ fn handle_grab(
             .map(|(tool, path)| (*tool, path.as_path())),
         ffmpeg_path.as_deref(),
         None,
+        cookies,
         DEFAULT_GRAB_TIMEOUT,
         Some(&cancel_flag),
         |event| {
@@ -1242,6 +1378,7 @@ fn handle_fetch_transcript(
     paths: &SpoolPaths,
     media_id: MediaId,
     language: &str,
+    cookies: BrowserCookies,
     evt_tx: &Sender<BackendEvent>,
     waker: &SharedWaker,
     image_cache: &ImageCache,
@@ -1304,7 +1441,7 @@ fn handle_fetch_transcript(
         return;
     }
 
-    let result = fetch_subtitles_with_js_runtime(
+    let result = fetch_subtitles_with_cookies(
         &yt_dlp,
         &url,
         language,
@@ -1312,6 +1449,7 @@ fn handle_fetch_transcript(
         js_runtime
             .as_ref()
             .map(|(tool, path)| (*tool, path.as_path())),
+        cookies,
         None,
     );
     drop(std::fs::remove_dir_all(&work_dir));
@@ -1552,6 +1690,151 @@ fn open_or_reveal_path(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker subscription poll handler passes shared store, doctor, download sender, cancel maps, channels, and thumbnail cache"
+)]
+fn handle_poll_subscriptions(
+    store: &SpoolStore,
+    doctor: &ToolDoctor,
+    dl_tx: &Sender<WorkerWork>,
+    grab: bool,
+    cookies: BrowserCookies,
+    cancel_flags: &CancelMap,
+    stop_modes: &StopModeMap,
+    evt_tx: &Sender<BackendEvent>,
+    waker: &SharedWaker,
+    image_cache: &ImageCache,
+    thumb_cache: &mut HashMap<String, Image>,
+) {
+    let subs = match store.list_subscriptions() {
+        Ok(subs) => subs,
+        Err(err) => {
+            emit(
+                evt_tx,
+                waker,
+                BackendEvent::Error(format!("Failed to load subscriptions: {err}")),
+            );
+            return;
+        }
+    };
+    if subs.is_empty() {
+        emit(
+            evt_tx,
+            waker,
+            BackendEvent::Notice("No subscriptions to poll.".to_owned()),
+        );
+        return;
+    }
+    let Some(yt_dlp) = doctor.resolve_binary(ToolKind::YtDlp) else {
+        emit(
+            evt_tx,
+            waker,
+            BackendEvent::Error(
+                "yt-dlp is not installed. Open Tools to update or install it.".to_owned(),
+            ),
+        );
+        return;
+    };
+
+    let mut new_count = 0usize;
+    let mut queued_count = 0usize;
+    let mut failed_subs = 0usize;
+    let mut last_error: Option<String> = None;
+
+    for sub in subs {
+        let url = match validate_media_url(&sub.url) {
+            Ok(url) => url,
+            Err(err) => {
+                failed_subs += 1;
+                last_error = Some(format!("Invalid subscription URL '{}': {err}", sub.url));
+                continue;
+            }
+        };
+        let entries =
+            match list_playlist_entries(&yt_dlp, &url, DEFAULT_SUBSCRIPTION_POLL_LIMIT, None, None)
+            {
+                Ok(entries) => entries,
+                Err(err) => {
+                    failed_subs += 1;
+                    last_error = Some(format!("Failed to poll '{}': {err}", sub.url));
+                    continue;
+                }
+            };
+        for entry in entries {
+            match store.has_media_url(&entry.url) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(_) => continue,
+            }
+            new_count += 1;
+            if !grab {
+                continue;
+            }
+            let Ok(entry_url) = validate_media_url(&entry.url) else {
+                continue;
+            };
+            let now = now_ms();
+            let job_id = JobId::new();
+            let title = (!entry.title.trim().is_empty()).then(|| entry.title.trim().to_owned());
+            let job = JobRecord {
+                id: job_id,
+                url: entry_url.as_str().to_owned(),
+                preset: sub.preset,
+                state: JobState::Queued,
+                source_agent: None,
+                media_id: None,
+                output_path: None,
+                error: None,
+                title,
+                uploader: None,
+                duration_seconds: None,
+                thumbnail_path: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+            };
+            if store.insert_job(&job).is_ok() {
+                register_cancel_state(cancel_flags, stop_modes, job_id);
+                drop(dl_tx.send(WorkerWork::Download(DownloadWork {
+                    job_id,
+                    url: entry_url.as_str().to_owned(),
+                    preset: sub.preset,
+                    quality: None,
+                    output_format: None,
+                    cookies,
+                })));
+                queued_count += 1;
+            }
+        }
+        drop(store.mark_subscription_checked(sub.id, now_ms()));
+    }
+
+    if let Ok(snapshot) = load_snapshot(store, image_cache, thumb_cache) {
+        emit(evt_tx, waker, BackendEvent::Loaded(snapshot));
+    }
+
+    if failed_subs > 0 && new_count == 0 {
+        let msg = last_error.unwrap_or_else(|| "Failed to poll subscriptions.".to_owned());
+        emit(evt_tx, waker, BackendEvent::Error(msg));
+    } else if grab {
+        let noun = if queued_count == 1 { "item" } else { "items" };
+        emit(
+            evt_tx,
+            waker,
+            BackendEvent::Notice(format!(
+                "Poll complete: {new_count} new, queued {queued_count} {noun}."
+            )),
+        );
+    } else {
+        let noun = if new_count == 1 { "item" } else { "items" };
+        emit(
+            evt_tx,
+            waker,
+            BackendEvent::Notice(format!("Poll complete: {new_count} new {noun}.")),
+        );
+    }
+}
+
 fn load_snapshot(
     store: &SpoolStore,
     image_cache: &ImageCache,
@@ -1559,6 +1842,7 @@ fn load_snapshot(
 ) -> Result<StoreSnapshot, spool_store::StoreError> {
     let jobs = store.list_jobs(None, MAX_LIST_ROWS)?;
     let media = store.list_media(MAX_LIST_ROWS)?;
+    let subscriptions = store.list_subscriptions()?;
     let mut transcripts = HashMap::new();
     let mut clips = HashMap::new();
     for item in &media {
@@ -1596,6 +1880,7 @@ fn load_snapshot(
     Ok(StoreSnapshot {
         jobs,
         media,
+        subscriptions,
         transcripts,
         clips,
         tools,
@@ -1740,6 +2025,7 @@ mod tests {
                 preset: Preset::Best,
                 quality: Some(VideoQuality::Best),
                 output_format: Some(OutputFormat::Mp4),
+                cookies: BrowserCookies::None,
             }))
             .unwrap();
         dl_tx
@@ -1749,6 +2035,7 @@ mod tests {
                 preset: Preset::Best,
                 quality: Some(VideoQuality::Best),
                 output_format: Some(OutputFormat::Mp4),
+                cookies: BrowserCookies::None,
             }))
             .unwrap();
 

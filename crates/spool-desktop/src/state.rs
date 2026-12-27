@@ -4,8 +4,9 @@ use std::collections::HashMap;
 
 use rune::{ColorScheme, Image, TextEdit};
 use spool_protocol::{
-    ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord, OutputFormat, Preset,
-    ProgressEvent, ToolStatus, TranscriptRecord, VideoQuality,
+    BrowserCookies, ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord, OutputFormat,
+    Preset, ProgressEvent, SubscriptionId, SubscriptionRecord, ToolStatus, TranscriptRecord,
+    VideoQuality,
 };
 
 use crate::backend::{BackendCommand, BackendEvent, BackendHandle};
@@ -18,6 +19,7 @@ pub(crate) enum Section {
     QueueFailed,
     LibraryAll,
     LibraryTranscripts,
+    Subscriptions,
     Tools,
 }
 
@@ -30,6 +32,7 @@ impl Section {
             Self::QueueFailed => "Failed",
             Self::LibraryAll => "All Media",
             Self::LibraryTranscripts => "Transcripts",
+            Self::Subscriptions => "Subscriptions",
             Self::Tools => "Tools",
         }
     }
@@ -42,6 +45,7 @@ impl Section {
             Self::QueueFailed => "Failed & Cancelled",
             Self::LibraryAll => "Media Library",
             Self::LibraryTranscripts => "Transcripts",
+            Self::Subscriptions => "Subscriptions",
             Self::Tools => "Tool Health",
         }
     }
@@ -69,22 +73,36 @@ pub(crate) const FORMAT_OPTIONS: [(OutputFormat, &str); 8] = [
     (OutputFormat::Flac, "FLAC"),
 ];
 
+/// Browser session cookie source options exposed in the Tools view.
+pub(crate) const COOKIES_OPTIONS: [(BrowserCookies, &str); 6] = [
+    (BrowserCookies::None, "No cookies"),
+    (BrowserCookies::Brave, "Brave"),
+    (BrowserCookies::Chrome, "Chrome"),
+    (BrowserCookies::Firefox, "Firefox"),
+    (BrowserCookies::Safari, "Safari"),
+    (BrowserCookies::Edge, "Edge"),
+];
+
 /// Full desktop UI state.
 #[derive(Debug)]
 pub(crate) struct AppState {
     pub(crate) section: Section,
     pub(crate) url_input: TextEdit,
+    pub(crate) subscription_url_input: TextEdit,
     pub(crate) selected_preset: Preset,
     pub(crate) selected_quality: VideoQuality,
     pub(crate) selected_format: OutputFormat,
+    pub(crate) selected_cookies: BrowserCookies,
     pub(crate) quality_select_open: bool,
     pub(crate) format_select_open: bool,
+    pub(crate) cookies_select_open: bool,
     pub(crate) inspector_open: bool,
     pub(crate) search_query: TextEdit,
     pub(crate) clip_from_input: TextEdit,
     pub(crate) clip_to_input: TextEdit,
     pub(crate) jobs: Vec<JobRecord>,
     pub(crate) media: Vec<MediaRecord>,
+    pub(crate) subscriptions: Vec<SubscriptionRecord>,
     pub(crate) transcripts: HashMap<MediaId, TranscriptRecord>,
     pub(crate) clips: HashMap<MediaId, Vec<ClipRecord>>,
     pub(crate) tools: Vec<ToolStatus>,
@@ -92,8 +110,10 @@ pub(crate) struct AppState {
     pub(crate) thumbnails: HashMap<String, Image>,
     pub(crate) selected_job_id: Option<JobId>,
     pub(crate) selected_media_id: Option<MediaId>,
+    pub(crate) selected_subscription_id: Option<SubscriptionId>,
     pub(crate) hovered_job_id: Option<JobId>,
     pub(crate) hovered_media_id: Option<MediaId>,
+    pub(crate) hovered_subscription_id: Option<SubscriptionId>,
     pub(crate) expanded_job_id: Option<JobId>,
     pub(crate) expanded_media_id: Option<MediaId>,
     pub(crate) appearance: ColorScheme,
@@ -107,17 +127,21 @@ impl Default for AppState {
         Self {
             section: Section::QueueActive,
             url_input: TextEdit::default(),
+            subscription_url_input: TextEdit::default(),
             selected_preset: Preset::Best,
             selected_quality: VideoQuality::Best,
             selected_format: OutputFormat::Mp4,
+            selected_cookies: BrowserCookies::None,
             quality_select_open: false,
             format_select_open: false,
+            cookies_select_open: false,
             inspector_open: false,
             search_query: TextEdit::default(),
             clip_from_input: TextEdit::default(),
             clip_to_input: TextEdit::default(),
             jobs: Vec::new(),
             media: Vec::new(),
+            subscriptions: Vec::new(),
             transcripts: HashMap::new(),
             clips: HashMap::new(),
             tools: Vec::new(),
@@ -125,8 +149,10 @@ impl Default for AppState {
             thumbnails: HashMap::new(),
             selected_job_id: None,
             selected_media_id: None,
+            selected_subscription_id: None,
             hovered_job_id: None,
             hovered_media_id: None,
+            hovered_subscription_id: None,
             expanded_job_id: None,
             expanded_media_id: None,
             appearance: ColorScheme::System,
@@ -170,6 +196,7 @@ impl AppState {
                 BackendEvent::Loaded(snapshot) => {
                     self.jobs = snapshot.jobs;
                     self.media = snapshot.media;
+                    self.subscriptions = snapshot.subscriptions;
                     self.transcripts = snapshot.transcripts;
                     self.clips = snapshot.clips;
                     self.thumbnails = snapshot.thumbnails;
@@ -218,14 +245,16 @@ impl AppState {
         self.notice = None;
         self.hovered_job_id = None;
         self.hovered_media_id = None;
+        self.hovered_subscription_id = None;
         self.close_selects();
         self.ensure_selection();
     }
 
-    /// Closes both top-bar dropdown menus.
+    /// Closes all dropdown select menus.
     pub(crate) fn close_selects(&mut self) {
         self.quality_select_open = false;
         self.format_select_open = false;
+        self.cookies_select_open = false;
     }
 
     /// Toggles the right inspector pane visibility.
@@ -337,6 +366,37 @@ impl AppState {
             .map_or("MP4", |(_, label)| *label)
     }
 
+    /// Sets the selected browser cookie source from index.
+    pub(crate) fn set_cookies_index(&mut self, idx: usize) {
+        if let Some((cookies, _)) = COOKIES_OPTIONS.get(idx) {
+            self.selected_cookies = *cookies;
+        }
+    }
+
+    /// Sets the selected browser cookie source from a dropdown display label.
+    pub(crate) fn set_cookies_by_label(&mut self, label: &str) {
+        if let Some(idx) = COOKIES_OPTIONS.iter().position(|(_, l)| *l == label) {
+            self.set_cookies_index(idx);
+        }
+    }
+
+    /// Returns the active index for the browser cookies dropdown.
+    #[must_use]
+    pub(crate) fn cookies_index(&self) -> usize {
+        COOKIES_OPTIONS
+            .iter()
+            .position(|(cookies, _)| *cookies == self.selected_cookies)
+            .unwrap_or(0)
+    }
+
+    /// Returns the active display label for the browser cookies dropdown.
+    #[must_use]
+    pub(crate) fn cookies_label(&self) -> &'static str {
+        COOKIES_OPTIONS
+            .get(self.cookies_index())
+            .map_or("No cookies", |(_, label)| *label)
+    }
+
     fn sync_preset(&mut self) {
         self.selected_preset = if self.selected_format.is_audio()
             || self.selected_quality == VideoQuality::AudioOnly
@@ -361,6 +421,7 @@ impl AppState {
                 preset: self.selected_preset,
                 quality: self.selected_quality,
                 output_format: self.selected_format,
+                cookies: self.selected_cookies,
             });
             self.url_input = TextEdit::default();
             self.set_section(Section::QueueActive);
@@ -393,6 +454,7 @@ impl AppState {
                 job_id,
                 quality: self.selected_quality,
                 output_format: self.selected_format,
+                cookies: self.selected_cookies,
             });
         } else {
             self.notice = Some("Preview mode: resume not dispatched.".to_owned());
@@ -425,7 +487,10 @@ impl AppState {
     /// Requests retrying the specified failed or cancelled job.
     pub(crate) fn retry_job(&mut self, job_id: JobId) {
         if let Some(backend) = &self.backend {
-            backend.send(BackendCommand::RetryJob(job_id));
+            backend.send(BackendCommand::RetryJob {
+                job_id,
+                cookies: self.selected_cookies,
+            });
         } else {
             self.notice = Some("Preview mode: retry not dispatched.".to_owned());
         }
@@ -505,10 +570,61 @@ impl AppState {
             backend.send(BackendCommand::FetchTranscript {
                 media_id,
                 language: "en".to_owned(),
+                cookies: self.selected_cookies,
             });
             self.notice = Some("Fetching transcript...".to_owned());
         } else {
             self.notice = Some("Preview mode: transcript fetch not dispatched.".to_owned());
+        }
+    }
+
+    /// Adds a new channel or playlist subscription from `subscription_url_input`.
+    pub(crate) fn submit_add_subscription(&mut self) {
+        let trimmed = self.subscription_url_input.text.trim().to_owned();
+        if trimmed.is_empty() {
+            self.error = Some("Enter a channel or playlist URL to follow.".to_owned());
+            return;
+        }
+        self.error = None;
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::AddSubscription {
+                url: trimmed,
+                preset: self.selected_preset,
+            });
+            self.subscription_url_input = TextEdit::default();
+            self.notice = Some("Adding subscription...".to_owned());
+        } else {
+            self.notice = Some("Preview mode: subscription not dispatched.".to_owned());
+        }
+    }
+
+    /// Removes a subscription from the store.
+    pub(crate) fn delete_subscription(&mut self, id: SubscriptionId) {
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::DeleteSubscription(id));
+        } else {
+            self.subscriptions.retain(|sub| sub.id != id);
+            self.ensure_selection();
+            self.notice = Some("Preview mode: removed subscription.".to_owned());
+        }
+    }
+
+    /// Polls all subscriptions for new entries, optionally queueing them for download.
+    pub(crate) fn poll_subscriptions(&mut self, grab: bool) {
+        self.error = None;
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::PollSubscriptions {
+                grab,
+                cookies: self.selected_cookies,
+            });
+            let msg = if grab {
+                "Polling subscriptions and queueing new items..."
+            } else {
+                "Polling subscriptions..."
+            };
+            self.notice = Some(msg.to_owned());
+        } else {
+            self.notice = Some("Preview mode: poll not dispatched.".to_owned());
         }
     }
 
@@ -739,6 +855,22 @@ impl AppState {
                 };
                 self.selected_media_id = Some(ids[next_idx]);
             }
+            Section::Subscriptions => {
+                let ids: Vec<SubscriptionId> = self.subscriptions.iter().map(|s| s.id).collect();
+                if ids.is_empty() {
+                    self.selected_subscription_id = None;
+                    return;
+                }
+                let next_idx = match self
+                    .selected_subscription_id
+                    .and_then(|id| ids.iter().position(|candidate| *candidate == id))
+                {
+                    Some(idx) if down => (idx + 1).min(ids.len() - 1),
+                    Some(idx) => idx.saturating_sub(1),
+                    None => 0,
+                };
+                self.selected_subscription_id = Some(ids[next_idx]);
+            }
             Section::Tools => {}
         }
     }
@@ -762,6 +894,16 @@ impl AppState {
                     .is_some_and(|id| visible_ids.contains(&id))
                 {
                     self.selected_media_id = visible_ids.first().copied();
+                }
+            }
+            Section::Subscriptions => {
+                let visible_ids: Vec<SubscriptionId> =
+                    self.subscriptions.iter().map(|s| s.id).collect();
+                if !self
+                    .selected_subscription_id
+                    .is_some_and(|id| visible_ids.contains(&id))
+                {
+                    self.selected_subscription_id = visible_ids.first().copied();
                 }
             }
             Section::Tools => {}

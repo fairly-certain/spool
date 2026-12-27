@@ -5,6 +5,7 @@ mod inspector;
 mod library;
 mod queue;
 mod sidebar;
+mod subscriptions;
 mod tools;
 mod topbar;
 
@@ -38,10 +39,13 @@ pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             queue::view(state, p)
         }
         Section::LibraryAll | Section::LibraryTranscripts => library::view(state, p),
-        Section::Tools => tools::view(state, p),
+        Section::Subscriptions => subscriptions::view(state, p),
+        Section::Tools => tools::view(state, p, &mut layer),
     };
 
-    let body = if state.section == Section::Tools || !state.inspector_open {
+    let body = if matches!(state.section, Section::Tools | Section::Subscriptions)
+        || !state.inspector_open
+    {
         row()
             .w_full()
             .grow(1.0)
@@ -92,7 +96,7 @@ pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
 
 fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == Key::Escape {
-        if state.quality_select_open || state.format_select_open {
+        if state.quality_select_open || state.format_select_open || state.cookies_select_open {
             state.close_selects();
             return true;
         }
@@ -137,6 +141,10 @@ fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> b
         return true;
     }
     if ev.is_command('6') {
+        state.set_section(Section::Subscriptions);
+        return true;
+    }
+    if ev.is_command('7') {
         state.set_section(Section::Tools);
         return true;
     }
@@ -158,7 +166,11 @@ fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> b
         return true;
     }
 
-    if !tx.text_focused() && !state.quality_select_open && !state.format_select_open {
+    if !tx.text_focused()
+        && !state.quality_select_open
+        && !state.format_select_open
+        && !state.cookies_select_open
+    {
         if ev.key == Key::Down {
             state.move_selection(true);
             return true;

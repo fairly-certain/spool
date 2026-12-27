@@ -83,10 +83,18 @@ install-cli:
 	mv -f "$(HOME)/.local/bin/.spool.new" "$(HOME)/.local/bin/spool"
 
 install:
+ifeq ($(UNAME_S),Linux)
+	$(DIST_CARGO_ENV) bash scripts/install-linux.sh --profile release
+else
 	$(DIST_CARGO_ENV) bash scripts/install-macos.sh --profile release --dir "$(INSTALL_DIR)" --open
+endif
 
 install-dev:
+ifeq ($(UNAME_S),Linux)
+	$(DIST_CARGO_ENV) bash scripts/install-linux.sh --profile dev
+else
 	$(DIST_CARGO_ENV) bash scripts/install-macos.sh --profile dev --dir "$(INSTALL_DIR)" --open
+endif
 
 clean:
 	$(CARGO) clean

@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Build and install Spool (`spool-desktop` and `spool` CLI) on Linux.
+#
+# Usage:
+#   scripts/install-linux.sh [--profile release|dev]
+
+set -euo pipefail
+
+if [[ "$(uname -s)" != "Linux" ]]; then
+  echo "install-linux.sh only runs on Linux." >&2
+  exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_DIR/target}"
+
+PROFILE="${PROFILE:-release}"
+APP_ID="dev.fairlycertain.spool"
+BIN_NAME="spool-desktop"
+CLI_PKG="spool-cli"
+CLI_BIN="spool"
+BIN_DIR="${HOME}/.local/bin"
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+ICON_SRC="$REPO_DIR/assets/icons/png/icon_256.png"
+ICON_DIR="$DATA_HOME/icons/hicolor/256x256/apps"
+ICON_DEST="$ICON_DIR/spool.png"
+DESKTOP_DIR="$DATA_HOME/applications"
+DESKTOP_FILE="$DESKTOP_DIR/${APP_ID}.desktop"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --profile)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "Missing value for --profile" >&2
+        exit 2
+      fi
+      PROFILE="$2"
+      shift 2
+      ;;
+    -h|--help)
+      sed -n '2,5p' "${BASH_SOURCE[0]}"
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+case "$PROFILE" in
+  release)
+    CARGO_PROFILE="release"
+    TARGET_SUBDIR="release"
+    ;;
+  dev|debug)
+    CARGO_PROFILE="dev"
+    TARGET_SUBDIR="debug"
+    ;;
+  *)
+    echo "Unsupported profile: $PROFILE (use release or dev)" >&2
+    exit 2
+    ;;
+esac
+
+echo "Building $BIN_NAME and $CLI_BIN CLI ($PROFILE)..."
+# Build separately so `spool` CLI does not unify GUI features with `spool-desktop`.
+# Cargo looks for its config from the current folder, not from --manifest-path, so pass it.
+if [[ "$CARGO_PROFILE" == "dev" ]]; then
+  cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p "$BIN_NAME" --profile "$CARGO_PROFILE"
+  cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p "$CLI_PKG" --profile "$CARGO_PROFILE"
+else
+  env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
+    cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p "$BIN_NAME" --profile "$CARGO_PROFILE"
+  env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
+    cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p "$CLI_PKG" --profile "$CARGO_PROFILE"
+fi
+
+BIN_PATH="$TARGET_DIR/$TARGET_SUBDIR/$BIN_NAME"
+CLI_BIN_PATH="$TARGET_DIR/$TARGET_SUBDIR/$CLI_BIN"
+if [[ ! -x "$BIN_PATH" ]]; then
+  echo "Expected binary at $BIN_PATH" >&2
+  exit 1
+fi
+if [[ ! -x "$CLI_BIN_PATH" ]]; then
+  echo "Expected CLI binary at $CLI_BIN_PATH" >&2
+  exit 1
+fi
+
+mkdir -p "$BIN_DIR"
+install -m 755 "$BIN_PATH" "$BIN_DIR/.${BIN_NAME}.new.$$"
+mv -f "$BIN_DIR/.${BIN_NAME}.new.$$" "$BIN_DIR/$BIN_NAME"
+
+install -m 755 "$CLI_BIN_PATH" "$BIN_DIR/.${CLI_BIN}.new.$$"
+mv -f "$BIN_DIR/.${CLI_BIN}.new.$$" "$BIN_DIR/$CLI_BIN"
+
+if [[ -f "$ICON_SRC" ]]; then
+  mkdir -p "$ICON_DIR"
+  install -m 644 "$ICON_SRC" "$ICON_DIR/.spool.png.new.$$"
+  mv -f "$ICON_DIR/.spool.png.new.$$" "$ICON_DEST"
+fi
+
+mkdir -p "$DESKTOP_DIR"
+DESKTOP_TMP="$DESKTOP_DIR/.${APP_ID}.desktop.new.$$"
+cat > "$DESKTOP_TMP" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Spool
+Exec=${BIN_DIR}/${BIN_NAME}
+Icon=spool
+Categories=AudioVideo;Network;Utility;
+StartupWMClass=spool-desktop
+DESKTOP
+mv -f "$DESKTOP_TMP" "$DESKTOP_FILE"
+
+echo "Installed $BIN_DIR/$BIN_NAME, $BIN_DIR/$CLI_BIN, and $DESKTOP_FILE ($PROFILE)."

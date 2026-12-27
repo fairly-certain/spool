@@ -1,14 +1,14 @@
 //! Tools health view displaying supervised CLI binaries, versions, errors, and actions.
 
-use rune::{El, col, el, row, text};
-use rune_kit::{Button, ButtonVariant};
+use rune::{El, Tx, col, el, row, text};
+use rune_kit::{Button, ButtonVariant, Placement, Select, SelectAppearance};
 use spool_protocol::ToolStatus;
 
-use crate::state::AppState;
+use crate::state::{AppState, COOKIES_OPTIONS};
 use crate::theme::{METRICS, Paint};
 use crate::ui::{icons, scroll_pane, status_pill};
 
-pub(crate) fn view(state: &AppState, p: Paint) -> El {
+pub(crate) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
     let header = row()
         .w_full()
         .items_center()
@@ -60,6 +60,8 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             rows = rows.child(tool_row(tool, p));
         }
     }
+
+    rows = rows.child(cookies_card(state, p, layer));
 
     col()
         .key("tools-pane")
@@ -152,4 +154,59 @@ fn tool_row(tool: &ToolStatus, p: Paint) -> El {
     }
 
     card
+}
+
+fn cookies_card(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
+    let cookie_labels: Vec<&str> = COOKIES_OPTIONS.iter().map(|(_, label)| *label).collect();
+    let cookies_select = Select::new("tools-cookies-select", &cookie_labels)
+        .appearance(SelectAppearance::Field)
+        .placement(Placement::BottomEnd)
+        .width(METRICS.cookies_select_w)
+        .label("Browser cookies")
+        .current(Some(state.cookies_label()))
+        .open(state.cookies_select_open)
+        .on_toggle(|s: &mut AppState| {
+            let next = !s.cookies_select_open;
+            s.cookies_select_open = next;
+            if next {
+                s.quality_select_open = false;
+                s.format_select_open = false;
+            }
+        })
+        .on_close(|s: &mut AppState| s.cookies_select_open = false)
+        .on_choose(|s: &mut AppState, picked: &str, _tx: &mut Tx| {
+            s.set_cookies_by_label(picked);
+        })
+        .build(p.k, layer);
+
+    row()
+        .key("tools-cookies-card")
+        .w_full()
+        .padding(METRICS.pad_card)
+        .gap(METRICS.gap_md)
+        .items_center()
+        .radius(p.k.radius.md)
+        .fill(p.bg_subtle())
+        .border(METRICS.border_w, p.border())
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(METRICS.gap_xs)
+                .child(
+                    text("Browser Session Cookies")
+                        .font(p.card_title())
+                        .color(p.text()),
+                )
+                .child(
+                    text(
+                        "Reuse cookies from an installed browser for logged-in X/Twitter or YouTube videos. No credentials are stored in Spool.",
+                    )
+                    .font(p.k.ty.small)
+                    .color(p.muted())
+                    .wrap()
+                    .w_full(),
+                ),
+        )
+        .child(cookies_select)
 }

@@ -37,7 +37,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 empty_inspector("Select a media item to view its transcript and clips.", p)
             }
         }
-        Section::Tools => el(),
+        Section::Subscriptions | Section::Tools => el(),
     };
 
     let content = col().w_full().padding(METRICS.pad_outer).child(body);

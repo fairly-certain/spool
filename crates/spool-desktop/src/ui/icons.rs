@@ -116,6 +116,12 @@ pub(crate) static FILM: Icon = Icon {
     body: r#"<rect x="2.25" y="3" width="11.5" height="10" rx="1.25" stroke="currentColor" stroke-width="1.35" fill="none"/><path d="M5.25 3V13M10.75 3V13M2.25 6.25H5.25M2.25 9.75H5.25M10.75 6.25H13.75M10.75 9.75H13.75" stroke="currentColor" stroke-width="1.35"/>"#,
 };
 
+pub(crate) static RSS: Icon = Icon {
+    name: "sp-rss",
+    view: 16.0,
+    body: r#"<circle cx="4" cy="12" r="1.25" fill="currentColor"/><path d="M3 7.5A5.5 5.5 0 0 1 8.5 13M3 3A10 10 0 0 1 13 13" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" fill="none"/>"#,
+};
+
 #[allow(dead_code)]
 pub(crate) static INFO: Icon = Icon {
     name: "sp-info",

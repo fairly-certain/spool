@@ -1,6 +1,9 @@
 //! Unit tests for `spool-desktop` fixture scenes, filtering, selection, and preset pairing.
 
-use spool_protocol::{JobState, OutputFormat, Preset, ToolKind, VideoQuality};
+use spool_protocol::{
+    BrowserCookies, JobState, OutputFormat, Preset, SubscriptionId, SubscriptionRecord, ToolKind,
+    VideoQuality,
+};
 
 use crate::fixtures::{scene_doctor_degraded, scene_library_transcript, scene_queue_active};
 use crate::state::Section;
@@ -187,4 +190,73 @@ fn inspector_toggle_and_section_clears_notice() {
     let lib = scene_library_transcript();
     assert!(lib.inspector_open);
     assert_eq!(lib.thumbnails.len(), 3);
+}
+
+#[test]
+fn browser_cookies_selection_round_trips_and_closes_selects() {
+    let mut state = scene_queue_active();
+    assert_eq!(state.selected_cookies, BrowserCookies::None);
+    assert_eq!(state.cookies_index(), 0);
+    assert_eq!(state.cookies_label(), "No cookies");
+
+    state.set_cookies_index(1);
+    assert_eq!(state.selected_cookies, BrowserCookies::Brave);
+    assert_eq!(state.cookies_index(), 1);
+    assert_eq!(state.cookies_label(), "Brave");
+
+    state.set_cookies_by_label("Firefox");
+    assert_eq!(state.selected_cookies, BrowserCookies::Firefox);
+    assert_eq!(state.cookies_index(), 3);
+
+    state.set_cookies_by_label("Edge");
+    assert_eq!(state.selected_cookies, BrowserCookies::Edge);
+    assert_eq!(state.cookies_index(), 5);
+
+    state.set_cookies_index(99);
+    assert_eq!(state.selected_cookies, BrowserCookies::Edge);
+
+    state.cookies_select_open = true;
+    state.close_selects();
+    assert!(!state.cookies_select_open);
+}
+
+#[test]
+fn subscriptions_section_selection_and_delete() {
+    let mut state = scene_queue_active();
+    assert_eq!(Section::Subscriptions.label(), "Subscriptions");
+    assert_eq!(Section::Subscriptions.heading(), "Subscriptions");
+
+    let first_id = SubscriptionId::new();
+    let second_id = SubscriptionId::new();
+    state.subscriptions = vec![
+        SubscriptionRecord {
+            id: first_id,
+            url: "https://www.youtube.com/@example-one".to_owned(),
+            title: Some("Example One".to_owned()),
+            preset: Preset::Best,
+            last_checked_ms: None,
+            created_at_ms: 1_000,
+        },
+        SubscriptionRecord {
+            id: second_id,
+            url: "https://www.youtube.com/@example-two".to_owned(),
+            title: None,
+            preset: Preset::Audio,
+            last_checked_ms: Some(2_000),
+            created_at_ms: 2_000,
+        },
+    ];
+
+    state.set_section(Section::Subscriptions);
+    assert_eq!(state.section, Section::Subscriptions);
+    assert_eq!(state.selected_subscription_id, Some(first_id));
+
+    state.move_selection(true);
+    assert_eq!(state.selected_subscription_id, Some(second_id));
+    state.move_selection(false);
+    assert_eq!(state.selected_subscription_id, Some(first_id));
+
+    state.delete_subscription(first_id);
+    assert_eq!(state.subscriptions.len(), 1);
+    assert_eq!(state.selected_subscription_id, Some(second_id));
 }

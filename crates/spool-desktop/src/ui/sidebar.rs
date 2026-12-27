@@ -14,6 +14,7 @@ fn section_icon(section: Section) -> &'static Icon {
         Section::QueueFailed => &icons::ALERT,
         Section::LibraryAll => &icons::LIBRARY,
         Section::LibraryTranscripts => &icons::TRANSCRIPT,
+        Section::Subscriptions => &icons::RSS,
         Section::Tools => &icons::TOOLS,
     }
 }
@@ -61,6 +62,13 @@ pub(crate) fn view(state: &AppState, dark: bool, p: Paint) -> El {
             state.section == Section::LibraryTranscripts,
             (!state.transcripts.is_empty())
                 .then(|| count_pill(&state.transcripts.len().to_string(), None, p)),
+            p,
+        ))
+        .child(nav_row(
+            Section::Subscriptions,
+            state.section == Section::Subscriptions,
+            (!state.subscriptions.is_empty())
+                .then(|| count_pill(&state.subscriptions.len().to_string(), None, p)),
             p,
         ))
         .child(group_label("System", p))
