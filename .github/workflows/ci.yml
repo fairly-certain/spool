@@ -18,42 +18,100 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  check-linux:
-    name: check (linux)
-    runs-on: coreload-fast-4core-4thread-16gb
-    timeout-minutes: 25
-    env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+  guards:
+    name: guards
+    runs-on: coreload-lite-4vcpu-8gb
+    timeout-minutes: 10
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
+      - name: Classify changed paths
+        id: changes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          force_true() {
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "classifier: $1 -> code=true"
+            exit 0
+          }
+          if [[ "$EVENT_NAME" != "push" && "$EVENT_NAME" != "pull_request" ]]; then
+            force_true "event=$EVENT_NAME"
+          fi
+          if [[ "$REF_NAME" == refs/tags/* ]]; then
+            force_true "tag=$REF_NAME"
+          fi
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            if [[ -z "$BEFORE_SHA" || "$BEFORE_SHA" =~ ^0+$ ]]; then
+              force_true "initial/zero before sha"
+            fi
+            if ! git fetch --no-tags --depth=1 origin "$BEFORE_SHA" 2>/dev/null; then
+              force_true "could not fetch before sha $BEFORE_SHA"
+            fi
+            if ! changed="$(git diff --name-only "$BEFORE_SHA" "$AFTER_SHA" 2>/dev/null)"; then
+              force_true "git diff failed"
+            fi
+          else
+            if [[ -z "$PR_BASE_SHA" ]]; then
+              force_true "missing PR base sha"
+            fi
+            if ! git fetch --no-tags --depth=1 origin "$PR_BASE_SHA" 2>/dev/null; then
+              force_true "could not fetch PR base sha $PR_BASE_SHA"
+            fi
+            if ! changed="$(git diff --name-only "$PR_BASE_SHA" HEAD 2>/dev/null)"; then
+              force_true "git diff failed"
+            fi
+          fi
+          python3 - "$changed" <<'PY'
+          import os, sys
+          files = [line.strip() for line in sys.argv[1].splitlines() if line.strip()]
+          if not files:
+              code = True
+          else:
+              always_all = {
+                  ".github/workflows/ci.yml",
+                  "Makefile",
+                  "Cargo.toml",
+                  "Cargo.lock",
+                  "rust-toolchain.toml",
+                  "deny.toml",
+              }
+              if any(p in always_all or p.startswith(("scripts/", ".cargo/", "lint/")) for p in files):
+                  code = True
+              else:
+                  code = any(
+                      not (p.endswith(".md") or p.startswith("docs/") or p.startswith("LICENSE"))
+                      for p in files
+                  )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"code={str(code).lower()}\n")
+          print(f"classifier: {len(files)} files -> code={str(code).lower()}")
+          PY
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install Linux build and lint dependencies
+      - name: Install lint dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            mold \
-            pkg-config \
-            libssl-dev \
-            libxkbcommon-dev \
-            libwayland-dev \
-            libx11-dev \
-            shellcheck
-          python3 -m pip install --upgrade ruff
+          sudo apt-get install -y --no-install-recommends shellcheck
+          uv tool install ruff
           npm install -g @ast-grep/cli@0.51.3
-
-      - name: Ensure rust-toolchain.toml toolchain is installed
-        run: rustc -vV
-
-      - uses: Swatinem/rust-cache@v2
 
       - name: Run guardrail scripts and linters
         run: |
+          export PATH="$HOME/.local/bin:$PATH"
           python3 scripts/check-rune-pins.py --self-test
           python3 scripts/check-rune-pins.py
           python3 scripts/check-path-deps.py --self-test
@@ -68,6 +126,35 @@ jobs:
           ruff check --select F,W,I,B,UP,SIM,ANN,ARG,PTH,RUF scripts/
           shellcheck -S style scripts/*.sh .githooks/pre-commit lint/planted/check.sh
 
+  check-linux:
+    name: check (linux)
+    needs: guards
+    if: needs.guards.outputs.code == 'true'
+    runs-on: coreload-fast-4core-4thread-16gb
+    timeout-minutes: 25
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mold \
+            pkg-config \
+            libssl-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev
+
+      - name: Ensure rust-toolchain.toml toolchain is installed
+        run: rustc -vV
+
+      - uses: Swatinem/rust-cache@v2
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -79,6 +166,8 @@ jobs:
 
   check-macos:
     name: check (macos)
+    needs: guards
+    if: needs.guards.outputs.code == 'true'
     runs-on: groundbox-macos-6vcpu
     timeout-minutes: 25
     steps:
@@ -86,26 +175,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install lint tools
-        run: |
-          command -v shellcheck >/dev/null 2>&1 || brew install shellcheck
-          python3 -m pip install --upgrade ruff
-          npm install -g @ast-grep/cli@0.51.3
-
       - name: Ensure rust-toolchain.toml toolchain is installed
         run: rustc -vV
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run make check
-        run: make check
+      - name: Run fmt, clippy, and tests
+        run: make fmt clippy test
 
   deny:
     name: cargo-deny
+    needs: guards
+    if: needs.guards.outputs.code == 'true'
     runs-on: coreload-lite-4vcpu-8gb
     timeout-minutes: 15
     steps:
@@ -113,4 +194,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Run cargo-deny
+        run: cargo deny check
