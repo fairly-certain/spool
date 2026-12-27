@@ -114,10 +114,7 @@ fn run_command_inner(
         command.process_group(0);
     }
 
-    let mut child = command.spawn().map_err(|err| EngineError::SpawnFailed {
-        program: spec.program.clone(),
-        detail: err.to_string(),
-    })?;
+    let mut child = spawn_with_etxtbsy_retry(&mut command, &spec.program)?;
 
     let (line_tx, line_rx) = if on_stdout_line.is_some() {
         let (tx, rx) = mpsc::sync_channel::<String>(MAX_BUFFERED_LINES);
@@ -208,6 +205,43 @@ fn run_command_inner(
         stdout_truncated: stdout.truncated,
         stderr_truncated: stderr.truncated,
     })
+}
+
+/// Spawns a subprocess, retrying transient `ETXTBSY` (`ExecutableFileBusy`) errors.
+///
+/// On Linux, a concurrent thread writing a freshly created executable (e.g. during
+/// `yt-dlp` installation or parallel tests) can briefly overlap with another thread's
+/// `fork()` before `execve()` closes `O_CLOEXEC` descriptors. A tiny bounded backoff
+/// lets the sibling `execve()` complete instead of spuriously failing the spawn.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(process): bounded backoff retry for transient Linux ETXTBSY across concurrent fork/exec"
+)]
+fn spawn_with_etxtbsy_retry(
+    command: &mut Command,
+    program: &std::path::Path,
+) -> Result<Child, EngineError> {
+    const RETRY_DELAYS_MS: [u64; 5] = [5, 10, 20, 40, 80];
+
+    let mut attempt = 0usize;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempt < RETRY_DELAYS_MS.len() =>
+            {
+                std::thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
+                attempt += 1;
+            }
+            Err(err) => {
+                return Err(EngineError::SpawnFailed {
+                    program: program.to_path_buf(),
+                    detail: err.to_string(),
+                });
+            }
+        }
+    }
 }
 
 fn drain_lines(rx: &mpsc::Receiver<String>, on_stdout_line: &mut dyn FnMut(&str)) {

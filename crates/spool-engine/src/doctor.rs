@@ -1091,12 +1091,16 @@ mod tests {
             use_best_js_runtime: true,
         };
         let report = doctor.probe_all();
-        assert_eq!(report.tools.len(), 4);
-        assert_eq!(report.tools[0].tool, ToolKind::YtDlp);
-        assert_eq!(report.tools[1].tool, ToolKind::Node);
-        assert_eq!(report.tools[2].tool, ToolKind::Ffmpeg);
-        assert_eq!(report.tools[3].tool, ToolKind::Ffprobe);
-        assert!(report.all_available());
+        assert_eq!(report.tools.len(), 4, "report: {report:?}");
+        assert_eq!(report.tools[0].tool, ToolKind::YtDlp, "report: {report:?}");
+        assert_eq!(report.tools[1].tool, ToolKind::Node, "report: {report:?}");
+        assert_eq!(report.tools[2].tool, ToolKind::Ffmpeg, "report: {report:?}");
+        assert_eq!(
+            report.tools[3].tool,
+            ToolKind::Ffprobe,
+            "report: {report:?}"
+        );
+        assert!(report.all_available(), "report: {report:?}");
     }
 
     #[test]
