@@ -763,20 +763,31 @@ fn resolve_mise_node_shim(candidate: &Path) -> Option<PathBuf> {
     let installs_dir = mise_dir.join("installs").join("node");
     let entries = std::fs::read_dir(installs_dir).ok()?;
 
-    let mut unique_bins: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut unique_bins: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
     for entry in entries.flatten() {
         let bin = entry.path().join("bin").join("node");
         if !is_executable(&bin) {
             continue;
         }
+        let is_symlink = entry.file_type().is_ok_and(|ft| ft.is_symlink());
         let key = std::fs::canonicalize(&bin).unwrap_or_else(|_| bin.clone());
-        if !unique_bins.iter().any(|(existing, _)| existing == &key) {
-            unique_bins.push((key, bin));
+        if let Some((_, existing_bin, existing_symlink)) = unique_bins
+            .iter_mut()
+            .find(|(existing, _, _)| existing == &key)
+        {
+            // Prefer the concrete versioned directory over a symlink alias such as `latest`
+            // so resolution does not depend on filesystem `read_dir` ordering.
+            if *existing_symlink && !is_symlink {
+                *existing_bin = bin;
+                *existing_symlink = false;
+            }
+        } else {
+            unique_bins.push((key, bin, is_symlink));
         }
     }
 
     if unique_bins.len() == 1 {
-        return unique_bins.into_iter().next().map(|(_, bin)| bin);
+        return unique_bins.into_iter().next().map(|(_, bin, _)| bin);
     }
 
     None
