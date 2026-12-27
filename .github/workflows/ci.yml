@@ -106,8 +106,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends shellcheck
-          uv tool install ruff
-          npm install -g @ast-grep/cli@0.51.3
+          uv tool install ruff==0.17.8
+          npm install -g @ast-grep/cli@0.51.4
 
       - name: Run guardrail scripts and linters
         run: |
@@ -160,6 +160,9 @@ jobs:
 
       - name: Clippy (full workspace)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Verify planted clippy disallowed-methods proofs
+        run: make planted
 
       - name: Test (full workspace)
         run: cargo test --workspace --locked
