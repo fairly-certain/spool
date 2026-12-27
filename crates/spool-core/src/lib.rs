@@ -25,6 +25,8 @@ pub enum CoreError {
     InvalidClipRange { start_sec: u64, end_sec: u64 },
     #[error("clip range end ({end_sec}s) exceeds media duration ({duration_sec}s)")]
     ClipExceedsDuration { end_sec: u64, duration_sec: u64 },
+    #[error("invalid subtitle language specification '{0}'")]
+    InvalidSubLangs(String),
 }
 
 /// Validates and parses an untrusted media URL.
@@ -48,6 +50,27 @@ pub fn validate_media_url(raw: &str) -> Result<Url, CoreError> {
         "http" | "https" => Ok(parsed),
         other => Err(CoreError::UnsupportedScheme(other.to_owned())),
     }
+}
+
+/// Validates a `yt-dlp --sub-langs` specification.
+///
+/// Must be non-empty, must not start with `-`, and must consist of comma-separated
+/// non-empty ASCII segments containing only `[A-Za-z0-9_.-]`.
+pub fn validate_sub_langs(raw: &str) -> Result<&str, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err(CoreError::InvalidSubLangs(raw.to_owned()));
+    }
+    for segment in trimmed.split(',') {
+        if segment.is_empty()
+            || !segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        {
+            return Err(CoreError::InvalidSubLangs(raw.to_owned()));
+        }
+    }
+    Ok(trimmed)
 }
 
 /// Strips WebVTT headers, cue timestamps, inline tags, and collapses adjacent duplicate lines.
@@ -434,16 +457,50 @@ fn normalize_caption_line(input: &str) -> String {
 
 fn strip_angle_tags(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut inside_tag = false;
-    for ch in input.chars() {
-        match ch {
-            '<' => inside_tag = true,
-            '>' => inside_tag = false,
-            _ if !inside_tag => out.push(ch),
-            _ => {}
+    let mut rest = input;
+    while let Some(open_idx) = rest.find('<') {
+        out.push_str(&rest[..open_idx]);
+        let after_open = &rest[open_idx + 1..];
+        let mut close_idx = None;
+        for (idx, ch) in after_open.char_indices() {
+            if ch == '>' {
+                close_idx = Some(idx);
+                break;
+            }
+            if ch == '<' || ch == '\n' {
+                break;
+            }
         }
+        if let Some(end) = close_idx {
+            let inner = &after_open[..end];
+            if is_vtt_or_html_tag(inner) {
+                rest = &after_open[end + 1..];
+                continue;
+            }
+        }
+        out.push('<');
+        rest = after_open;
     }
+    out.push_str(rest);
     out
+}
+
+fn is_vtt_or_html_tag(inner: &str) -> bool {
+    let s = inner.trim();
+    if matches!(s, "c" | "/c" | "b" | "/b" | "i" | "/i" | "u" | "/u") {
+        return true;
+    }
+    if s.starts_with("c.")
+        || s.starts_with("v ")
+        || s.starts_with("v.")
+        || s.starts_with("lang ")
+        || s.starts_with("lang.")
+        || s == "/v"
+        || s == "/lang"
+    {
+        return true;
+    }
+    parse_cue_timestamp_ms(s).is_some()
 }
 
 fn decode_html_entities(input: &str) -> String {
@@ -679,5 +736,38 @@ Next line
         assert_eq!(sanitize_filename("a\tb\nc\0d"), "a-b-c-d");
         let long = "x".repeat(200);
         assert_eq!(sanitize_filename(&long).chars().count(), MAX_FILENAME_CHARS);
+    }
+
+    #[test]
+    fn strip_angle_tags_preserves_literal_comparisons_and_hearts() {
+        assert_eq!(
+            strip_angle_tags("x < 5 and <3 stay intact"),
+            "x < 5 and <3 stay intact"
+        );
+        assert_eq!(
+            strip_angle_tags("<c>styled</c> <00:00:00.500><c.colorE5E5E5>ok</c>"),
+            "styled ok"
+        );
+        assert_eq!(
+            strip_angle_tags("<3 and <b>bold</b> with <v Alice>hi</v>"),
+            "<3 and bold with hi"
+        );
+        assert_eq!(strip_angle_tags("<lang en>hello</lang>"), "hello");
+    }
+
+    #[test]
+    fn validates_sub_langs_strictly() {
+        assert_eq!(validate_sub_langs("en"), Ok("en"));
+        assert_eq!(
+            validate_sub_langs(" en,en-US,pt_BR.orig "),
+            Ok("en,en-US,pt_BR.orig")
+        );
+        assert!(validate_sub_langs("").is_err());
+        assert!(validate_sub_langs("   ").is_err());
+        assert!(validate_sub_langs("-en").is_err());
+        assert!(validate_sub_langs("--exec=id").is_err());
+        assert!(validate_sub_langs("en,").is_err());
+        assert!(validate_sub_langs("en, fr").is_err());
+        assert!(validate_sub_langs("en;id").is_err());
     }
 }

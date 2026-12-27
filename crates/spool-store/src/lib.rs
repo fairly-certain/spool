@@ -5,11 +5,11 @@ pub mod durable;
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use spool_protocol::{
-    AgentAuditEntry, ClipId, ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord, Preset,
-    SubscriptionId, SubscriptionRecord, ToolKind, ToolStatus, TranscriptRecord,
-    TranscriptSearchHit, TranscriptSegment,
+    AgentAuditEntry, BrowserCookies, ClipId, ClipRecord, JobId, JobRecord, JobState, MediaId,
+    MediaRecord, MediaSummaryMeta, OutputFormat, Preset, SubscriptionId, SubscriptionRecord,
+    ToolKind, ToolStatus, TranscriptRecord, TranscriptSearchHit, TranscriptSegment, VideoQuality,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -30,6 +30,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY,
     url TEXT NOT NULL,
     preset TEXT NOT NULL,
+    quality TEXT,
+    output_format TEXT,
+    cookies TEXT,
     state TEXT NOT NULL,
     source_agent TEXT,
     media_id TEXT,
@@ -132,6 +135,18 @@ CREATE TABLE IF NOT EXISTS agent_audit (
     target TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY NOT NULL,
+    value TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_jobs_state_created ON jobs(state, created_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_jobs_url ON jobs(url);
+CREATE INDEX IF NOT EXISTS idx_media_url ON media_items(url);
+CREATE INDEX IF NOT EXISTS idx_media_created ON media_items(created_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_clips_media ON clips(media_id, start_seconds);
 ";
 
 /// Persistence errors returned by `spool-store`.
@@ -145,6 +160,8 @@ pub enum StoreError {
     Json(#[from] serde_json::Error),
     #[error("job not found: {0}")]
     JobNotFound(JobId),
+    #[error("job is currently active and cannot be deleted: {0}")]
+    JobInFlight(JobId),
     #[error("invalid job state transition from {from:?} to {to:?}")]
     InvalidTransition { from: JobState, to: JobState },
     #[error("invalid stored value for {column}: {value}")]
@@ -181,6 +198,9 @@ impl SpoolStore {
         ensure_column(&conn, "jobs", "uploader", "TEXT")?;
         ensure_column(&conn, "jobs", "duration_seconds", "INTEGER")?;
         ensure_column(&conn, "jobs", "thumbnail_path", "TEXT")?;
+        ensure_column(&conn, "jobs", "quality", "TEXT")?;
+        ensure_column(&conn, "jobs", "output_format", "TEXT")?;
+        ensure_column(&conn, "jobs", "cookies", "TEXT")?;
         ensure_column(&conn, "media_items", "thumbnail_path", "TEXT")?;
         conn.execute(
             "INSERT OR IGNORE INTO schema_version (version) VALUES (?1)",
@@ -211,14 +231,18 @@ impl SpoolStore {
     pub fn insert_job(&self, job: &JobRecord) -> Result<(), StoreError> {
         self.conn.execute(
             "INSERT INTO jobs (
-                id, url, preset, state, source_agent, media_id, output_path, error,
+                id, url, preset, quality, output_format, cookies,
+                state, source_agent, media_id, output_path, error,
                 title, uploader, duration_seconds, thumbnail_path,
                 created_at_ms, updated_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 job.id.to_string(),
                 job.url,
                 job.preset.as_str(),
+                job.quality.map(VideoQuality::as_str),
+                job.output_format.map(OutputFormat::as_str),
+                job.cookies.as_str(),
                 job.state.as_str(),
                 job.source_agent,
                 job.media_id.map(|id| id.to_string()),
@@ -273,7 +297,8 @@ impl SpoolStore {
     /// Fetches a single job by ID, if it exists.
     pub fn get_job(&self, id: JobId) -> Result<Option<JobRecord>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, url, preset, state, source_agent, media_id, output_path, error,
+            "SELECT id, url, preset, quality, output_format, cookies,
+                    state, source_agent, media_id, output_path, error,
                     title, uploader, duration_seconds, thumbnail_path,
                     created_at_ms, updated_at_ms
              FROM jobs
@@ -297,7 +322,8 @@ impl SpoolStore {
         match state_filter {
             Some(state) => {
                 let mut stmt = self.conn.prepare(
-                    "SELECT id, url, preset, state, source_agent, media_id, output_path, error,
+                    "SELECT id, url, preset, quality, output_format, cookies,
+                            state, source_agent, media_id, output_path, error,
                             title, uploader, duration_seconds, thumbnail_path,
                             created_at_ms, updated_at_ms
                      FROM jobs
@@ -312,7 +338,8 @@ impl SpoolStore {
             }
             None => {
                 let mut stmt = self.conn.prepare(
-                    "SELECT id, url, preset, state, source_agent, media_id, output_path, error,
+                    "SELECT id, url, preset, quality, output_format, cookies,
+                            state, source_agent, media_id, output_path, error,
                             title, uploader, duration_seconds, thumbnail_path,
                             created_at_ms, updated_at_ms
                      FROM jobs
@@ -328,10 +355,12 @@ impl SpoolStore {
         Ok(results)
     }
 
-    /// Validates and applies a state transition on an existing job.
+    /// Validates and applies a state transition on an existing job inside a `BEGIN IMMEDIATE`
+    /// transaction so concurrent WAL writers honour `busy_timeout`.
     ///
-    /// Optional `output_path`, `media_id`, and `error` values update the stored columns when `Some`
-    /// and leave existing values intact when `None`.
+    /// Optional `output_path` and `media_id` values update the stored columns when `Some`
+    /// and leave existing values intact when `None`. Transitioning to [`JobState::Queued`]
+    /// or [`JobState::Completed`] clears `error` when `error` is `None`.
     pub fn transition_job(
         &self,
         id: JobId,
@@ -341,7 +370,7 @@ impl SpoolStore {
         error: Option<&str>,
         now_ms: i64,
     ) -> Result<JobRecord, StoreError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let current_state_raw: Option<String> = tx
             .query_row(
                 "SELECT state FROM jobs WHERE id = ?1",
@@ -358,30 +387,51 @@ impl SpoolStore {
             });
         }
 
-        tx.execute(
-            "UPDATE jobs
-             SET state = ?1,
-                 output_path = COALESCE(?2, output_path),
-                 media_id = COALESCE(?3, media_id),
-                 error = COALESCE(?4, error),
-                 updated_at_ms = ?5
-             WHERE id = ?6",
-            params![
-                next.as_str(),
-                output_path,
-                media_id.map(|m| m.to_string()),
-                error,
-                now_ms,
-                id.to_string(),
-            ],
-        )?;
+        let clear_error = error.is_none() && matches!(next, JobState::Queued | JobState::Completed);
+        if clear_error {
+            tx.execute(
+                "UPDATE jobs
+                 SET state = ?1,
+                     output_path = COALESCE(?2, output_path),
+                     media_id = COALESCE(?3, media_id),
+                     error = NULL,
+                     updated_at_ms = ?4
+                 WHERE id = ?5",
+                params![
+                    next.as_str(),
+                    output_path,
+                    media_id.map(|m| m.to_string()),
+                    now_ms,
+                    id.to_string(),
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE jobs
+                 SET state = ?1,
+                     output_path = COALESCE(?2, output_path),
+                     media_id = COALESCE(?3, media_id),
+                     error = COALESCE(?4, error),
+                     updated_at_ms = ?5
+                 WHERE id = ?6",
+                params![
+                    next.as_str(),
+                    output_path,
+                    media_id.map(|m| m.to_string()),
+                    error,
+                    now_ms,
+                    id.to_string(),
+                ],
+            )?;
+        }
 
         let updated = tx.query_row(
-            "SELECT id, url, preset, state, source_agent, media_id, output_path, error,
-                        title, uploader, duration_seconds, thumbnail_path,
-                        created_at_ms, updated_at_ms
-                 FROM jobs
-                 WHERE id = ?1",
+            "SELECT id, url, preset, quality, output_format, cookies,
+                    state, source_agent, media_id, output_path, error,
+                    title, uploader, duration_seconds, thumbnail_path,
+                    created_at_ms, updated_at_ms
+             FROM jobs
+             WHERE id = ?1",
             [id.to_string()],
             read_job_row,
         )??;
@@ -389,33 +439,102 @@ impl SpoolStore {
         Ok(updated)
     }
 
-    /// Deletes a single job row by ID without deleting any media files on disk.
+    /// Transitions any interrupted in-flight or queued jobs to `paused` and clears stale errors.
     ///
-    /// Returns `true` when a row was deleted.
+    /// Intended for application startup so crashed or killed sessions never leave zombie active jobs.
+    pub fn recover_interrupted_jobs(&self, now_ms: i64) -> Result<usize, StoreError> {
+        let affected = self.conn.execute(
+            "UPDATE jobs
+             SET state = 'paused',
+                 error = NULL,
+                 updated_at_ms = ?1
+             WHERE state IN ('probing', 'downloading', 'post_processing', 'queued')",
+            [now_ms],
+        )?;
+        Ok(affected)
+    }
+
+    /// Deletes a single non-active job row by ID without deleting any media files on disk.
+    ///
+    /// Returns [`StoreError::JobInFlight`] if the job is in `probing`, `downloading`, or
+    /// `post_processing`. Returns `true` when a row was deleted.
     pub fn delete_job(&self, id: JobId) -> Result<bool, StoreError> {
-        let affected = self
-            .conn
-            .execute("DELETE FROM jobs WHERE id = ?1", [id.to_string()])?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let current_raw: Option<String> = tx
+            .query_row(
+                "SELECT state FROM jobs WHERE id = ?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(state_raw) = current_raw else {
+            return Ok(false);
+        };
+        let state = parse_job_state(&state_raw)?;
+        if matches!(
+            state,
+            JobState::Probing | JobState::Downloading | JobState::PostProcessing
+        ) {
+            return Err(StoreError::JobInFlight(id));
+        }
+        let affected = tx.execute("DELETE FROM jobs WHERE id = ?1", [id.to_string()])?;
+        tx.commit()?;
         Ok(affected > 0)
     }
 
-    /// Deletes all jobs whose `state` matches any entry in `states`.
+    /// Deletes all non-active jobs whose `state` matches any entry in `states`.
     ///
-    /// Never deletes media files on disk. Returns `0` when `states` is empty.
+    /// Always skips in-flight jobs (`probing`, `downloading`, `post_processing`) and never
+    /// deletes media files on disk. Returns `0` when `states` is empty.
     pub fn clear_jobs(&self, states: &[JobState]) -> Result<usize, StoreError> {
-        if states.is_empty() {
+        let deletable: Vec<&str> = states
+            .iter()
+            .filter(|s| {
+                !matches!(
+                    s,
+                    JobState::Probing | JobState::Downloading | JobState::PostProcessing
+                )
+            })
+            .map(|s| s.as_str())
+            .collect();
+        if deletable.is_empty() {
             return Ok(0);
         }
-        let placeholders = (1..=states.len())
+        let placeholders = (1..=deletable.len())
             .map(|i| format!("?{i}"))
             .collect::<Vec<_>>()
             .join(", ");
-        let sql = format!("DELETE FROM jobs WHERE state IN ({placeholders})");
-        let affected = self.conn.execute(
-            &sql,
-            rusqlite::params_from_iter(states.iter().map(|s| s.as_str())),
-        )?;
+        let sql = format!(
+            "DELETE FROM jobs WHERE state IN ({placeholders}) AND state NOT IN ('probing', 'downloading', 'post_processing')"
+        );
+        let affected = self
+            .conn
+            .execute(&sql, rusqlite::params_from_iter(deletable))?;
         Ok(affected)
+    }
+
+    /// Reads a persisted string setting by key, if present.
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let value = self
+            .conn
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        Ok(value)
+    }
+
+    /// Inserts or updates a persisted string setting.
+    pub fn set_setting(&self, key: &str, value: &str, now_ms: i64) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                 value = excluded.value,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![key, value, now_ms],
+        )?;
+        Ok(())
     }
 
     /// Inserts a new media item into the library.
@@ -469,6 +588,36 @@ impl SpoolStore {
         let mut results = Vec::new();
         for row in rows {
             results.push(row??);
+        }
+        Ok(results)
+    }
+
+    /// Returns batched transcript-availability and clip-count summaries for all media items
+    /// in a single SQL query (avoiding N+1 lookups).
+    pub fn list_media_meta(&self) -> Result<Vec<MediaSummaryMeta>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id,
+                    EXISTS(SELECT 1 FROM transcripts t WHERE t.media_id = m.id) AS has_transcript,
+                    (SELECT COUNT(*) FROM clips c WHERE c.media_id = m.id) AS clip_count
+             FROM media_items m
+             ORDER BY m.created_at_ms DESC, m.rowid DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let media_id_raw: String = row.get(0)?;
+            let has_transcript_raw: i64 = row.get(1)?;
+            let clip_count_raw: i64 = row.get(2)?;
+            Ok((media_id_raw, has_transcript_raw, clip_count_raw))
+        })?;
+        let mut results = Vec::new();
+        for row in rows {
+            let (media_id_raw, has_transcript_raw, clip_count_raw) = row?;
+            let clip_count_u64 = i64_to_u64("clips.count", clip_count_raw)?;
+            let clip_count = usize::try_from(clip_count_u64).unwrap_or(usize::MAX);
+            results.push(MediaSummaryMeta {
+                media_id: parse_media_id(&media_id_raw)?,
+                has_transcript: has_transcript_raw != 0,
+                clip_count,
+            });
         }
         Ok(results)
     }
@@ -850,6 +999,27 @@ fn parse_preset(raw: &str) -> Result<Preset, StoreError> {
     })
 }
 
+fn parse_video_quality(raw: &str) -> Result<VideoQuality, StoreError> {
+    VideoQuality::parse(raw).ok_or_else(|| StoreError::InvalidStoredValue {
+        column: "jobs.quality",
+        value: raw.to_owned(),
+    })
+}
+
+fn parse_output_format(raw: &str) -> Result<OutputFormat, StoreError> {
+    OutputFormat::parse(raw).ok_or_else(|| StoreError::InvalidStoredValue {
+        column: "jobs.output_format",
+        value: raw.to_owned(),
+    })
+}
+
+fn parse_browser_cookies(raw: &str) -> Result<BrowserCookies, StoreError> {
+    BrowserCookies::parse(raw).ok_or_else(|| StoreError::InvalidStoredValue {
+        column: "jobs.cookies",
+        value: raw.to_owned(),
+    })
+}
+
 fn parse_tool_kind(raw: &str) -> Result<ToolKind, StoreError> {
     ToolKind::parse(raw).ok_or_else(|| StoreError::InvalidStoredValue {
         column: "tool_checks.tool",
@@ -861,21 +1031,37 @@ fn read_job_row(row: &Row<'_>) -> rusqlite::Result<Result<JobRecord, StoreError>
     let id_raw: String = row.get(0)?;
     let url: String = row.get(1)?;
     let preset_raw: String = row.get(2)?;
-    let state_raw: String = row.get(3)?;
-    let source_agent: Option<String> = row.get(4)?;
-    let media_id_raw: Option<String> = row.get(5)?;
-    let output_path: Option<String> = row.get(6)?;
-    let error: Option<String> = row.get(7)?;
-    let title: Option<String> = row.get(8)?;
-    let uploader: Option<String> = row.get(9)?;
-    let duration_raw: Option<i64> = row.get(10)?;
-    let thumbnail_path: Option<String> = row.get(11)?;
-    let created_at_ms: i64 = row.get(12)?;
-    let updated_at_ms: i64 = row.get(13)?;
+    let quality_raw: Option<String> = row.get(3)?;
+    let output_format_raw: Option<String> = row.get(4)?;
+    let cookies_raw: Option<String> = row.get(5)?;
+    let state_raw: String = row.get(6)?;
+    let source_agent: Option<String> = row.get(7)?;
+    let media_id_raw: Option<String> = row.get(8)?;
+    let output_path: Option<String> = row.get(9)?;
+    let error: Option<String> = row.get(10)?;
+    let title: Option<String> = row.get(11)?;
+    let uploader: Option<String> = row.get(12)?;
+    let duration_raw: Option<i64> = row.get(13)?;
+    let thumbnail_path: Option<String> = row.get(14)?;
+    let created_at_ms: i64 = row.get(15)?;
+    let updated_at_ms: i64 = row.get(16)?;
 
     Ok((|| {
         let id = parse_job_id(&id_raw)?;
         let preset = parse_preset(&preset_raw)?;
+        let quality = quality_raw
+            .as_deref()
+            .map(parse_video_quality)
+            .transpose()?;
+        let output_format = output_format_raw
+            .as_deref()
+            .map(parse_output_format)
+            .transpose()?;
+        let cookies = cookies_raw
+            .as_deref()
+            .map(parse_browser_cookies)
+            .transpose()?
+            .unwrap_or_default();
         let state = parse_job_state(&state_raw)?;
         let media_id = media_id_raw.as_deref().map(parse_media_id).transpose()?;
         let duration_seconds = duration_raw
@@ -885,6 +1071,9 @@ fn read_job_row(row: &Row<'_>) -> rusqlite::Result<Result<JobRecord, StoreError>
             id,
             url,
             preset,
+            quality,
+            output_format,
+            cookies,
             state,
             source_agent,
             media_id,
@@ -1026,6 +1215,9 @@ mod tests {
             id: JobId::new(),
             url: "https://example.com/watch?v=1".to_owned(),
             preset: Preset::Best,
+            quality: None,
+            output_format: None,
+            cookies: BrowserCookies::None,
             state,
             source_agent: Some("claude".to_owned()),
             media_id: None,
@@ -1441,5 +1633,197 @@ mod tests {
         let listed = store.list_jobs(None, 10).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0], loaded);
+    }
+
+    #[test]
+    fn transition_job_clears_error_on_retry_and_complete() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let job = sample_job(JobState::Downloading, 100);
+        store.insert_job(&job).unwrap();
+
+        let failed = store
+            .transition_job(job.id, JobState::Failed, None, None, Some("network"), 110)
+            .unwrap();
+        assert_eq!(failed.error.as_deref(), Some("network"));
+
+        let retried = store
+            .transition_job(job.id, JobState::Queued, None, None, None, 120)
+            .unwrap();
+        assert_eq!(retried.state, JobState::Queued);
+        assert_eq!(retried.error, None);
+
+        let _ = store
+            .transition_job(job.id, JobState::Probing, None, None, None, 130)
+            .unwrap();
+        let _ = store
+            .transition_job(
+                job.id,
+                JobState::Downloading,
+                None,
+                None,
+                Some("transient warning"),
+                140,
+            )
+            .unwrap();
+        let completed = store
+            .transition_job(
+                job.id,
+                JobState::Completed,
+                Some("/tmp/final.mp4"),
+                None,
+                None,
+                150,
+            )
+            .unwrap();
+        assert_eq!(completed.state, JobState::Completed);
+        assert_eq!(completed.error, None);
+    }
+
+    #[test]
+    fn settings_get_and_set_round_trip() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        assert_eq!(store.get_setting("default_quality").unwrap(), None);
+
+        store.set_setting("default_quality", "1080p", 100).unwrap();
+        assert_eq!(
+            store.get_setting("default_quality").unwrap().as_deref(),
+            Some("1080p")
+        );
+
+        store.set_setting("default_quality", "4k", 200).unwrap();
+        assert_eq!(
+            store.get_setting("default_quality").unwrap().as_deref(),
+            Some("4k")
+        );
+    }
+
+    #[test]
+    fn recover_interrupted_jobs_pauses_active_and_queued_only() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let queued = sample_job(JobState::Queued, 100);
+        let probing = sample_job(JobState::Probing, 110);
+        let downloading = sample_job(JobState::Downloading, 120);
+        let post = sample_job(JobState::PostProcessing, 130);
+        let completed = sample_job(JobState::Completed, 140);
+        let mut failed = sample_job(JobState::Failed, 150);
+        failed.error = Some("keep me".to_owned());
+
+        for job in [&queued, &probing, &downloading, &post, &completed, &failed] {
+            store.insert_job(job).unwrap();
+        }
+
+        let recovered = store.recover_interrupted_jobs(999).unwrap();
+        assert_eq!(recovered, 4);
+
+        for id in [queued.id, probing.id, downloading.id, post.id] {
+            let loaded = store.get_job(id).unwrap().unwrap();
+            assert_eq!(loaded.state, JobState::Paused);
+            assert_eq!(loaded.error, None);
+            assert_eq!(loaded.updated_at_ms, 999);
+        }
+        assert_eq!(
+            store.get_job(completed.id).unwrap().unwrap().state,
+            JobState::Completed
+        );
+        let loaded_failed = store.get_job(failed.id).unwrap().unwrap();
+        assert_eq!(loaded_failed.state, JobState::Failed);
+        assert_eq!(loaded_failed.error.as_deref(), Some("keep me"));
+    }
+
+    #[test]
+    fn delete_job_rejects_active_downloading_job_and_clear_skips_in_flight() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let downloading = sample_job(JobState::Downloading, 100);
+        let probing = sample_job(JobState::Probing, 110);
+        let post = sample_job(JobState::PostProcessing, 120);
+        let failed = sample_job(JobState::Failed, 130);
+        for job in [&downloading, &probing, &post, &failed] {
+            store.insert_job(job).unwrap();
+        }
+
+        for id in [downloading.id, probing.id, post.id] {
+            let err = store.delete_job(id).unwrap_err();
+            assert!(matches!(err, StoreError::JobInFlight(found) if found == id));
+        }
+
+        let cleared = store
+            .clear_jobs(&[
+                JobState::Downloading,
+                JobState::Probing,
+                JobState::PostProcessing,
+                JobState::Failed,
+            ])
+            .unwrap();
+        assert_eq!(cleared, 1);
+        assert!(store.get_job(downloading.id).unwrap().is_some());
+        assert!(store.get_job(failed.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn list_media_meta_batches_transcript_and_clip_counts() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let m1 = sample_media("One", 100);
+        let m2 = sample_media("Two", 200);
+        store.insert_media(&m1).unwrap();
+        store.insert_media(&m2).unwrap();
+
+        store
+            .upsert_transcript(&TranscriptRecord {
+                media_id: m1.id,
+                language: "en".to_owned(),
+                plain_text: "hello".to_owned(),
+                segments: vec![TranscriptSegment {
+                    start_ms: 0,
+                    end_ms: 1_000,
+                    text: "hello".to_owned(),
+                }],
+                created_at_ms: 110,
+            })
+            .unwrap();
+
+        for idx in 0..2u64 {
+            store
+                .insert_clip(&ClipRecord {
+                    id: ClipId::new(),
+                    media_id: m1.id,
+                    start_seconds: idx * 10,
+                    end_seconds: idx * 10 + 5,
+                    file_path: format!("/tmp/clip-{idx}.mp4"),
+                    created_at_ms: 120,
+                })
+                .unwrap();
+        }
+
+        let meta = store.list_media_meta().unwrap();
+        assert_eq!(
+            meta,
+            vec![
+                MediaSummaryMeta {
+                    media_id: m2.id,
+                    has_transcript: false,
+                    clip_count: 0,
+                },
+                MediaSummaryMeta {
+                    media_id: m1.id,
+                    has_transcript: true,
+                    clip_count: 2,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn job_quality_output_format_and_cookies_persist() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let mut job = sample_job(JobState::Queued, 100);
+        job.quality = Some(VideoQuality::Fhd1080p);
+        job.output_format = Some(OutputFormat::Mp4);
+        job.cookies = BrowserCookies::Firefox;
+        store.insert_job(&job).unwrap();
+
+        let loaded = store.get_job(job.id).unwrap().unwrap();
+        assert_eq!(loaded.quality, Some(VideoQuality::Fhd1080p));
+        assert_eq!(loaded.output_format, Some(OutputFormat::Mp4));
+        assert_eq!(loaded.cookies, BrowserCookies::Firefox);
     }
 }

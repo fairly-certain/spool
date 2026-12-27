@@ -169,7 +169,7 @@ impl JobState {
                     | Self::Cancelled
             ) | (
                 Self::PostProcessing,
-                Self::Completed | Self::Failed | Self::Cancelled
+                Self::Downloading | Self::Completed | Self::Failed | Self::Cancelled
             ) | (Self::Paused, Self::Queued | Self::Cancelled)
                 | (Self::Failed | Self::Cancelled, Self::Queued)
         )
@@ -533,6 +533,12 @@ pub struct JobRecord {
     pub id: JobId,
     pub url: String,
     pub preset: Preset,
+    #[serde(default)]
+    pub quality: Option<VideoQuality>,
+    #[serde(default)]
+    pub output_format: Option<OutputFormat>,
+    #[serde(default)]
+    pub cookies: BrowserCookies,
     pub state: JobState,
     pub source_agent: Option<String>,
     pub media_id: Option<MediaId>,
@@ -564,6 +570,14 @@ pub struct MediaRecord {
     #[serde(default)]
     pub thumbnail_path: Option<String>,
     pub created_at_ms: i64,
+}
+
+/// Lightweight per-media summary flags for batched library loading without N+1 queries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaSummaryMeta {
+    pub media_id: MediaId,
+    pub has_transcript: bool,
+    pub clip_count: usize,
 }
 
 /// Cached cleaned transcript for a media item.
@@ -634,6 +648,7 @@ mod tests {
         assert!(JobState::Queued.can_transition_to(JobState::Probing));
         assert!(JobState::Probing.can_transition_to(JobState::Downloading));
         assert!(JobState::Downloading.can_transition_to(JobState::PostProcessing));
+        assert!(JobState::PostProcessing.can_transition_to(JobState::Downloading));
         assert!(JobState::PostProcessing.can_transition_to(JobState::Completed));
         assert!(JobState::Downloading.can_transition_to(JobState::Paused));
         assert!(JobState::Paused.can_transition_to(JobState::Queued));
@@ -893,6 +908,9 @@ mod tests {
             id: job_id,
             url: "https://example.com/watch?v=1".to_owned(),
             preset: Preset::Video1080p,
+            quality: Some(VideoQuality::Fhd1080p),
+            output_format: Some(OutputFormat::Mp4),
+            cookies: BrowserCookies::Brave,
             state: JobState::Completed,
             source_agent: Some("claude".to_owned()),
             media_id: Some(media_id),
@@ -1019,6 +1037,18 @@ mod tests {
                 .ok()
                 .and_then(|j| serde_json::from_str::<PlaylistEntry>(&j).ok()),
             Some(entry)
+        );
+
+        let meta = MediaSummaryMeta {
+            media_id: MediaId::new(),
+            has_transcript: true,
+            clip_count: 3,
+        };
+        assert_eq!(
+            serde_json::to_string(&meta)
+                .ok()
+                .and_then(|j| serde_json::from_str::<MediaSummaryMeta>(&j).ok()),
+            Some(meta)
         );
     }
 }
