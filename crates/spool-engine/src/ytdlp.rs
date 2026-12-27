@@ -19,8 +19,10 @@ use crate::process::{
 };
 
 const PROGRESS_PREFIX: &str = "spool-progress:";
+const META_PREFIX: &str = "spool-meta:";
 const FILEPATH_PREFIX: &str = "spool-filepath:";
 const FILEPATH_PRINT_TEMPLATE: &str = "after_move:spool-filepath:%(filepath)j";
+const CONCURRENT_FRAGMENTS: &str = "4";
 const SUBTITLE_TIMEOUT: Duration = Duration::from_secs(120);
 const PLAYLIST_TIMEOUT: Duration = Duration::from_secs(120);
 const THUMBNAIL_TIMEOUT: Duration = Duration::from_secs(20);
@@ -44,8 +46,30 @@ pub struct GrabResult {
     pub file_path: Option<PathBuf>,
 }
 
+/// Lightweight metadata emitted by `yt-dlp --print before_dl:...` prior to downloading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineMediaMeta {
+    pub title: Option<String>,
+    pub uploader: Option<String>,
+    pub duration_seconds: Option<u64>,
+    pub thumbnail_url: Option<String>,
+}
+
+/// Outcome returned by [`grab_url_single_pass`] combining the download result,
+/// inline pre-download metadata, and optional full [`MediaProbe`] from `.info.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SinglePassGrabOutcome {
+    pub grab: GrabResult,
+    pub meta: Option<InlineMediaMeta>,
+    pub probe: Option<MediaProbe>,
+}
+
 /// Deterministic `yt-dlp --progress-template` format parsed by [`parse_progress_line`].
 pub const PROGRESS_TEMPLATE: &str = "spool-progress:%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s";
+
+/// Deterministic `yt-dlp --print before_dl:...` format parsed by [`parse_inline_meta_line`].
+/// Uses ASCII Unit Separator (`\x1f`) so titles containing colons, pipes, or brackets survive intact.
+pub const META_PRINT_TEMPLATE: &str = "before_dl:spool-meta:%(title)s\x1f%(uploader)s\x1f%(channel)s\x1f%(duration)s\x1f%(thumbnail)s";
 
 fn validate_option_value<'a>(raw: &'a str, label: &str) -> Result<&'a str, EngineError> {
     let trimmed = raw.trim();
@@ -332,6 +356,7 @@ pub fn build_grab_args_full(
 ) -> Vec<String> {
     let mut args = vec![
         "--no-playlist".to_owned(),
+        "--no-warnings".to_owned(),
         "--newline".to_owned(),
         "--progress".to_owned(),
         "--continue".to_owned(),
@@ -342,6 +367,11 @@ pub fn build_grab_args_full(
         "-P".to_owned(),
         output_dir.display().to_string(),
     ];
+
+    if preset != Preset::SubsOnly {
+        args.push("-N".to_owned());
+        args.push(CONCURRENT_FRAGMENTS.to_owned());
+    }
 
     if let Some((tool, path)) = js_runtime {
         args.push("--js-runtimes".to_owned());
@@ -371,6 +401,7 @@ pub fn build_grab_args_with_js_runtime(
 ) -> Vec<String> {
     let mut args = vec![
         "--no-playlist".to_owned(),
+        "--no-warnings".to_owned(),
         "--newline".to_owned(),
         "--progress".to_owned(),
         "--continue".to_owned(),
@@ -381,6 +412,11 @@ pub fn build_grab_args_with_js_runtime(
         "-P".to_owned(),
         output_dir.display().to_string(),
     ];
+
+    if preset != Preset::SubsOnly {
+        args.push("-N".to_owned());
+        args.push(CONCURRENT_FRAGMENTS.to_owned());
+    }
 
     if let Some((tool, path)) = js_runtime {
         args.push("--js-runtimes".to_owned());
@@ -397,6 +433,67 @@ pub fn build_grab_args_with_js_runtime(
     args.push("--".to_owned());
     args.push(url.as_str().to_owned());
     args
+}
+
+/// Builds single-pass `yt-dlp` arguments emitting inline `before_dl` metadata,
+/// `after_move` filepath, and optionally writing `.info.json` into `write_info_json_dir`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit inputs keep the builder stateless and easy to test"
+)]
+pub fn build_single_pass_grab_args(
+    url: &Url,
+    preset: Preset,
+    quality: Option<VideoQuality>,
+    output_format: Option<OutputFormat>,
+    output_dir: &Path,
+    clip: Option<(u64, u64)>,
+    js_runtime: Option<(ToolKind, &Path)>,
+    ffmpeg_path: Option<&Path>,
+    proxy: Option<&str>,
+    cookies: BrowserCookies,
+    write_info_json_dir: Option<&Path>,
+) -> Result<Vec<String>, EngineError> {
+    let safe_proxy = validate_optional_proxy(proxy)?;
+    let safe_ffmpeg = validate_optional_ffmpeg(ffmpeg_path)?;
+    let mut args = with_cookies_from_browser(
+        build_grab_args_full(
+            url,
+            preset,
+            quality,
+            output_format,
+            output_dir,
+            clip,
+            js_runtime,
+            safe_ffmpeg,
+            safe_proxy,
+        ),
+        cookies,
+    );
+
+    let insert_at = args
+        .iter()
+        .rposition(|arg| arg == "--")
+        .unwrap_or(args.len());
+    let mut extra = vec![
+        "--no-simulate".to_owned(),
+        "--print".to_owned(),
+        META_PRINT_TEMPLATE.to_owned(),
+        "--print".to_owned(),
+        FILEPATH_PRINT_TEMPLATE.to_owned(),
+    ];
+
+    if let Some(info_dir) = write_info_json_dir {
+        let dir_raw = info_dir.display().to_string();
+        let safe_dir = validate_option_value(&dir_raw, "infojson directory")?;
+        extra.push("--write-info-json".to_owned());
+        extra.push("--no-write-playlist-metafiles".to_owned());
+        extra.push("-P".to_owned());
+        extra.push(format!("infojson:{safe_dir}"));
+    }
+
+    args.splice(insert_at..insert_at, extra);
+    Ok(args)
 }
 
 /// Builds arguments for fetching subtitles with `yt-dlp --skip-download`.
@@ -540,6 +637,58 @@ pub fn parse_probe_json(raw: &str) -> Result<MediaProbe, EngineError> {
         formats,
         subtitle_languages: sub_langs.into_iter().collect(),
     })
+}
+
+/// Parses a single line emitted by `yt-dlp` using [`META_PRINT_TEMPLATE`].
+///
+/// Treats empty strings and `"NA"` as `None`, prefers `uploader` over `channel`, and rounds
+/// fractional durations to the nearest whole second.
+#[must_use]
+pub fn parse_inline_meta_line(line: &str) -> Option<InlineMediaMeta> {
+    let payload = line
+        .trim_end_matches(['\r', '\n'])
+        .strip_prefix(META_PREFIX)?;
+    let mut parts = payload.split('\x1f');
+
+    let title = clean_meta_field(parts.next()?);
+    let uploader_primary = clean_meta_field(parts.next()?);
+    let channel_fallback = clean_meta_field(parts.next()?);
+    let duration_raw = parts.next()?.trim();
+    let thumbnail_url = clean_meta_field(parts.next()?);
+
+    let uploader = uploader_primary.or(channel_fallback);
+    let duration_seconds = if duration_raw.is_empty()
+        || duration_raw.eq_ignore_ascii_case("na")
+        || duration_raw.eq_ignore_ascii_case("none")
+    {
+        None
+    } else {
+        duration_raw
+            .parse::<f64>()
+            .ok()
+            .and_then(|val| f64_to_u64(val.round()))
+    };
+
+    Some(InlineMediaMeta {
+        title,
+        uploader,
+        duration_seconds,
+        thumbnail_url,
+    })
+}
+
+fn clean_meta_field(raw: &str) -> Option<String> {
+    let cleaned = if raw.contains(['\r', '\n']) {
+        raw.replace(['\r', '\n'], "")
+    } else {
+        raw.to_owned()
+    };
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "NA" {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
 }
 
 /// Parses a single line emitted by `yt-dlp` using [`PROGRESS_TEMPLATE`].
@@ -873,31 +1022,76 @@ pub fn grab_url_with_cookies<F>(
     cookies: BrowserCookies,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<GrabResult, EngineError>
 where
     F: FnMut(ProgressEvent),
 {
-    let safe_proxy = validate_optional_proxy(proxy)?;
-    let safe_ffmpeg = validate_optional_ffmpeg(ffmpeg_path)?;
-    let mut args = with_cookies_from_browser(
-        build_grab_args_full(
-            url,
-            preset,
-            quality,
-            output_format,
-            output_dir,
-            clip,
-            js_runtime,
-            safe_ffmpeg,
-            safe_proxy,
-        ),
+    let outcome = grab_url_single_pass(
+        yt_dlp,
+        job_id,
+        url,
+        preset,
+        quality,
+        output_format,
+        output_dir,
+        clip,
+        js_runtime,
+        ffmpeg_path,
+        proxy,
         cookies,
-    );
-    let insert_at = args.len().saturating_sub(2);
-    args.insert(insert_at, "--no-simulate".to_owned());
-    args.insert(insert_at + 1, "--print".to_owned());
-    args.insert(insert_at + 2, FILEPATH_PRINT_TEMPLATE.to_owned());
+        None,
+        timeout,
+        cancel,
+        on_progress,
+        |_| {},
+    )?;
+    Ok(outcome.grab)
+}
+
+/// Runs `yt-dlp` once to emit pre-download inline metadata via `on_meta`, stream progress
+/// updates via `on_progress`, download media, and optionally parse a full [`MediaProbe`]
+/// from a `.info.json` file written into `write_info_json_dir`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit inputs keep the runner stateless and easy to test without a builder"
+)]
+pub fn grab_url_single_pass<FP, FM>(
+    yt_dlp: &Path,
+    job_id: JobId,
+    url: &Url,
+    preset: Preset,
+    quality: Option<VideoQuality>,
+    output_format: Option<OutputFormat>,
+    output_dir: &Path,
+    clip: Option<(u64, u64)>,
+    js_runtime: Option<(ToolKind, &Path)>,
+    ffmpeg_path: Option<&Path>,
+    proxy: Option<&str>,
+    cookies: BrowserCookies,
+    write_info_json_dir: Option<&Path>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    mut on_progress: FP,
+    mut on_meta: FM,
+) -> Result<SinglePassGrabOutcome, EngineError>
+where
+    FP: FnMut(ProgressEvent),
+    FM: FnMut(InlineMediaMeta),
+{
+    let args = build_single_pass_grab_args(
+        url,
+        preset,
+        quality,
+        output_format,
+        output_dir,
+        clip,
+        js_runtime,
+        ffmpeg_path,
+        proxy,
+        cookies,
+        write_info_json_dir,
+    )?;
 
     let spec = CommandSpec {
         program: yt_dlp.to_path_buf(),
@@ -908,13 +1102,46 @@ where
         max_stderr_bytes: DEFAULT_MAX_STDERR_BYTES,
     };
 
+    let mut meta = None;
     let output = run_command_streaming(&spec, cancel, |line| {
         if let Some(event) = parse_progress_line(job_id, line) {
             on_progress(event);
+        } else if let Some(parsed_meta) = parse_inline_meta_line(line) {
+            meta = Some(parsed_meta.clone());
+            on_meta(parsed_meta);
         }
     })?;
     let file_path = parse_filepath_from_stdout(&output.stdout);
-    Ok(GrabResult { output, file_path })
+    let probe = write_info_json_dir.and_then(read_info_json_probe);
+    Ok(SinglePassGrabOutcome {
+        grab: GrabResult { output, file_path },
+        meta,
+        probe,
+    })
+}
+
+fn read_info_json_probe(info_dir: &Path) -> Option<MediaProbe> {
+    let entries = std::fs::read_dir(info_dir).ok()?;
+    let mut candidates: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .is_some_and(|name| name.ends_with(".info.json"))
+        })
+        .collect();
+    candidates.sort();
+    for path in candidates {
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(probe) = parse_probe_json(&raw)
+        {
+            return Some(probe);
+        }
+    }
+    None
 }
 
 /// Extracts the final downloaded filepath from `yt-dlp --print after_move:spool-filepath:%(filepath)j` stdout.
@@ -936,7 +1163,10 @@ pub fn parse_filepath_from_stdout(stdout: &str) -> Option<PathBuf> {
         .lines()
         .map(str::trim)
         .rfind(|line| {
-            !line.is_empty() && !line.starts_with(PROGRESS_PREFIX) && !line.starts_with('[')
+            !line.is_empty()
+                && !line.starts_with(PROGRESS_PREFIX)
+                && !line.starts_with(META_PREFIX)
+                && !line.starts_with('[')
         })
         .map(PathBuf::from)
 }
@@ -1622,6 +1852,8 @@ not json at all
             Some(Path::new("/opt/homebrew/bin/ffmpeg")),
             Some("http://127.0.0.1:8080"),
         );
+        assert!(args.contains(&"--no-warnings".to_owned()));
+        assert!(args.windows(2).any(|w| w == ["-N", "4"]));
         assert!(args.contains(&"--progress".to_owned()));
         assert!(args.contains(&"--continue".to_owned()));
         assert!(args.contains(&"--progress-delta".to_owned()));
@@ -1633,6 +1865,183 @@ not json at all
         let len = args.len();
         assert_eq!(args[len - 2], "--");
         assert_eq!(args[len - 1], url.as_str());
+
+        let subs_args = build_grab_args_full(
+            &url,
+            Preset::SubsOnly,
+            None,
+            None,
+            Path::new("/tmp/out"),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(subs_args.contains(&"--no-warnings".to_owned()));
+        assert!(!subs_args.contains(&"-N".to_owned()));
+
+        let subs_runtime = build_grab_args_with_js_runtime(
+            &url,
+            Preset::SubsOnly,
+            Path::new("/tmp/out"),
+            None,
+            None,
+        );
+        assert!(subs_runtime.contains(&"--no-warnings".to_owned()));
+        assert!(!subs_runtime.contains(&"-N".to_owned()));
+    }
+
+    #[test]
+    fn build_single_pass_grab_args_includes_meta_and_optional_infojson() {
+        let url = Url::parse("https://example.com/watch?v=single").unwrap();
+        let args = build_single_pass_grab_args(
+            &url,
+            Preset::Best,
+            None,
+            None,
+            Path::new("/tmp/out"),
+            None,
+            None,
+            None,
+            None,
+            BrowserCookies::None,
+            Some(Path::new("/tmp/info")),
+        )
+        .expect("single-pass args build cleanly");
+        assert!(args.contains(&"--no-warnings".to_owned()));
+        assert!(args.windows(2).any(|w| w == ["-N", "4"]));
+        assert!(args.contains(&"--no-simulate".to_owned()));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--print", META_PRINT_TEMPLATE])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--print", FILEPATH_PRINT_TEMPLATE])
+        );
+        assert!(args.contains(&"--write-info-json".to_owned()));
+        assert!(args.contains(&"--no-write-playlist-metafiles".to_owned()));
+        assert!(args.windows(2).any(|w| w == ["-P", "infojson:/tmp/info"]));
+        let len = args.len();
+        assert_eq!(args[len - 2], "--");
+        assert_eq!(args[len - 1], url.as_str());
+
+        let err = build_single_pass_grab_args(
+            &url,
+            Preset::Best,
+            None,
+            None,
+            Path::new("/tmp/out"),
+            None,
+            None,
+            None,
+            None,
+            BrowserCookies::None,
+            Some(Path::new("-bad-dir")),
+        )
+        .expect_err("flag-like infojson dir must fail");
+        assert!(matches!(err, EngineError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn parse_inline_meta_line_handles_special_chars_na_and_float_duration() {
+        let full = "spool-meta:Demo: Part 1 | [HD] (2026)\x1fAlice\x1fAlice Channel\x1f123.6\x1fhttps://example.com/t.jpg\r\n";
+        assert_eq!(
+            parse_inline_meta_line(full),
+            Some(InlineMediaMeta {
+                title: Some("Demo: Part 1 | [HD] (2026)".to_owned()),
+                uploader: Some("Alice".to_owned()),
+                duration_seconds: Some(124),
+                thumbnail_url: Some("https://example.com/t.jpg".to_owned()),
+            })
+        );
+
+        let fallback_channel = "spool-meta:Talk\x1fNA\x1fFallback Channel\x1f45\x1fNA";
+        assert_eq!(
+            parse_inline_meta_line(fallback_channel),
+            Some(InlineMediaMeta {
+                title: Some("Talk".to_owned()),
+                uploader: Some("Fallback Channel".to_owned()),
+                duration_seconds: Some(45),
+                thumbnail_url: None,
+            })
+        );
+
+        let all_missing = "spool-meta:\x1fNA\x1f\x1fNA\x1f";
+        assert_eq!(
+            parse_inline_meta_line(all_missing),
+            Some(InlineMediaMeta {
+                title: None,
+                uploader: None,
+                duration_seconds: None,
+                thumbnail_url: None,
+            })
+        );
+
+        assert!(parse_inline_meta_line("[download] 12.3%").is_none());
+        assert!(parse_inline_meta_line("spool-meta:only-one-field").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture creates a fake yt-dlp script inside a TempDir"
+    )]
+    fn grab_url_single_pass_streams_meta_before_progress_and_reads_info_json() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let info_dir = dir.path().join("info");
+        std::fs::create_dir_all(&info_dir).unwrap();
+        let script_path = dir.path().join("fake-yt-dlp-single.sh");
+        let info_json = info_dir.join("vid1.info.json");
+        let body = format!(
+            "#!/bin/sh\nprintf 'spool-meta:My Video\\037Uploader\\037Channel\\03799.6\\037https://example.com/th.jpg\\n'\nprintf 'spool-progress:downloading|50|100|NA|10|5\\n'\nprintf 'spool-filepath:\"/tmp/out/vid1.mp4\"\\n'\ncat <<'EOF' > '{}'\n{{\"id\":\"vid1\",\"webpage_url\":\"https://example.com/watch?v=vid1\",\"title\":\"My Video\",\"uploader\":\"Uploader\",\"duration\":100}}\nEOF\n",
+            info_json.display()
+        );
+        std::fs::write(&script_path, body).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let url = Url::parse("https://example.com/watch?v=vid1").unwrap();
+        let mut meta_seen = Vec::new();
+        let mut progress_seen = Vec::new();
+        let outcome = grab_url_single_pass(
+            &script_path,
+            JobId::new(),
+            &url,
+            Preset::Best,
+            None,
+            None,
+            dir.path(),
+            None,
+            None,
+            None,
+            None,
+            BrowserCookies::None,
+            Some(&info_dir),
+            Duration::from_secs(10),
+            None,
+            |ev| progress_seen.push(ev),
+            |m| meta_seen.push(m),
+        )
+        .expect("single-pass grab should succeed");
+
+        assert_eq!(meta_seen.len(), 1);
+        assert_eq!(meta_seen[0].title.as_deref(), Some("My Video"));
+        assert_eq!(meta_seen[0].duration_seconds, Some(100));
+        assert_eq!(outcome.meta, Some(meta_seen[0].clone()));
+        assert_eq!(progress_seen.len(), 1);
+        assert_eq!(
+            outcome.grab.file_path,
+            Some(PathBuf::from("/tmp/out/vid1.mp4"))
+        );
+        assert_eq!(
+            outcome.probe.as_ref().and_then(|p| p.id.as_deref()),
+            Some("vid1")
+        );
     }
 
     #[test]

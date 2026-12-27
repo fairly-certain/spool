@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use crate::EngineError;
 
-const POLL_INTERVAL: Duration = Duration::from_millis(15);
+const POLL_BACKOFF_MS: [u64; 3] = [2, 5, 15];
 const KILL_GRACE_PERIOD: Duration = Duration::from_millis(250);
-const READ_CHUNK_BYTES: usize = 8 * 1024;
+const READ_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_PENDING_LINE_BYTES: usize = 64 * 1024;
 const MAX_BUFFERED_LINES: usize = 4096;
 
@@ -67,14 +67,10 @@ pub fn run_command(
     spec: &CommandSpec,
     cancel: Option<&AtomicBool>,
 ) -> Result<CommandOutput, EngineError> {
-    run_command_streaming(spec, cancel, |_| {})
+    run_command_inner(spec, cancel, None)
 }
 
 /// Runs a command to completion while forwarding each stdout line to `on_stdout_line`.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "home(process): spool_engine::process is the single owner for subprocess execution, clocks, polling, and joined reader threads"
-)]
 pub fn run_command_streaming<F>(
     spec: &CommandSpec,
     cancel: Option<&AtomicBool>,
@@ -83,6 +79,18 @@ pub fn run_command_streaming<F>(
 where
     F: FnMut(&str),
 {
+    run_command_inner(spec, cancel, Some(&mut on_stdout_line))
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(process): spool_engine::process is the single owner for subprocess execution, clocks, polling, and joined reader threads"
+)]
+fn run_command_inner(
+    spec: &CommandSpec,
+    cancel: Option<&AtomicBool>,
+    mut on_stdout_line: Option<&mut dyn FnMut(&str)>,
+) -> Result<CommandOutput, EngineError> {
     if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
         return Err(EngineError::Cancelled {
             program: spec.program.clone(),
@@ -111,11 +119,16 @@ where
         detail: err.to_string(),
     })?;
 
-    let (line_tx, line_rx) = mpsc::sync_channel::<String>(MAX_BUFFERED_LINES);
+    let (line_tx, line_rx) = if on_stdout_line.is_some() {
+        let (tx, rx) = mpsc::sync_channel::<String>(MAX_BUFFERED_LINES);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
 
     let stdout_handle = child.stdout.take().map(|stdout| {
         let max_bytes = spec.max_stdout_bytes;
-        std::thread::spawn(move || read_bounded_stream(stdout, max_bytes, Some(line_tx)))
+        std::thread::spawn(move || read_bounded_stream(stdout, max_bytes, line_tx))
     });
 
     let stderr_handle = child.stderr.take().map(|stderr| {
@@ -124,14 +137,19 @@ where
     });
 
     let started = Instant::now();
+    let mut poll_step = 0usize;
     let exit_status = loop {
-        drain_lines(&line_rx, &mut on_stdout_line);
+        if let (Some(rx), Some(callback)) = (&line_rx, on_stdout_line.as_deref_mut()) {
+            drain_lines(rx, callback);
+        }
 
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             terminate_child(&mut child);
             drop(join_capture(stdout_handle));
             drop(join_capture(stderr_handle));
-            drain_lines(&line_rx, &mut on_stdout_line);
+            if let (Some(rx), Some(callback)) = (&line_rx, on_stdout_line.as_deref_mut()) {
+                drain_lines(rx, callback);
+            }
             return Err(EngineError::Cancelled {
                 program: spec.program.clone(),
             });
@@ -141,7 +159,9 @@ where
             terminate_child(&mut child);
             drop(join_capture(stdout_handle));
             drop(join_capture(stderr_handle));
-            drain_lines(&line_rx, &mut on_stdout_line);
+            if let (Some(rx), Some(callback)) = (&line_rx, on_stdout_line.as_deref_mut()) {
+                drain_lines(rx, callback);
+            }
             return Err(EngineError::TimedOut {
                 program: spec.program.clone(),
                 timeout_ms: u64::try_from(spec.timeout.as_millis()).unwrap_or(u64::MAX),
@@ -150,7 +170,10 @@ where
 
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) => std::thread::sleep(POLL_INTERVAL),
+            Ok(None) => {
+                std::thread::sleep(Duration::from_millis(POLL_BACKOFF_MS[poll_step]));
+                poll_step = (poll_step + 1).min(POLL_BACKOFF_MS.len() - 1);
+            }
             Err(err) => {
                 terminate_child(&mut child);
                 drop(join_capture(stdout_handle));
@@ -165,7 +188,9 @@ where
 
     let stdout = join_capture(stdout_handle);
     let stderr = join_capture(stderr_handle);
-    drain_lines(&line_rx, &mut on_stdout_line);
+    if let (Some(rx), Some(callback)) = (&line_rx, on_stdout_line) {
+        drain_lines(rx, callback);
+    }
 
     let exit_code = exit_status.code().unwrap_or(-1);
     if exit_code != 0 {
@@ -185,10 +210,7 @@ where
     })
 }
 
-fn drain_lines<F>(rx: &mpsc::Receiver<String>, on_stdout_line: &mut F)
-where
-    F: FnMut(&str),
-{
+fn drain_lines(rx: &mpsc::Receiver<String>, on_stdout_line: &mut dyn FnMut(&str)) {
     while let Ok(line) = rx.try_recv() {
         on_stdout_line(&line);
     }
@@ -206,7 +228,7 @@ fn read_bounded_stream<R: Read>(
     max_bytes: usize,
     line_tx: Option<mpsc::SyncSender<String>>,
 ) -> StreamCapture {
-    let mut buf = [0u8; READ_CHUNK_BYTES];
+    let mut buf = vec![0u8; READ_CHUNK_BYTES];
     let mut captured = Vec::new();
     let mut truncated = false;
     let mut pending_line = Vec::new();
@@ -243,32 +265,42 @@ fn read_bounded_stream<R: Read>(
         if pending_line.ends_with(b"\r") {
             pending_line.pop();
         }
-        let line = String::from_utf8_lossy(&pending_line).into_owned();
-        drop(tx.try_send(line));
+        drop(tx.try_send(bytes_to_string(pending_line)));
     }
 
     StreamCapture {
-        data: String::from_utf8_lossy(&captured).into_owned(),
+        data: bytes_to_string(captured),
         truncated,
     }
 }
 
+fn bytes_to_string(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+}
+
 fn forward_lines(tx: &mpsc::SyncSender<String>, pending: &mut Vec<u8>, chunk: &[u8]) {
-    let mut start = 0;
-    for (idx, &byte) in chunk.iter().enumerate() {
-        if byte == b'\n' {
-            append_capped(pending, &chunk[start..idx], MAX_PENDING_LINE_BYTES);
+    let mut rest = chunk;
+    while let Some(pos) = rest.iter().position(|&b| b == b'\n') {
+        let segment = &rest[..pos];
+        let line = if pending.is_empty() {
+            let trimmed = segment.strip_suffix(b"\r").unwrap_or(segment);
+            let capped = &trimmed[..trimmed.len().min(MAX_PENDING_LINE_BYTES)];
+            String::from_utf8_lossy(capped).into_owned()
+        } else {
+            append_capped(pending, segment, MAX_PENDING_LINE_BYTES);
             if pending.ends_with(b"\r") {
                 pending.pop();
             }
-            let line = String::from_utf8_lossy(pending).into_owned();
+            let out = String::from_utf8_lossy(pending).into_owned();
             pending.clear();
-            drop(tx.try_send(line));
-            start = idx + 1;
-        }
+            out
+        };
+        drop(tx.try_send(line));
+        rest = &rest[pos + 1..];
     }
-    if start < chunk.len() {
-        append_capped(pending, &chunk[start..], MAX_PENDING_LINE_BYTES);
+    if !rest.is_empty() {
+        append_capped(pending, rest, MAX_PENDING_LINE_BYTES);
     }
 }
 
@@ -288,12 +320,14 @@ fn terminate_child(child: &mut Child) {
 
     let grace_start = Instant::now();
     let mut child_exited = false;
+    let mut poll_step = 0usize;
     while grace_start.elapsed() < KILL_GRACE_PERIOD {
         if let Ok(Some(_status)) = child.try_wait() {
             child_exited = true;
             break;
         }
-        std::thread::sleep(POLL_INTERVAL);
+        std::thread::sleep(Duration::from_millis(POLL_BACKOFF_MS[poll_step]));
+        poll_step = (poll_step + 1).min(POLL_BACKOFF_MS.len() - 1);
     }
 
     // Always SIGKILL the process group even if the direct child exited early,
@@ -438,7 +472,7 @@ mod tests {
             &format!("sleep 30 &\necho $! > '{}'\nwait", pid_file.display()),
         );
         let mut spec = CommandSpec::new(script, vec![]);
-        spec.timeout = Duration::from_millis(500);
+        spec.timeout = Duration::from_millis(1200);
 
         let err = run_command(&spec, None).expect_err("script should time out");
         assert!(matches!(err, EngineError::TimedOut { .. }));

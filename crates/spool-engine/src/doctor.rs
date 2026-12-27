@@ -120,10 +120,20 @@ impl ToolDoctor {
     #[must_use]
     pub fn resolve_binary(&self, tool: ToolKind) -> Option<PathBuf> {
         let name = tool.binary_name();
-        self.search_dirs
-            .iter()
-            .map(|dir| dir.join(name))
-            .find(|candidate| is_executable(candidate))
+        for dir in &self.search_dirs {
+            #[cfg(target_os = "macos")]
+            if tool == ToolKind::YtDlp {
+                let bundled = dir.join("yt-dlp-bundle").join("yt-dlp_macos");
+                if is_executable(&bundled) {
+                    return Some(bundled);
+                }
+            }
+            let candidate = dir.join(name);
+            if is_executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+        None
     }
 
     /// Checks `bun`, `deno`, and `node` in preference order and returns the best available runtime.
@@ -174,21 +184,50 @@ impl ToolDoctor {
         status.path.map(|path| (status.tool, PathBuf::from(path)))
     }
 
-    /// Probes every configured tool and returns a complete [`ToolProbeReport`].
+    /// Probes every configured tool concurrently and returns a complete [`ToolProbeReport`]
+    /// in deterministic order.
     #[must_use]
     pub fn probe_all(&self) -> ToolProbeReport {
         let tools = if self.use_best_js_runtime {
-            vec![
-                self.probe_one(ToolKind::YtDlp),
-                self.probe_js_runtime(),
-                self.probe_one(ToolKind::Ffmpeg),
-                self.probe_one(ToolKind::Ffprobe),
-            ]
-        } else {
+            std::thread::scope(|scope| {
+                let ytdlp = scope.spawn(|| self.probe_one(ToolKind::YtDlp));
+                let js = scope.spawn(|| self.probe_js_runtime());
+                let ffmpeg = scope.spawn(|| self.probe_one(ToolKind::Ffmpeg));
+                let ffprobe = scope.spawn(|| self.probe_one(ToolKind::Ffprobe));
+                vec![
+                    ytdlp.join().unwrap_or_else(|_| {
+                        missing_probe_status(ToolKind::YtDlp, "probe panicked")
+                    }),
+                    js.join()
+                        .unwrap_or_else(|_| missing_probe_status(ToolKind::Bun, "probe panicked")),
+                    ffmpeg.join().unwrap_or_else(|_| {
+                        missing_probe_status(ToolKind::Ffmpeg, "probe panicked")
+                    }),
+                    ffprobe.join().unwrap_or_else(|_| {
+                        missing_probe_status(ToolKind::Ffprobe, "probe panicked")
+                    }),
+                ]
+            })
+        } else if self.tools.len() <= 1 {
             self.tools
                 .iter()
                 .map(|&tool| self.probe_one(tool))
                 .collect()
+        } else {
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(self.tools.len());
+                for &tool in &self.tools {
+                    handles.push((tool, scope.spawn(move || self.probe_one(tool))));
+                }
+                handles
+                    .into_iter()
+                    .map(|(tool, handle)| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| missing_probe_status(tool, "probe panicked"))
+                    })
+                    .collect()
+            })
         };
         ToolProbeReport { tools }
     }
@@ -269,6 +308,20 @@ impl ToolDoctor {
             return Ok(format!("Installed yt-dlp to {}", installed.display()));
         };
 
+        // On macOS, Spool's managed yt-dlp uses the unpacked PyInstaller onedir bundle
+        // (~0.37s warm vs ~6s for the legacy onefile binary). Reinstalling the managed
+        // bundle migrates legacy onefile installs and updates onedir installs atomically.
+        #[cfg(target_os = "macos")]
+        if let Some(bin_dir) = default_spool_bin_dir()
+            && path.starts_with(&bin_dir)
+        {
+            let installed = self.install_yt_dlp(&bin_dir)?;
+            return Ok(format!(
+                "Updated managed yt-dlp bundle at {}",
+                installed.display()
+            ));
+        }
+
         let spec = CommandSpec {
             program: path,
             args: vec!["--update-to".to_owned(), "nightly".to_owned()],
@@ -287,27 +340,189 @@ impl ToolDoctor {
         }
     }
 
-    /// Downloads the latest `yt-dlp` nightly standalone binary for the current OS into
-    /// `dest_dir`, marks it executable, verifies it with `--version`, and only then
-    /// atomically renames it into place so a working `yt-dlp` is never clobbered.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "home(doctor-install): atomic binary install"
-    )]
+    /// Downloads the latest `yt-dlp` standalone distribution for the current OS into `dest_dir`,
+    /// verifies it with `--version`, and only then atomically swaps it into place so a working
+    /// `yt-dlp` is never clobbered.
+    ///
+    /// On macOS, installs the PyInstaller onedir bundle (`yt-dlp_macos.zip`) into
+    /// `<dest_dir>/yt-dlp-bundle` and symlinks `<dest_dir>/yt-dlp` to
+    /// `yt-dlp-bundle/yt-dlp_macos` for fast warm startup (~0.37s vs ~6s for onefile).
     pub fn install_yt_dlp(&self, dest_dir: &Path) -> Result<PathBuf, EngineError> {
-        let asset = yt_dlp_release_asset()?;
-        let url = format!(
-            "https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/{asset}"
-        );
-
         std::fs::create_dir_all(dest_dir).map_err(|err| EngineError::Io {
             context: format!("creating install directory '{}'", dest_dir.display()),
             detail: err.to_string(),
         })?;
 
+        #[cfg(target_os = "macos")]
+        {
+            self.install_yt_dlp_macos_bundle(dest_dir)
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.install_yt_dlp_single_binary(dest_dir)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(doctor-install): atomic onedir bundle swap on macOS"
+    )]
+    fn install_yt_dlp_macos_bundle(&self, dest_dir: &Path) -> Result<PathBuf, EngineError> {
+        let url = "https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/yt-dlp_macos.zip";
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp_zip = dest_dir.join(format!(".yt-dlp.tmp.{pid}.{seq}.zip"));
+        let tmp_extract = dest_dir.join(format!(".yt-dlp-bundle.tmp.{pid}.{seq}"));
+        let tmp_old = dest_dir.join(format!(".yt-dlp-bundle.old.{pid}.{seq}"));
+        let tmp_link = dest_dir.join(format!(".yt-dlp.link.{pid}.{seq}"));
+        let bundle_dir = dest_dir.join("yt-dlp-bundle");
+        let final_path = dest_dir.join("yt-dlp");
+
+        validate_install_path(&tmp_zip, "temp zip path")?;
+        validate_install_path(&tmp_extract, "temp extract directory")?;
+
+        let download_spec = CommandSpec {
+            program: PathBuf::from("curl"),
+            args: vec![
+                "-fsSL".to_owned(),
+                "--proto".to_owned(),
+                "=https".to_owned(),
+                "--proto-redir".to_owned(),
+                "=https".to_owned(),
+                "--max-time".to_owned(),
+                "120".to_owned(),
+                "-o".to_owned(),
+                tmp_zip.display().to_string(),
+                "--".to_owned(),
+                url.to_owned(),
+            ],
+            cwd: None,
+            timeout: UPDATE_TIMEOUT,
+            max_stdout_bytes: UPDATE_MAX_OUTPUT_BYTES,
+            max_stderr_bytes: UPDATE_MAX_OUTPUT_BYTES,
+        };
+
+        let result = (|| -> Result<(), EngineError> {
+            run_command(&download_spec, None)?;
+
+            std::fs::create_dir_all(&tmp_extract).map_err(|err| EngineError::Io {
+                context: format!("creating temp extract dir '{}'", tmp_extract.display()),
+                detail: err.to_string(),
+            })?;
+
+            let unzip_spec = CommandSpec {
+                program: PathBuf::from("/usr/bin/unzip"),
+                args: vec![
+                    "-q".to_owned(),
+                    tmp_zip.display().to_string(),
+                    "-d".to_owned(),
+                    tmp_extract.display().to_string(),
+                ],
+                cwd: None,
+                timeout: UPDATE_TIMEOUT,
+                max_stdout_bytes: UPDATE_MAX_OUTPUT_BYTES,
+                max_stderr_bytes: UPDATE_MAX_OUTPUT_BYTES,
+            };
+            run_command(&unzip_spec, None)?;
+
+            let staged_bin = tmp_extract.join("yt-dlp_macos");
+            if !staged_bin.is_file() {
+                return Err(EngineError::Io {
+                    context: format!("locating extracted binary '{}'", staged_bin.display()),
+                    detail: "yt-dlp_macos not found inside downloaded archive".to_owned(),
+                });
+            }
+
+            set_executable_mode(&staged_bin)?;
+
+            let verify_spec = CommandSpec {
+                program: staged_bin,
+                args: vec!["--version".to_owned()],
+                cwd: None,
+                timeout: self.probe_timeout,
+                max_stdout_bytes: PROBE_MAX_OUTPUT_BYTES,
+                max_stderr_bytes: PROBE_MAX_OUTPUT_BYTES,
+            };
+            run_command(&verify_spec, None)?;
+
+            let had_old = bundle_dir.exists();
+            if had_old {
+                std::fs::rename(&bundle_dir, &tmp_old).map_err(|err| EngineError::Io {
+                    context: format!(
+                        "moving previous bundle '{}' aside to '{}'",
+                        bundle_dir.display(),
+                        tmp_old.display()
+                    ),
+                    detail: err.to_string(),
+                })?;
+            }
+
+            if let Err(err) = std::fs::rename(&tmp_extract, &bundle_dir) {
+                if had_old {
+                    drop(std::fs::rename(&tmp_old, &bundle_dir));
+                }
+                return Err(EngineError::Io {
+                    context: format!(
+                        "swapping bundle '{}' into '{}'",
+                        tmp_extract.display(),
+                        bundle_dir.display()
+                    ),
+                    detail: err.to_string(),
+                });
+            }
+
+            if had_old {
+                drop(std::fs::remove_dir_all(&tmp_old));
+            }
+
+            std::os::unix::fs::symlink("yt-dlp-bundle/yt-dlp_macos", &tmp_link).map_err(|err| {
+                EngineError::Io {
+                    context: format!("creating symlink '{}'", tmp_link.display()),
+                    detail: err.to_string(),
+                }
+            })?;
+            std::fs::rename(&tmp_link, &final_path).map_err(|err| EngineError::Io {
+                context: format!(
+                    "activating symlink '{}' at '{}'",
+                    tmp_link.display(),
+                    final_path.display()
+                ),
+                detail: err.to_string(),
+            })?;
+
+            Ok(())
+        })();
+
+        drop(std::fs::remove_file(&tmp_zip));
+        if tmp_extract.exists() {
+            drop(std::fs::remove_dir_all(&tmp_extract));
+        }
+        drop(std::fs::remove_file(&tmp_link));
+        if tmp_old.exists() && bundle_dir.exists() {
+            drop(std::fs::remove_dir_all(&tmp_old));
+        }
+
+        result?;
+        Ok(final_path)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(doctor-install): atomic binary install"
+    )]
+    fn install_yt_dlp_single_binary(&self, dest_dir: &Path) -> Result<PathBuf, EngineError> {
+        let asset = yt_dlp_release_asset()?;
+        let url = format!(
+            "https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/{asset}"
+        );
+
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp_path = dest_dir.join(format!(".yt-dlp.tmp.{}.{}", std::process::id(), seq));
         let final_path = dest_dir.join("yt-dlp");
+        validate_install_path(&tmp_path, "temp download path")?;
 
         let download_spec = CommandSpec {
             program: PathBuf::from("curl"),
@@ -334,20 +549,7 @@ impl ToolDoctor {
             run_command(&download_spec, None)?;
 
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut perms = std::fs::metadata(&tmp_path)
-                    .map_err(|err| EngineError::Io {
-                        context: format!("reading permissions on '{}'", tmp_path.display()),
-                        detail: err.to_string(),
-                    })?
-                    .permissions();
-                perms.set_mode(0o755);
-                std::fs::set_permissions(&tmp_path, perms).map_err(|err| EngineError::Io {
-                    context: format!("setting executable mode on '{}'", tmp_path.display()),
-                    detail: err.to_string(),
-                })?;
-            }
+            set_executable_mode(&tmp_path)?;
 
             let verify_spec = CommandSpec {
                 program: tmp_path.clone(),
@@ -380,16 +582,51 @@ impl ToolDoctor {
     }
 }
 
+#[cfg(unix)]
+fn set_executable_mode(path: &Path) -> Result<(), EngineError> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(path)
+        .map_err(|err| EngineError::Io {
+            context: format!("reading permissions on '{}'", path.display()),
+            detail: err.to_string(),
+        })?
+        .permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms).map_err(|err| EngineError::Io {
+        context: format!("setting executable mode on '{}'", path.display()),
+        detail: err.to_string(),
+    })
+}
+
+fn validate_install_path(path: &Path, label: &str) -> Result<(), EngineError> {
+    let raw = path.display().to_string();
+    if raw.is_empty() || raw.starts_with('-') || raw.chars().any(char::is_control) {
+        return Err(EngineError::InvalidArgument(format!(
+            "{label} must be non-empty, must not start with '-', and must not contain control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn missing_probe_status(tool: ToolKind, error: &str) -> ToolStatus {
+    ToolStatus {
+        tool,
+        available: false,
+        version: None,
+        path: None,
+        error: Some(error.to_owned()),
+    }
+}
+
 /// Returns the default per-user bin directory managed by Spool (`$HOME/.local/share/spool/bin`).
 #[must_use]
 pub fn default_spool_bin_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share/spool/bin"))
 }
 
+#[cfg(not(target_os = "macos"))]
 fn yt_dlp_release_asset() -> Result<&'static str, EngineError> {
-    if cfg!(target_os = "macos") {
-        Ok("yt-dlp_macos")
-    } else if cfg!(target_os = "linux") {
+    if cfg!(target_os = "linux") {
         Ok("yt-dlp_linux")
     } else {
         Err(EngineError::ToolUnavailable {
@@ -732,6 +969,60 @@ mod tests {
             Some("no JS runtime found (checked bun, deno, node)")
         );
         assert!(empty_doctor.resolve_js_runtime().is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resolve_binary_prefers_macos_bundle_over_flat_yt_dlp() {
+        let dir = TempDir::new().unwrap();
+        let bundle_dir = dir.path().join("yt-dlp-bundle");
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+        write_tool(dir.path(), "yt-dlp", "echo 'old-onefile'");
+        write_tool(&bundle_dir, "yt-dlp_macos", "echo 'fast-onedir'");
+
+        let doctor =
+            ToolDoctor::with_search_dirs(vec![ToolKind::YtDlp], vec![dir.path().to_path_buf()]);
+        assert_eq!(
+            doctor.resolve_binary(ToolKind::YtDlp),
+            Some(bundle_dir.join("yt-dlp_macos"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_all_runs_in_parallel_and_preserves_order() {
+        let dir = TempDir::new().unwrap();
+        write_tool(dir.path(), "yt-dlp", "sleep 0.25\necho '2026.12.22'");
+        write_tool(dir.path(), "node", "sleep 0.25\necho 'v26.0.0'");
+        write_tool(
+            dir.path(),
+            "ffmpeg",
+            "sleep 0.25\necho 'ffmpeg version 8.0'",
+        );
+        write_tool(
+            dir.path(),
+            "ffprobe",
+            "sleep 0.25\necho 'ffprobe version 8.0'",
+        );
+
+        let doctor = ToolDoctor {
+            tools: vec![
+                ToolKind::YtDlp,
+                ToolKind::Bun,
+                ToolKind::Ffmpeg,
+                ToolKind::Ffprobe,
+            ],
+            search_dirs: vec![dir.path().to_path_buf()],
+            probe_timeout: DEFAULT_PROBE_TIMEOUT,
+            use_best_js_runtime: true,
+        };
+        let report = doctor.probe_all();
+        assert_eq!(report.tools.len(), 4);
+        assert_eq!(report.tools[0].tool, ToolKind::YtDlp);
+        assert_eq!(report.tools[1].tool, ToolKind::Node);
+        assert_eq!(report.tools[2].tool, ToolKind::Ffmpeg);
+        assert_eq!(report.tools[3].tool, ToolKind::Ffprobe);
+        assert!(report.all_available());
     }
 
     #[test]
