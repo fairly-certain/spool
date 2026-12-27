@@ -35,8 +35,8 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 use spool_engine::{AudioExtractFormat, ToolDoctor};
 use spool_protocol::{
-    BrowserCookies, JobId, JobState, MediaId, OutputFormat, Preset, SpoolEvent, SubscribeRequest,
-    SubscriptionId, VideoQuality,
+    BrowserCookies, HookId, JobId, JobState, MediaId, OutputFormat, Preset, SpoolEvent,
+    SubscribeRequest, SubscriptionId, VideoQuality,
 };
 use spool_store::{EventFilter, SpoolStore};
 use uuid::Uuid;
@@ -256,6 +256,11 @@ enum Command {
         /// Optional detail text or JSON payload.
         #[arg(long)]
         detail: Option<String>,
+    },
+    /// Manage and test reactive event hooks.
+    Hooks {
+        #[command(subcommand)]
+        action: HooksAction,
     },
     /// Cut a timestamp range into a standalone clip.
     Clip {
@@ -525,6 +530,35 @@ enum SubsCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum HooksAction {
+    /// Register a shell-free reactive hook for an event kind.
+    Add {
+        /// Event kind to match (e.g. `media_added`, `transcript_saved`, `trigger`).
+        #[arg(long = "on")]
+        on: String,
+        /// Command argv template to execute without a shell.
+        #[arg(long = "cmd")]
+        cmd: String,
+        /// Optional display name for the hook.
+        #[arg(long)]
+        name: Option<String>,
+        /// Create the hook in a disabled state.
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// List configured reactive hooks.
+    List,
+    /// Enable a hook by ID.
+    Enable { hook_id: String },
+    /// Disable a hook by ID.
+    Disable { hook_id: String },
+    /// Remove a hook by ID.
+    Rm { hook_id: String },
+    /// Execute a hook against the latest matching event (or a synthetic test event).
+    Test { hook_id: String },
+}
+
+#[derive(Debug, Subcommand)]
 enum McpCommand {
     /// Run the stdio JSON-RPC 2.0 MCP server.
     Serve,
@@ -569,6 +603,12 @@ fn parse_subscription_id(raw: &str) -> Result<SubscriptionId, OpsError> {
     let uuid = Uuid::parse_str(raw.trim())
         .map_err(|_| OpsError::InvalidArgument(format!("invalid subscription_id UUID '{raw}'")))?;
     Ok(SubscriptionId(uuid))
+}
+
+fn parse_hook_id(raw: &str) -> Result<HookId, OpsError> {
+    let uuid = Uuid::parse_str(raw.trim())
+        .map_err(|_| OpsError::InvalidArgument(format!("invalid hook_id UUID '{raw}'")))?;
+    Ok(HookId(uuid))
 }
 
 fn read_ingest_input(spec: &str) -> Result<String, OpsError> {
@@ -1185,6 +1225,107 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
             write_json_output(&outcome)?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Hooks { action } => match action {
+            HooksAction::Add {
+                on,
+                cmd,
+                name,
+                disabled,
+            } => {
+                let event_kind =
+                    events_ipc::parse_event_kind(on).map_err(OpsError::InvalidArgument)?;
+                let hook = ops.hooks_add(event_kind, cmd, name.as_deref(), !*disabled)?;
+                if cli.json {
+                    write_json_output(&hook)?;
+                } else {
+                    let state = if hook.enabled { "enabled" } else { "disabled" };
+                    write_line(&format!(
+                        "added hook {} ({state}, {}) -> {}",
+                        hook.id,
+                        hook.event_kind.as_str(),
+                        hook.name
+                    ))?;
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            HooksAction::List => {
+                let hooks = ops.hooks_list()?;
+                if cli.json {
+                    write_json_output(&hooks)?;
+                } else if hooks.is_empty() {
+                    write_line("no hooks")?;
+                } else {
+                    let lines: Vec<String> = hooks
+                        .iter()
+                        .map(|h| {
+                            let state = if h.enabled { "enabled" } else { "disabled" };
+                            let status = h.last_status.as_deref().unwrap_or("-");
+                            format!(
+                                "{} {:<8} {:<18} {:<24} {:<8} {}",
+                                h.id,
+                                state,
+                                h.event_kind.as_str(),
+                                h.name,
+                                status,
+                                h.command
+                            )
+                        })
+                        .collect();
+                    write_line(&lines.join("\n"))?;
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            HooksAction::Enable { hook_id } => {
+                let hook = ops.hooks_set_enabled(parse_hook_id(hook_id)?, true)?;
+                if cli.json {
+                    write_json_output(&hook)?;
+                } else {
+                    write_line(&format!("hook {} -> enabled", hook.id))?;
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            HooksAction::Disable { hook_id } => {
+                let hook = ops.hooks_set_enabled(parse_hook_id(hook_id)?, false)?;
+                if cli.json {
+                    write_json_output(&hook)?;
+                } else {
+                    write_line(&format!("hook {} -> disabled", hook.id))?;
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            HooksAction::Rm { hook_id } => {
+                let id = parse_hook_id(hook_id)?;
+                ops.hooks_rm(id)?;
+                if cli.json {
+                    write_json_output(&serde_json::json!({
+                        "hook_id": id,
+                        "removed": true,
+                    }))?;
+                } else {
+                    write_line(&format!("removed {id}"))?;
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            HooksAction::Test { hook_id } => {
+                let outcome = ops.hooks_test(parse_hook_id(hook_id)?)?;
+                if cli.json {
+                    write_json_output(&outcome)?;
+                } else if outcome.ok {
+                    match outcome.output.as_deref().filter(|s| !s.is_empty()) {
+                        Some(out) => write_line(&format!("hook {} ok: {out}", outcome.hook_id))?,
+                        None => write_line(&format!("hook {} ok", outcome.hook_id))?,
+                    }
+                } else {
+                    let err = outcome.error.as_deref().unwrap_or("unknown error");
+                    write_line(&format!("hook {} failed: {err}", outcome.hook_id))?;
+                }
+                Ok(if outcome.ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                })
+            }
+        },
         Command::Clip {
             target,
             from,
@@ -1898,5 +2039,76 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn cli_parses_hooks_commands() {
+        let add = Cli::try_parse_from([
+            "spool",
+            "hooks",
+            "add",
+            "--on",
+            "media_added",
+            "--cmd",
+            "notify-send {media_id}",
+            "--name",
+            "Desktop alert",
+            "--disabled",
+        ])
+        .unwrap();
+        assert!(matches!(
+            add.command,
+            Command::Hooks {
+                action: HooksAction::Add {
+                    ref on,
+                    ref cmd,
+                    ref name,
+                    disabled: true,
+                }
+            } if on == "media_added"
+                && cmd == "notify-send {media_id}"
+                && name.as_deref() == Some("Desktop alert")
+        ));
+
+        let list = Cli::try_parse_from(["spool", "hooks", "list"]).unwrap();
+        assert!(matches!(
+            list.command,
+            Command::Hooks {
+                action: HooksAction::List
+            }
+        ));
+
+        let id = "01960000-0000-7000-8000-000000000001";
+        let enable = Cli::try_parse_from(["spool", "hooks", "enable", id]).unwrap();
+        assert!(matches!(
+            enable.command,
+            Command::Hooks {
+                action: HooksAction::Enable { ref hook_id }
+            } if hook_id == id
+        ));
+
+        let disable = Cli::try_parse_from(["spool", "hooks", "disable", id]).unwrap();
+        assert!(matches!(
+            disable.command,
+            Command::Hooks {
+                action: HooksAction::Disable { ref hook_id }
+            } if hook_id == id
+        ));
+
+        let rm = Cli::try_parse_from(["spool", "hooks", "rm", id]).unwrap();
+        assert!(matches!(
+            rm.command,
+            Command::Hooks {
+                action: HooksAction::Rm { ref hook_id }
+            } if hook_id == id
+        ));
+
+        let test_cmd = Cli::try_parse_from(["spool", "hooks", "test", id]).unwrap();
+        assert!(matches!(
+            test_cmd.command,
+            Command::Hooks {
+                action: HooksAction::Test { ref hook_id }
+            } if hook_id == id
+        ));
     }
 }

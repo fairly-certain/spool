@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use spool_engine::AudioExtractFormat;
 use spool_protocol::{
-    BrowserCookies, JobId, JobState, MediaId, OutputFormat, Preset, SubscribeRequest,
+    BrowserCookies, HookId, JobId, JobState, MediaId, OutputFormat, Preset, SubscribeRequest,
     SubscriptionId, VideoQuality,
 };
 use spool_store::{EventFilter, SpoolStore};
@@ -327,7 +327,7 @@ fn handle_initialize(id: &Value, params: &Value) -> Value {
                 "name": "spool",
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "instructions": "Local-first media grabber, transcript store, and clip engine. Use spool_probe to inspect URLs before grabbing, spool_transcript for cleaned subtitles or audio STT fallback, spool_transcript_ingest to save external transcripts, spool_audio for audio extraction, spool_clip/spool_frames for ffmpeg extraction, spool_queue to inspect jobs, spool_library to search cached transcripts, spool_events/spool_wait/spool_trigger for reactive event coordination, and spool_doctor to verify tools."
+            "instructions": "Local-first media grabber, transcript store, and clip engine. Use spool_probe to inspect URLs before grabbing, spool_transcript for cleaned subtitles or audio STT fallback, spool_transcript_ingest to save external transcripts, spool_audio for audio extraction, spool_clip/spool_frames for ffmpeg extraction, spool_queue to inspect jobs, spool_library to search cached transcripts, spool_events/spool_wait/spool_trigger/spool_hooks for reactive event coordination, and spool_doctor to verify tools."
         }),
     )
 }
@@ -379,6 +379,7 @@ fn handle_tools_call(ops: &SpoolOps, id: &Value, params: &Value) -> RequestDispa
         "spool_subs" => call_subs(ops, args),
         "spool_events" => call_events(ops, args),
         "spool_trigger" => call_trigger(ops, args),
+        "spool_hooks" => call_hooks(ops, args),
         "spool_doctor" => call_doctor(ops, args),
         other => {
             return RequestDispatch::Immediate(jsonrpc_error(
@@ -624,6 +625,55 @@ fn call_trigger(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
         .trigger(source, job_id, media_id, detail)
         .map_err(|e| e.to_string())?;
     Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
+}
+
+fn call_hooks(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
+    let action = req_str(args, "action")?;
+    match action {
+        "list" => {
+            let hooks = ops.hooks_list().map_err(|e| e.to_string())?;
+            Ok(serde_json::to_value(hooks).map_err(|e| e.to_string())?)
+        }
+        "add" => {
+            let kind_raw = req_str(args, "event_kind")?;
+            let event_kind = events_ipc::parse_event_kind(kind_raw)?;
+            let command = req_str(args, "command")?;
+            let name = opt_str(args, "name")?;
+            let enabled = opt_bool(args, "enabled")?.unwrap_or(true);
+            let hook = ops
+                .hooks_add(event_kind, command, name, enabled)
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::to_value(hook).map_err(|e| e.to_string())?)
+        }
+        "enable" => {
+            let hook_id = parse_hook_id_arg(args)?;
+            let hook = ops
+                .hooks_set_enabled(hook_id, true)
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::to_value(hook).map_err(|e| e.to_string())?)
+        }
+        "disable" => {
+            let hook_id = parse_hook_id_arg(args)?;
+            let hook = ops
+                .hooks_set_enabled(hook_id, false)
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::to_value(hook).map_err(|e| e.to_string())?)
+        }
+        "rm" => {
+            let hook_id = parse_hook_id_arg(args)?;
+            ops.hooks_rm(hook_id).map_err(|e| e.to_string())?;
+            Ok(json!({ "hook_id": hook_id, "removed": true }))
+        }
+        "test" => {
+            let hook_id = parse_hook_id_arg(args)?;
+            let outcome = ops.hooks_test(hook_id).map_err(|e| e.to_string())?;
+            Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
+        }
+        other => Err(format!(
+            "invalid hooks action '{other}' (expected list, add, enable, disable, rm, or test)"
+        )
+        .into()),
+    }
 }
 
 fn call_clip(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
@@ -883,6 +933,12 @@ fn parse_subscription_id_arg(args: &Value) -> Result<SubscriptionId, String> {
     let raw = req_str(args, "subscription_id")?;
     let uuid = Uuid::parse_str(raw).map_err(|_| format!("invalid subscription_id UUID '{raw}'"))?;
     Ok(SubscriptionId(uuid))
+}
+
+fn parse_hook_id_arg(args: &Value) -> Result<HookId, String> {
+    let raw = req_str(args, "hook_id")?;
+    let uuid = Uuid::parse_str(raw).map_err(|_| format!("invalid hook_id UUID '{raw}'"))?;
+    Ok(HookId(uuid))
 }
 
 fn jsonrpc_ok(id: &Value, result: &Value) -> Value {
@@ -1217,6 +1273,34 @@ fn tool_definitions() -> &'static Value {
             }
         },
         {
+            "name": "spool_hooks",
+            "description": "Manage and test shell-free reactive hooks that execute when durable Spool events fire.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "add", "enable", "disable", "rm", "test"],
+                        "description": "Hook operation to perform."
+                    },
+                    "event_kind": {
+                        "type": "string",
+                        "enum": ["job_queued", "job_state_changed", "media_added", "media_deleted", "transcript_saved", "transcript_missing", "clip_created", "sub_found", "trigger"],
+                        "description": "Event kind to match (required when action is add)."
+                    },
+                    "command": {
+                        "type": "string",
+                        "description": "Shell-free command argv template (required when action is add)."
+                    },
+                    "name": { "type": "string", "description": "Optional display name for add." },
+                    "enabled": { "type": "boolean", "description": "Whether the hook starts enabled on add (default: true)." },
+                    "hook_id": { "type": "string", "description": "Hook UUID (required for enable, disable, rm, and test)." }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "spool_doctor",
             "description": "Check yt-dlp, deno, node, ffmpeg, and ffprobe health and optionally update yt-dlp nightly.",
             "inputSchema": {
@@ -1308,7 +1392,7 @@ mod tests {
 
         let tools = responses[2]["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names.len(), 14);
+        assert_eq!(names.len(), 15);
         assert_eq!(
             names,
             vec![
@@ -1325,6 +1409,7 @@ mod tests {
                 "spool_events",
                 "spool_wait",
                 "spool_trigger",
+                "spool_hooks",
                 "spool_doctor",
             ]
         );
@@ -1702,6 +1787,7 @@ mod tests {
         let probe = tools.iter().find(|t| t["name"] == "spool_probe").unwrap();
         let grab = tools.iter().find(|t| t["name"] == "spool_grab").unwrap();
         let subs = tools.iter().find(|t| t["name"] == "spool_subs").unwrap();
+        let hooks = tools.iter().find(|t| t["name"] == "spool_hooks").unwrap();
         assert!(probe["inputSchema"]["properties"].get("route").is_some());
         assert!(grab["inputSchema"]["properties"].get("route").is_some());
         assert!(
@@ -1710,6 +1796,12 @@ mod tests {
                 .unwrap()
                 .contains(&json!("clip"))
         );
+        assert_eq!(
+            hooks["inputSchema"]["properties"]["action"]["enum"],
+            json!(["list", "add", "enable", "disable", "rm", "test"])
+        );
+        assert_eq!(hooks["inputSchema"]["required"], json!(["action"]));
+        assert_eq!(hooks["inputSchema"]["additionalProperties"], json!(false));
 
         assert_eq!(responses[1]["error"]["code"], ERR_INVALID_PARAMS);
         assert_eq!(responses[2]["result"]["isError"], true);
@@ -2081,5 +2173,142 @@ mod tests {
                 .unwrap();
         assert_eq!(wait_body["timed_out"], false);
         assert_eq!(wait_body["event"]["source"], "wake");
+    }
+
+    #[test]
+    fn mcp_hooks_add_list_toggle_and_rm() {
+        let ops = make_test_ops();
+
+        let bad_add = run_rpc(
+            &ops,
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_hooks",
+                        "arguments": { "action": "add", "event_kind": "trigger" }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_hooks",
+                        "arguments": {
+                            "action": "add",
+                            "event_kind": "trigger",
+                            "command": "echo ok; id"
+                        }
+                    }
+                }),
+            ],
+        );
+        assert_eq!(bad_add[0]["result"]["isError"], true);
+        assert_eq!(bad_add[1]["result"]["isError"], true);
+
+        let added = run_rpc(
+            &ops,
+            &[json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "spool_hooks",
+                    "arguments": {
+                        "action": "add",
+                        "event_kind": "media_added",
+                        "command": "/usr/bin/true {media_id}",
+                        "name": "MCP Hook"
+                    }
+                }
+            })],
+        );
+        assert_eq!(added[0]["result"]["isError"], false);
+        let hook_val: Value =
+            serde_json::from_str(added[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let hook_id = hook_val["id"].as_str().unwrap().to_owned();
+        assert_eq!(hook_val["name"], "MCP Hook");
+        assert_eq!(hook_val["event_kind"], "media_added");
+        assert_eq!(hook_val["enabled"], true);
+
+        let cycle = run_rpc(
+            &ops,
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_hooks",
+                        "arguments": { "action": "list" }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_hooks",
+                        "arguments": { "action": "disable", "hook_id": hook_id }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_hooks",
+                        "arguments": { "action": "enable", "hook_id": hook_id }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_hooks",
+                        "arguments": { "action": "rm", "hook_id": hook_id }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_hooks",
+                        "arguments": { "action": "list" }
+                    }
+                }),
+            ],
+        );
+
+        let list_before: Value =
+            serde_json::from_str(cycle[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(list_before.as_array().unwrap().len(), 1);
+
+        let disabled: Value =
+            serde_json::from_str(cycle[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(disabled["enabled"], false);
+
+        let enabled: Value =
+            serde_json::from_str(cycle[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(enabled["enabled"], true);
+
+        let removed: Value =
+            serde_json::from_str(cycle[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(removed["removed"], true);
+
+        let list_after: Value =
+            serde_json::from_str(cycle[4]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(list_after.as_array().unwrap().len(), 0);
     }
 }

@@ -15,13 +15,14 @@ use spool_core::{
     validate_clip_range, validate_media_url,
 };
 use spool_engine::{
-    AudioExtractFormat, EngineError, FrameExtractOptions, InlineMediaMeta, ToolDoctor,
+    AudioExtractFormat, DEFAULT_HOOK_TIMEOUT, EngineError, FrameExtractOptions, HookContext,
+    InlineMediaMeta, ToolDoctor,
 };
 use spool_protocol::{
-    BrowserCookies, ClipId, ClipRecord, EventKind, JobId, JobRecord, JobState, MediaId, MediaProbe,
-    MediaRecord, OutputFormat, PlaylistEntry, Preset, SpoolEvent, SubscribeRequest, SubscriptionId,
-    SubscriptionRecord, ToolKind, ToolStatus, TranscriptRecord, TranscriptSegment, VideoQuality,
-    WaitOutcome,
+    BrowserCookies, ClipId, ClipRecord, EventKind, HookId, HookRecord, JobId, JobRecord, JobState,
+    MediaId, MediaProbe, MediaRecord, OutputFormat, PlaylistEntry, Preset, SpoolEvent,
+    SubscribeRequest, SubscriptionId, SubscriptionRecord, ToolKind, ToolStatus, TranscriptRecord,
+    TranscriptSegment, VideoQuality, WaitOutcome,
 };
 use spool_store::{EventFilter, EventPruneOutcome, SpoolStore, StoreError};
 use uuid::Uuid;
@@ -206,6 +207,15 @@ pub(crate) struct TriggerOutcome {
     pub detail: Option<String>,
     pub at_ms: i64,
     pub listener_notified: bool,
+}
+
+/// Result returned by [`SpoolOps::hooks_test`].
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct HookTestOutcome {
+    pub hook_id: HookId,
+    pub ok: bool,
+    pub output: Option<String>,
+    pub error: Option<String>,
 }
 
 /// Result returned by [`SpoolOps::frames`].
@@ -1297,6 +1307,168 @@ impl SpoolOps {
             at_ms: event.at_ms,
             listener_notified,
         })
+    }
+
+    /// Validates and persists a new reactive event hook.
+    pub(crate) fn hooks_add(
+        &self,
+        event_kind: EventKind,
+        command: &str,
+        name: Option<&str>,
+        enabled: bool,
+    ) -> Result<HookRecord, OpsError> {
+        let trimmed_cmd = command.trim();
+        let (program, _args) = spool_engine::validate_hook_command(trimmed_cmd)?;
+        let hook_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| format!("{program} on {event_kind}"), str::to_owned);
+        let hook = HookRecord {
+            id: HookId::new(),
+            name: hook_name,
+            event_kind,
+            command: trimmed_cmd.to_owned(),
+            enabled,
+            last_run_at_ms: None,
+            last_status: None,
+            last_error: None,
+            created_at_ms: now_ms(),
+        };
+        self.store.insert_hook(&hook)?;
+        self.audit(
+            "hooks.add",
+            &format!("{} {} {}", hook.id, event_kind.as_str(), hook.name),
+        );
+        notify_desktop(&self.paths);
+        Ok(hook)
+    }
+
+    /// Lists all configured reactive event hooks.
+    pub(crate) fn hooks_list(&self) -> Result<Vec<HookRecord>, OpsError> {
+        Ok(self.store.list_hooks()?)
+    }
+
+    /// Enables or disables a reactive event hook by ID.
+    pub(crate) fn hooks_set_enabled(
+        &self,
+        id: HookId,
+        enabled: bool,
+    ) -> Result<HookRecord, OpsError> {
+        if !self.store.set_hook_enabled(id, enabled)? {
+            return Err(OpsError::NotFound(format!("hook not found: {id}")));
+        }
+        self.audit(
+            if enabled {
+                "hooks.enable"
+            } else {
+                "hooks.disable"
+            },
+            &id.to_string(),
+        );
+        notify_desktop(&self.paths);
+        self.store
+            .list_hooks()?
+            .into_iter()
+            .find(|h| h.id == id)
+            .ok_or_else(|| OpsError::NotFound(format!("hook not found: {id}")))
+    }
+
+    /// Deletes a reactive event hook by ID.
+    pub(crate) fn hooks_rm(&self, id: HookId) -> Result<(), OpsError> {
+        if !self.store.delete_hook(id)? {
+            return Err(OpsError::NotFound(format!("hook not found: {id}")));
+        }
+        self.audit("hooks.rm", &id.to_string());
+        notify_desktop(&self.paths);
+        Ok(())
+    }
+
+    /// Executes a hook against the latest matching event (or a synthetic test event)
+    /// and persists the run status in SQLite.
+    pub(crate) fn hooks_test(&self, id: HookId) -> Result<HookTestOutcome, OpsError> {
+        let hook = self
+            .store
+            .list_hooks()?
+            .into_iter()
+            .find(|h| h.id == id)
+            .ok_or_else(|| OpsError::NotFound(format!("hook not found: {id}")))?;
+
+        let filter = EventFilter {
+            kind: Some(hook.event_kind),
+            ..EventFilter::default()
+        };
+        let event = self
+            .store
+            .recent_events(&filter, 1)?
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| SpoolEvent {
+                seq: 0,
+                event_id: "hook-test".to_owned(),
+                at_ms: now_ms(),
+                kind: hook.event_kind,
+                job_id: None,
+                media_id: None,
+                clip_id: None,
+                source: Some("hook-test".to_owned()),
+                actor_name: self.agent.clone(),
+                detail: Some("test".to_owned()),
+            });
+
+        let (file_path, url) = match event.media_id {
+            Some(media_id) => self
+                .store
+                .get_media(media_id)?
+                .map_or_else(|| (String::new(), String::new()), |m| (m.file_path, m.url)),
+            None => (String::new(), String::new()),
+        };
+
+        let event_json = serde_json::to_string(&event).map_err(|err| {
+            OpsError::InvalidArgument(format!("failed to serialize event: {err}"))
+        })?;
+
+        let ctx = HookContext {
+            seq: event.seq,
+            kind: event.kind.as_str().to_owned(),
+            job_id: event.job_id.map_or_else(String::new, |j| j.to_string()),
+            media_id: event.media_id.map_or_else(String::new, |m| m.to_string()),
+            file_path,
+            url,
+            source: event.source.unwrap_or_default(),
+            detail: event.detail.unwrap_or_default(),
+            event_json,
+        };
+
+        let outcome =
+            match spool_engine::run_hook_command(&hook.command, &ctx, DEFAULT_HOOK_TIMEOUT, None) {
+                Ok(output) => {
+                    self.store.record_hook_run(hook.id, now_ms(), "ok", None)?;
+                    HookTestOutcome {
+                        hook_id: hook.id,
+                        ok: true,
+                        output: Some(output),
+                        error: None,
+                    }
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.store
+                        .record_hook_run(hook.id, now_ms(), "error", Some(&msg))?;
+                    HookTestOutcome {
+                        hook_id: hook.id,
+                        ok: false,
+                        output: None,
+                        error: Some(msg),
+                    }
+                }
+            };
+
+        self.audit(
+            "hooks.test",
+            &format!("{} {}", hook.id, if outcome.ok { "ok" } else { "error" }),
+        );
+        notify_desktop(&self.paths);
+        Ok(outcome)
     }
 
     /// Cuts a `[from, to]` segment from a library item or local media file.
@@ -2739,5 +2911,191 @@ mod tests {
         assert!(!outcome.lagged);
         assert_eq!(outcome.transport, spool_protocol::WaitTransport::Push);
         assert_eq!(outcome.event, Some(pushed_event));
+    }
+
+    #[test]
+    fn hooks_crud_validates_command_and_missing_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let ops = make_file_ops(dir.path());
+
+        for bad in [
+            "",
+            "echo hi; id",
+            "echo hi && id",
+            "echo $(id)",
+            "cmd | cat",
+        ] {
+            let err = ops
+                .hooks_add(EventKind::Trigger, bad, None, true)
+                .unwrap_err();
+            assert!(
+                matches!(err, OpsError::Engine(EngineError::InvalidArgument(_))),
+                "expected invalid argument for {bad:?}, got {err:?}"
+            );
+        }
+
+        let created = ops
+            .hooks_add(
+                EventKind::MediaAdded,
+                "/usr/bin/true {media_id}",
+                None,
+                true,
+            )
+            .unwrap();
+        assert!(created.enabled);
+        assert_eq!(created.name, "/usr/bin/true on media_added");
+        assert_eq!(created.event_kind, EventKind::MediaAdded);
+
+        let disabled = ops
+            .hooks_add(
+                EventKind::Trigger,
+                "/usr/bin/true {detail}",
+                Some("Trigger logger"),
+                false,
+            )
+            .unwrap();
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.name, "Trigger logger");
+
+        let listed = ops.hooks_list().unwrap();
+        assert_eq!(listed.len(), 2);
+
+        let toggled_off = ops.hooks_set_enabled(created.id, false).unwrap();
+        assert!(!toggled_off.enabled);
+        let toggled_on = ops.hooks_set_enabled(created.id, true).unwrap();
+        assert!(toggled_on.enabled);
+
+        let missing = HookId::new();
+        assert!(matches!(
+            ops.hooks_set_enabled(missing, false),
+            Err(OpsError::NotFound(_))
+        ));
+        assert!(matches!(ops.hooks_rm(missing), Err(OpsError::NotFound(_))));
+        assert!(matches!(
+            ops.hooks_test(missing),
+            Err(OpsError::NotFound(_))
+        ));
+
+        ops.hooks_rm(created.id).unwrap();
+        ops.hooks_rm(disabled.id).unwrap();
+        assert!(ops.hooks_list().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture creates executable mock hook scripts inside a TempDir"
+    )]
+    fn hooks_test_executes_script_and_records_status() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ops = make_file_ops(dir.path());
+
+        let ok_script = dir.path().join("ok.sh");
+        std::fs::write(
+            &ok_script,
+            "#!/bin/sh\nprintf '%s|%s|%s|%s' \"$1\" \"$2\" \"$3\" \"$4\"\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&ok_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&ok_script, perms).unwrap();
+
+        let fail_script = dir.path().join("fail.sh");
+        std::fs::write(&fail_script, "#!/bin/sh\necho 'boom' >&2\nexit 3\n").unwrap();
+        let mut perms = std::fs::metadata(&fail_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fail_script, perms).unwrap();
+
+        // Synthetic fallback when no matching event exists yet.
+        let trigger_hook = ops
+            .hooks_add(
+                EventKind::Trigger,
+                &format!(
+                    "'{}' {{seq}} {{kind}} {{source}} {{detail}}",
+                    ok_script.display()
+                ),
+                Some("synthetic"),
+                true,
+            )
+            .unwrap();
+        let synth_outcome = ops.hooks_test(trigger_hook.id).unwrap();
+        assert!(synth_outcome.ok);
+        assert_eq!(
+            synth_outcome.output.as_deref(),
+            Some("0|trigger|hook-test|test")
+        );
+        assert!(synth_outcome.error.is_none());
+
+        let persisted = ops
+            .hooks_list()
+            .unwrap()
+            .into_iter()
+            .find(|h| h.id == trigger_hook.id)
+            .unwrap();
+        assert_eq!(persisted.last_status.as_deref(), Some("ok"));
+        assert!(persisted.last_run_at_ms.is_some());
+        assert!(persisted.last_error.is_none());
+
+        // Real matching event enriches file_path and url from media_items.
+        let media_id = insert_sample_media(&ops, "Hook Media");
+        let media_hook = ops
+            .hooks_add(
+                EventKind::MediaAdded,
+                &format!(
+                    "'{}' {{media_id}} {{file_path}} {{url}} {{kind}}",
+                    ok_script.display()
+                ),
+                Some("media-ok"),
+                true,
+            )
+            .unwrap();
+        let media_outcome = ops.hooks_test(media_hook.id).unwrap();
+        assert!(media_outcome.ok);
+        assert_eq!(
+            media_outcome.output.as_deref(),
+            Some(
+                format!(
+                    "{media_id}|/tmp/sample.mp4|https://example.com/watch?v={media_id}|media_added"
+                )
+                .as_str()
+            )
+        );
+
+        // Failing script records error status and error message.
+        let fail_hook = ops
+            .hooks_add(
+                EventKind::Trigger,
+                &format!("'{}' {{seq}}", fail_script.display()),
+                Some("fail"),
+                true,
+            )
+            .unwrap();
+        let fail_outcome = ops.hooks_test(fail_hook.id).unwrap();
+        assert!(!fail_outcome.ok);
+        assert!(fail_outcome.output.is_none());
+        assert!(
+            fail_outcome
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("boom"))
+        );
+
+        let persisted_fail = ops
+            .hooks_list()
+            .unwrap()
+            .into_iter()
+            .find(|h| h.id == fail_hook.id)
+            .unwrap();
+        assert_eq!(persisted_fail.last_status.as_deref(), Some("error"));
+        assert!(persisted_fail.last_run_at_ms.is_some());
+        assert!(
+            persisted_fail
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("boom"))
+        );
     }
 }
