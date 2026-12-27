@@ -36,7 +36,7 @@ impl From<String> for CallError {
 
 /// Runs the newline-delimited JSON-RPC 2.0 MCP loop until EOF.
 pub(crate) fn serve_stdio<R: BufRead, W: Write>(
-    ops: &mut SpoolOps,
+    ops: &SpoolOps,
     mut reader: R,
     mut writer: W,
 ) -> io::Result<()> {
@@ -50,7 +50,7 @@ pub(crate) fn serve_stdio<R: BufRead, W: Write>(
         if bytes_read == 0 {
             break;
         }
-        if (bytes_read as u64) > MAX_LINE_BYTES {
+        if u64::try_from(bytes_read).unwrap_or(u64::MAX) > MAX_LINE_BYTES {
             // Drain the remainder of the oversized line so subsequent messages stay aligned.
             if !buf.ends_with(b"\n") {
                 drain_until_newline(&mut reader)?;
@@ -58,7 +58,7 @@ pub(crate) fn serve_stdio<R: BufRead, W: Write>(
             write_json(
                 &mut writer,
                 &jsonrpc_error(
-                    Value::Null,
+                    &Value::Null,
                     ERR_INVALID_REQUEST,
                     "message exceeds 16 MiB limit",
                 ),
@@ -71,7 +71,7 @@ pub(crate) fn serve_stdio<R: BufRead, W: Write>(
             Err(err) => {
                 write_json(
                     &mut writer,
-                    &jsonrpc_error(Value::Null, ERR_PARSE, &format!("invalid UTF-8: {err}")),
+                    &jsonrpc_error(&Value::Null, ERR_PARSE, &format!("invalid UTF-8: {err}")),
                 )?;
                 continue;
             }
@@ -85,7 +85,7 @@ pub(crate) fn serve_stdio<R: BufRead, W: Write>(
             Err(err) => {
                 write_json(
                     &mut writer,
-                    &jsonrpc_error(Value::Null, ERR_PARSE, &format!("invalid JSON: {err}")),
+                    &jsonrpc_error(&Value::Null, ERR_PARSE, &format!("invalid JSON: {err}")),
                 )?;
                 continue;
             }
@@ -122,17 +122,17 @@ fn write_json<W: Write>(writer: &mut W, value: &Value) -> io::Result<()> {
     writer.flush()
 }
 
-fn handle_request(ops: &mut SpoolOps, request: &Value) -> Option<Value> {
+fn handle_request(ops: &SpoolOps, request: &Value) -> Option<Value> {
     let Some(obj) = request.as_object() else {
         return Some(jsonrpc_error(
-            Value::Null,
+            &Value::Null,
             ERR_INVALID_REQUEST,
             "request must be a JSON object",
         ));
     };
 
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        let id = obj.get("id").cloned().unwrap_or(Value::Null);
+        let id = obj.get("id").unwrap_or(&Value::Null);
         return Some(jsonrpc_error(
             id,
             ERR_INVALID_REQUEST,
@@ -141,7 +141,7 @@ fn handle_request(ops: &mut SpoolOps, request: &Value) -> Option<Value> {
     }
 
     let Some(method) = obj.get("method").and_then(Value::as_str) else {
-        let id = obj.get("id").cloned().unwrap_or(Value::Null);
+        let id = obj.get("id").unwrap_or(&Value::Null);
         return Some(jsonrpc_error(
             id,
             ERR_INVALID_REQUEST,
@@ -150,14 +150,14 @@ fn handle_request(ops: &mut SpoolOps, request: &Value) -> Option<Value> {
     };
 
     // Notifications omit `id` and expect no reply.
-    let id = obj.get("id").cloned()?;
+    let id = obj.get("id")?;
     let params = obj.get("params").unwrap_or(&Value::Null);
 
     let response = match method {
         "initialize" => handle_initialize(id, params),
         "notifications/initialized" => return None,
-        "ping" => jsonrpc_ok(id, json!({})),
-        "tools/list" => jsonrpc_ok(id, json!({ "tools": tool_definitions() })),
+        "ping" => jsonrpc_ok(id, &json!({})),
+        "tools/list" => jsonrpc_ok(id, &json!({ "tools": tool_definitions() })),
         "tools/call" => handle_tools_call(ops, id, params),
         other => jsonrpc_error(
             id,
@@ -168,7 +168,7 @@ fn handle_request(ops: &mut SpoolOps, request: &Value) -> Option<Value> {
     Some(response)
 }
 
-fn handle_initialize(id: Value, params: &Value) -> Value {
+fn handle_initialize(id: &Value, params: &Value) -> Value {
     let requested = params
         .get("protocolVersion")
         .and_then(Value::as_str)
@@ -181,7 +181,7 @@ fn handle_initialize(id: Value, params: &Value) -> Value {
 
     jsonrpc_ok(
         id,
-        json!({
+        &json!({
             "protocolVersion": negotiated,
             "capabilities": {
                 "tools": {}
@@ -195,7 +195,7 @@ fn handle_initialize(id: Value, params: &Value) -> Value {
     )
 }
 
-fn handle_tools_call(ops: &mut SpoolOps, id: Value, params: &Value) -> Value {
+fn handle_tools_call(ops: &SpoolOps, id: &Value, params: &Value) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return jsonrpc_error(id, ERR_INVALID_PARAMS, "tools/call requires a tool name");
     };
@@ -234,14 +234,13 @@ fn handle_tools_call(ops: &mut SpoolOps, id: Value, params: &Value) -> Value {
 }
 
 fn parse_cookies_arg(args: &Value) -> Result<BrowserCookies, String> {
-    match opt_str(args, "cookies_from_browser")? {
-        Some(raw) => BrowserCookies::parse(raw).ok_or_else(|| {
+    opt_str(args, "cookies_from_browser")?.map_or(Ok(BrowserCookies::None), |raw| {
+        BrowserCookies::parse(raw).ok_or_else(|| {
             format!(
                 "invalid cookies_from_browser '{raw}' (expected none, brave, chrome, firefox, safari, or edge)"
             )
-        }),
-        None => Ok(BrowserCookies::None),
-    }
+        })
+    })
 }
 
 fn call_probe(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
@@ -292,6 +291,7 @@ fn call_grab(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
             output_dir,
             route,
             cookies,
+            include_full_probe: true,
         })
         .map_err(|e| e.to_string())?;
     Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
@@ -574,7 +574,7 @@ fn parse_subscription_id_arg(args: &Value) -> Result<SubscriptionId, String> {
     Ok(SubscriptionId(uuid))
 }
 
-fn jsonrpc_ok(id: Value, result: Value) -> Value {
+fn jsonrpc_ok(id: &Value, result: &Value) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -582,7 +582,7 @@ fn jsonrpc_ok(id: Value, result: Value) -> Value {
     })
 }
 
-fn jsonrpc_error(id: Value, code: i32, message: &str) -> Value {
+fn jsonrpc_error(id: &Value, code: i32, message: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -593,21 +593,21 @@ fn jsonrpc_error(id: Value, code: i32, message: &str) -> Value {
     })
 }
 
-fn tool_ok(id: Value, payload: &Value) -> Value {
+fn tool_ok(id: &Value, payload: &Value) -> Value {
     let text = serde_json::to_string(payload).unwrap_or_else(|_| payload.to_string());
     jsonrpc_ok(
         id,
-        json!({
+        &json!({
             "content": [{ "type": "text", "text": text }],
             "isError": false,
         }),
     )
 }
 
-fn tool_err(id: Value, message: &str) -> Value {
+fn tool_err(id: &Value, message: &str) -> Value {
     jsonrpc_ok(
         id,
-        json!({
+        &json!({
             "content": [{ "type": "text", "text": message }],
             "isError": true,
         }),
@@ -843,8 +843,13 @@ mod tests {
         SpoolOps::new(store, doctor, paths, Some("test-agent".to_owned()))
     }
 
-    fn run_rpc(ops: &mut SpoolOps, lines: &[Value]) -> Vec<Value> {
-        let input = lines.iter().map(|v| format!("{v}\n")).collect::<String>();
+    fn run_rpc(ops: &SpoolOps, lines: &[Value]) -> Vec<Value> {
+        use std::fmt::Write as _;
+
+        let input = lines.iter().fold(String::new(), |mut acc, v| {
+            writeln!(acc, "{v}").unwrap();
+            acc
+        });
         let mut out = Vec::new();
         serve_stdio(ops, Cursor::new(input.as_bytes()), &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
@@ -855,9 +860,9 @@ mod tests {
 
     #[test]
     fn mcp_initialize_ping_and_tools_list() {
-        let mut ops = make_test_ops();
+        let ops = make_test_ops();
         let responses = run_rpc(
-            &mut ops,
+            &ops,
             &[
                 json!({
                     "jsonrpc": "2.0",
@@ -908,9 +913,9 @@ mod tests {
 
     #[test]
     fn mcp_subs_add_list_and_rm() {
-        let mut ops = make_test_ops();
+        let ops = make_test_ops();
         let added = run_rpc(
-            &mut ops,
+            &ops,
             &[json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -936,7 +941,7 @@ mod tests {
         assert_eq!(sub_val["title"], "Example Channel");
 
         let listed_and_removed = run_rpc(
-            &mut ops,
+            &ops,
             &[
                 json!({
                     "jsonrpc": "2.0",
@@ -995,7 +1000,7 @@ mod tests {
 
     #[test]
     fn mcp_library_search_uses_fts5() {
-        let mut ops = make_test_ops();
+        let ops = make_test_ops();
         let media_id = MediaId::new();
         ops.store
             .insert_media(&MediaRecord {
@@ -1026,7 +1031,7 @@ mod tests {
             .unwrap();
 
         let responses = run_rpc(
-            &mut ops,
+            &ops,
             &[json!({
                 "jsonrpc": "2.0",
                 "id": 10,
@@ -1053,7 +1058,7 @@ mod tests {
 
     #[test]
     fn mcp_queue_list_cancel_and_retry() {
-        let mut ops = make_test_ops();
+        let ops = make_test_ops();
         let job_id = JobId::new();
         ops.store
             .insert_job(&JobRecord {
@@ -1078,7 +1083,7 @@ mod tests {
             .unwrap();
 
         let responses = run_rpc(
-            &mut ops,
+            &ops,
             &[
                 json!({
                     "jsonrpc": "2.0",
@@ -1159,7 +1164,7 @@ mod tests {
             .unwrap();
 
         let rm_and_clear = run_rpc(
-            &mut ops,
+            &ops,
             &[
                 json!({
                     "jsonrpc": "2.0",
@@ -1199,9 +1204,9 @@ mod tests {
 
     #[test]
     fn mcp_doctor_records_tool_statuses() {
-        let mut ops = make_test_ops();
+        let ops = make_test_ops();
         let responses = run_rpc(
-            &mut ops,
+            &ops,
             &[json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -1230,10 +1235,10 @@ mod tests {
 
     #[test]
     fn mcp_reports_parse_and_method_errors() {
-        let mut ops = make_test_ops();
+        let ops = make_test_ops();
         let mut out = Vec::new();
         let input = b"{not json\n{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"nope\"}\n";
-        serve_stdio(&mut ops, Cursor::new(&input[..]), &mut out).unwrap();
+        serve_stdio(&ops, Cursor::new(&input[..]), &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
         let lines: Vec<Value> = text
             .lines()
@@ -1245,9 +1250,9 @@ mod tests {
 
     #[test]
     fn mcp_schemas_and_strict_argument_types() {
-        let mut ops = make_test_ops();
+        let ops = make_test_ops();
         let responses = run_rpc(
-            &mut ops,
+            &ops,
             &[
                 json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
                 json!({
@@ -1294,7 +1299,7 @@ mod tests {
 
     #[test]
     fn mcp_transcript_bounds_payload_size() {
-        let mut ops = make_test_ops();
+        let ops = make_test_ops();
         let media_id = MediaId::new();
         let segments: Vec<TranscriptSegment> = (0..1_000)
             .map(|i| TranscriptSegment {
@@ -1333,7 +1338,7 @@ mod tests {
             .unwrap();
 
         let responses = run_rpc(
-            &mut ops,
+            &ops,
             &[
                 json!({
                     "jsonrpc": "2.0",
@@ -1391,9 +1396,9 @@ mod tests {
 
     #[test]
     fn mcp_rejects_zero_for_minimum_one_fields() {
-        let mut ops = make_test_ops();
+        let ops = make_test_ops();
         let responses = run_rpc(
-            &mut ops,
+            &ops,
             &[
                 json!({
                     "jsonrpc": "2.0",

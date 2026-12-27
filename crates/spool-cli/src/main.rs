@@ -1,7 +1,24 @@
+#![expect(
+    clippy::print_stderr,
+    reason = "binary crate logs fatal/operational diagnostics to stderr"
+)]
+
 //! Spool CLI and stdio MCP server entry point.
 
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "workspace enables unreachable_pub on private binary modules"
+)]
 mod mcp;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "workspace enables unreachable_pub on private binary modules"
+)]
 mod ops;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "workspace enables unreachable_pub on private binary modules"
+)]
 mod paths;
 
 use std::fs;
@@ -31,11 +48,11 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
-    /// Override the Spool data directory (default: OS app data dir or SPOOL_DATA_DIR).
+    /// Override the Spool data directory (default: OS app data dir or `SPOOL_DATA_DIR`).
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
 
-    /// Override the media library directory (default: Movies/Spool or SPOOL_LIBRARY_DIR).
+    /// Override the media library directory (default: Movies/Spool or `SPOOL_LIBRARY_DIR`).
     #[arg(long, global = true)]
     library_dir: Option<PathBuf>,
 
@@ -52,7 +69,7 @@ enum Command {
     /// Fetch metadata for a URL without downloading media.
     Probe {
         url: String,
-        /// Optional proxy URL or named route (via SPOOL_ROUTE_<NAME>).
+        /// Optional proxy URL or named route (via `SPOOL_ROUTE_<NAME>`).
         #[arg(long)]
         route: Option<String>,
         /// Optional browser to read cookies from for authenticated media.
@@ -80,7 +97,7 @@ enum Command {
         /// Optional output directory override.
         #[arg(long)]
         output_dir: Option<PathBuf>,
-        /// Optional proxy URL or named route (via SPOOL_ROUTE_<NAME>).
+        /// Optional proxy URL or named route (via `SPOOL_ROUTE_<NAME>`).
         #[arg(long)]
         route: Option<String>,
         /// Optional browser to read cookies from for authenticated media.
@@ -98,7 +115,7 @@ enum Command {
     },
     /// Fetch or display a cleaned transcript.
     Transcript {
-        /// MediaId UUID or HTTP(S) URL.
+        /// `MediaId` UUID or HTTP(S) URL.
         target: String,
         #[arg(long, default_value = "en")]
         lang: String,
@@ -119,7 +136,7 @@ enum Command {
     },
     /// Cut a timestamp range into a standalone clip.
     Clip {
-        /// MediaId UUID or local media file path.
+        /// `MediaId` UUID or local media file path.
         target: String,
         /// Start timestamp (SS, MM:SS, or HH:MM:SS).
         #[arg(long)]
@@ -133,7 +150,7 @@ enum Command {
     },
     /// Extract bounded JPEG keyframes for vision agents.
     Frames {
-        /// MediaId UUID or local media file path.
+        /// `MediaId` UUID or local media file path.
         target: String,
         /// Extract one frame every N seconds.
         #[arg(long)]
@@ -298,7 +315,7 @@ impl From<TranscriptFormatArg> for TranscriptFormat {
 enum QueueCommand {
     /// List queued and historical jobs.
     List {
-        /// Filter by job state (queued, probing, downloading, post_processing, paused, completed, failed, cancelled).
+        /// Filter by job state (queued, probing, downloading, `post_processing`, paused, completed, failed, cancelled).
         #[arg(long)]
         state: Option<String>,
         #[arg(long, default_value_t = 20)]
@@ -356,7 +373,7 @@ enum SubsCommand {
     Poll {
         #[arg(long, default_value_t = 10)]
         limit: usize,
-        /// Optional proxy URL or named route (via SPOOL_ROUTE_<NAME>).
+        /// Optional proxy URL or named route (via `SPOOL_ROUTE_<NAME>`).
         #[arg(long)]
         route: Option<String>,
         /// Download newly discovered entries immediately.
@@ -412,7 +429,7 @@ fn parse_subscription_id(raw: &str) -> Result<SubscriptionId, OpsError> {
     Ok(SubscriptionId(uuid))
 }
 
-fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
+fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
     match &cli.command {
         Command::Probe {
             url,
@@ -463,7 +480,7 @@ fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
             let resolved_urls = if !urls.is_empty() {
                 urls.clone()
             } else if *from_shelf {
-                vec![ops.read_url_from_shelf()?]
+                vec![SpoolOps::read_url_from_shelf()?]
             } else {
                 return Err(OpsError::InvalidArgument(
                     "missing URL; pass <URL>... or --from-shelf".to_owned(),
@@ -471,8 +488,7 @@ fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
             };
 
             if let Some(provider) = offload.as_deref() {
-                if resolved_urls.len() == 1 {
-                    let resolved_url = &resolved_urls[0];
+                if let [resolved_url] = resolved_urls.as_slice() {
                     let remote_output =
                         ops.grab_offload(resolved_url, (*preset).into(), provider)?;
                     if cli.json {
@@ -530,9 +546,9 @@ fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
             }
 
             let clip_pair = clip.as_deref().map(parse_range).transpose()?;
-            if resolved_urls.len() == 1 {
+            if let [resolved_url] = resolved_urls.as_slice() {
                 let outcome = ops.grab(GrabRequest {
-                    url: &resolved_urls[0],
+                    url: resolved_url,
                     preset: (*preset).into(),
                     quality: quality.map(Into::into),
                     output_format: format.map(Into::into),
@@ -540,9 +556,10 @@ fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
                     output_dir: output_dir.as_deref(),
                     route: route.as_deref(),
                     cookies: (*cookies_from_browser).into(),
+                    include_full_probe: cli.json,
                 })?;
                 if *to_shelf && let Some(ref file_path) = outcome.file_path {
-                    ops.send_text_to_shelf(file_path, "Spool Download")?;
+                    SpoolOps::send_text_to_shelf(file_path, "Spool Download")?;
                 }
                 if cli.json {
                     write_json_output(&outcome)?;
@@ -562,6 +579,7 @@ fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
                 output_dir.as_deref(),
                 route.as_deref(),
                 (*cookies_from_browser).into(),
+                cli.json,
                 *concurrency,
             )?;
             let mut completed_paths = Vec::new();
@@ -600,7 +618,7 @@ fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
                 }
             }
             if *to_shelf && !completed_paths.is_empty() {
-                ops.send_text_to_shelf(&completed_paths.join("\n"), "Spool Downloads")?;
+                SpoolOps::send_text_to_shelf(&completed_paths.join("\n"), "Spool Downloads")?;
             }
             if cli.json {
                 write_json_output(&serde_json::json!({
@@ -632,7 +650,7 @@ fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
                 (*cookies_from_browser).into(),
             )?;
             if *to_shelf {
-                ops.send_text_to_shelf(&outcome.plain_text, "Spool Transcript")?;
+                SpoolOps::send_text_to_shelf(&outcome.plain_text, "Spool Transcript")?;
             }
             if cli.json {
                 write_json_output(&outcome)?;
@@ -919,18 +937,22 @@ fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
                     let lines: Vec<String> = report
                         .items
                         .iter()
-                        .map(|item| match &item.error {
-                            Some(err) => {
-                                format!("{} error=\"{err}\" {}", item.subscription_id, item.url)
-                            }
-                            None => format!(
-                                "{} new={} skipped={} grabbed={} {}",
-                                item.subscription_id,
-                                item.new_entries.len(),
-                                item.skipped_existing,
-                                item.grabbed.len(),
-                                item.url
-                            ),
+                        .map(|item| {
+                            item.error.as_ref().map_or_else(
+                                || {
+                                    format!(
+                                        "{} new={} skipped={} grabbed={} {}",
+                                        item.subscription_id,
+                                        item.new_entries.len(),
+                                        item.skipped_existing,
+                                        item.grabbed.len(),
+                                        item.url
+                                    )
+                                },
+                                |err| {
+                                    format!("{} error=\"{err}\" {}", item.subscription_id, item.url)
+                                },
+                            )
                         })
                         .collect();
                     write_line(&lines.join("\n"))?;
@@ -998,7 +1020,7 @@ fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let mut ops = match open_ops(&cli) {
+    let ops = match open_ops(&cli) {
         Ok(ops) => ops,
         Err(err) => {
             emit_error(&cli, &err);
@@ -1006,7 +1028,7 @@ fn main() -> ExitCode {
         }
     };
 
-    match dispatch(&cli, &mut ops) {
+    match dispatch(&cli, &ops) {
         Ok(code) => code,
         Err(err) => {
             emit_error(&cli, &err);
@@ -1052,14 +1074,13 @@ mod tests {
             "4",
         ])
         .unwrap();
-        match cli.command {
-            Command::Grab {
-                urls, concurrency, ..
-            } => {
-                assert_eq!(urls, vec!["https://example.com/1", "https://example.com/2"]);
-                assert_eq!(concurrency, 4);
-            }
-            other => panic!("expected Grab command, got {other:?}"),
-        }
+        let Command::Grab {
+            urls, concurrency, ..
+        } = cli.command
+        else {
+            panic!("expected Grab command, got {:?}", cli.command);
+        };
+        assert_eq!(urls, vec!["https://example.com/1", "https://example.com/2"]);
+        assert_eq!(concurrency, 4);
     }
 }

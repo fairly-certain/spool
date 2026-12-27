@@ -1,5 +1,6 @@
 //! Shared application operations backing both the `spool` CLI and stdio MCP server.
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -114,6 +115,26 @@ pub(crate) struct GrabRequest<'a> {
     pub output_dir: Option<&'a Path>,
     pub route: Option<&'a str>,
     pub cookies: BrowserCookies,
+    /// When `true`, ask `yt-dlp` to emit `.info.json` and parse the full [`MediaProbe`]
+    /// (formats, chapters, subtitle languages). CLI human-text mode sets this to `false`
+    /// to skip writing and parsing large `.info.json` files.
+    pub include_full_probe: bool,
+}
+
+impl Default for GrabRequest<'_> {
+    fn default() -> Self {
+        Self {
+            url: "",
+            preset: Preset::Best,
+            quality: None,
+            output_format: None,
+            clip: None,
+            output_dir: None,
+            route: None,
+            cookies: BrowserCookies::None,
+            include_full_probe: true,
+        }
+    }
 }
 
 /// Result returned by [`SpoolOps::grab`].
@@ -215,6 +236,8 @@ pub(crate) fn notify_desktop(paths: &SpoolPaths) {
     let Ok(mut stream) = UnixStream::connect(&sock_path) else {
         return;
     };
+    // Best-effort wake: the desktop app may not be running or may close the socket
+    // before reading, so non-blocking mode and write errors are intentionally ignored.
     drop(stream.set_nonblocking(true));
     drop(stream.write_all(b"reload\n"));
 }
@@ -333,13 +356,13 @@ impl SpoolOps {
     }
 
     /// Reads the most recent HTTP(S) URL from Shelf.
-    pub(crate) fn read_url_from_shelf(&self) -> Result<String, OpsError> {
+    pub(crate) fn read_url_from_shelf() -> Result<String, OpsError> {
         let shelf_bin = find_suite_bin("shelf")?;
         Ok(spool_engine::read_url_from_shelf(&shelf_bin)?)
     }
 
     /// Sends text or a downloaded filepath to Shelf.
-    pub(crate) fn send_text_to_shelf(&self, text: &str, label: &str) -> Result<(), OpsError> {
+    pub(crate) fn send_text_to_shelf(text: &str, label: &str) -> Result<(), OpsError> {
         let shelf_bin = find_suite_bin("shelf")?;
         Ok(spool_engine::send_text_to_shelf(&shelf_bin, text, label)?)
     }
@@ -382,12 +405,35 @@ impl SpoolOps {
         output_dir: Option<&Path>,
         route: Option<&str>,
         cookies: BrowserCookies,
+        include_full_probe: bool,
         concurrency: usize,
     ) -> Result<Vec<GrabBatchItem>, OpsError> {
-        if urls.is_empty() {
+        let requests: Vec<GrabRequest<'_>> = urls
+            .iter()
+            .map(|url| GrabRequest {
+                url,
+                preset,
+                quality,
+                output_format,
+                clip,
+                output_dir,
+                route,
+                cookies,
+                include_full_probe,
+            })
+            .collect();
+        self.grab_requests(&requests, concurrency)
+    }
+
+    fn grab_requests(
+        &self,
+        requests: &[GrabRequest<'_>],
+        concurrency: usize,
+    ) -> Result<Vec<GrabBatchItem>, OpsError> {
+        if requests.is_empty() {
             return Ok(Vec::new());
         }
-        let worker_count = concurrency.max(1).min(urls.len());
+        let worker_count = concurrency.max(1).min(requests.len());
         let yt_dlp = self.require_tool(ToolKind::YtDlp)?;
         let js_runtime_owned = self
             .resolve_js_runtime()
@@ -408,28 +454,19 @@ impl SpoolOps {
                         let mut local = Vec::new();
                         let worker_ops = SpoolStore::open(&paths.db_path).map(|store| {
                             let doctor = ToolDoctor::standard();
-                            SpoolOps::new(store, doctor, paths.clone(), agent.clone())
+                            Self::new(store, doctor, paths.clone(), agent.clone())
                         });
                         let js_runtime = js_runtime_owned
                             .as_ref()
                             .map(|(tool, path)| (*tool, path.as_path()));
                         loop {
                             let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                            if idx >= urls.len() {
+                            if idx >= requests.len() {
                                 break;
                             }
                             let res = match &worker_ops {
                                 Ok(ops) => ops.grab_with_tools(
-                                    GrabRequest {
-                                        url: &urls[idx],
-                                        preset,
-                                        quality,
-                                        output_format,
-                                        clip,
-                                        output_dir,
-                                        route,
-                                        cookies,
-                                    },
+                                    requests[idx],
                                     Ok(yt_dlp.clone()),
                                     js_runtime,
                                     ffmpeg_path.as_deref(),
@@ -455,7 +492,7 @@ impl SpoolOps {
         });
 
         let mut ordered: Vec<Option<Result<GrabOutcome, OpsError>>> =
-            (0..urls.len()).map(|_| None).collect();
+            (0..requests.len()).map(|_| None).collect();
         for local in batches {
             for (idx, res) in local {
                 if let Some(slot) = ordered.get_mut(idx) {
@@ -464,14 +501,14 @@ impl SpoolOps {
             }
         }
 
-        let mut out = Vec::with_capacity(urls.len());
-        for (url, slot) in urls.iter().zip(ordered) {
+        let mut out = Vec::with_capacity(requests.len());
+        for (req, slot) in requests.iter().zip(ordered) {
             let res = slot.unwrap_or_else(|| {
                 Err(OpsError::InvalidArgument(
                     "grab worker did not return a result".to_owned(),
                 ))
             });
-            out.push((url.clone(), res));
+            out.push((req.url.to_owned(), res));
         }
         Ok(out)
     }
@@ -550,18 +587,23 @@ impl SpoolOps {
             return Err(OpsError::Io(err));
         }
 
-        let info_dir = match TempInfoDir::create() {
-            Ok(dir) => dir,
-            Err(err) => {
-                let msg = format!("failed to create temp info directory: {err}");
-                fail_job(&msg);
-                return Err(OpsError::Io(err));
+        let info_dir = if req.include_full_probe {
+            match TempInfoDir::create() {
+                Ok(dir) => Some(dir),
+                Err(err) => {
+                    let msg = format!("failed to create temp info directory: {err}");
+                    fail_job(&msg);
+                    return Err(OpsError::Io(err));
+                }
             }
+        } else {
+            None
         };
 
-        let _ = self
-            .store
-            .transition_job(job_id, JobState::Probing, None, None, None, now_ms())?;
+        drop(
+            self.store
+                .transition_job(job_id, JobState::Probing, None, None, None, now_ms())?,
+        );
 
         let thumbs_dir = self.paths.data_dir.join("thumbs");
         let mut entered_downloading = false;
@@ -582,7 +624,7 @@ impl SpoolOps {
                 ffmpeg_path,
                 proxy.as_deref(),
                 req.cookies,
-                Some(info_dir.path()),
+                info_dir.as_ref().map(TempInfoDir::path),
                 GRAB_TIMEOUT,
                 None,
                 |_event| {},
@@ -669,8 +711,7 @@ impl SpoolOps {
 
         let resolved_title = probe
             .as_ref()
-            .map(|p| p.title.as_str())
-            .unwrap_or_else(|| url.as_str());
+            .map_or_else(|| url.as_str(), |p| p.title.as_str());
         let resolved_uploader = probe.as_ref().and_then(|p| p.uploader.as_deref());
         let resolved_duration = probe.as_ref().and_then(|p| p.duration_seconds);
         if let Err(err) = self.store.update_job_metadata(
@@ -840,17 +881,17 @@ impl SpoolOps {
         self.audit("clip", target.trim());
 
         let ffmpeg = self.require_tool(ToolKind::Ffmpeg)?;
-        let output_path = match output {
-            Some(path) => path.to_path_buf(),
-            None => default_clip_output_path(&input_path, start_sec, end_sec),
-        };
+        let output_path = output.map_or_else(
+            || default_clip_output_path(&input_path, start_sec, end_sec),
+            Path::to_path_buf,
+        );
         if let Some(parent) = output_path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
         }
 
-        let _ = spool_engine::clip_media(
+        drop(spool_engine::clip_media(
             &ffmpeg,
             &input_path,
             &output_path,
@@ -858,7 +899,7 @@ impl SpoolOps {
             end_sec,
             FFMPEG_TIMEOUT,
             None,
-        )?;
+        )?);
 
         let outcome = ClipOutcome {
             id: ClipId::new(),
@@ -895,7 +936,7 @@ impl SpoolOps {
         width: u32,
         output_dir: Option<&Path>,
     ) -> Result<FramesOutcome, OpsError> {
-        let (media_id, input_path, _duration) = self.resolve_media_target(target)?;
+        let (media_id, input_path, duration) = self.resolve_media_target(target)?;
         self.audit("frames", target.trim());
 
         let mut timestamps_seconds = Vec::with_capacity(timestamps.len());
@@ -904,23 +945,20 @@ impl SpoolOps {
         }
 
         let ffmpeg = self.require_tool(ToolKind::Ffmpeg)?;
-        let out_dir = match output_dir {
-            Some(dir) => dir.to_path_buf(),
-            None => {
+        let out_dir = output_dir.map_or_else(
+            || {
                 let stem = input_path
                     .file_stem()
                     .and_then(|s| s.to_str())
-                    .map(sanitize_filename)
-                    .unwrap_or_else(|| "media".to_owned());
-                let suffix = media_id
-                    .map(|id| id.to_string())
-                    .unwrap_or_else(|| now_ms().to_string());
+                    .map_or_else(|| "media".to_owned(), sanitize_filename);
+                let suffix = media_id.map_or_else(|| now_ms().to_string(), |id| id.to_string());
                 self.paths
                     .library_dir
                     .join("frames")
                     .join(format!("{stem}-{suffix}"))
-            }
-        };
+            },
+            Path::to_path_buf,
+        );
         fs::create_dir_all(&out_dir)?;
 
         let pattern = out_dir.join("frame-%03d.jpg");
@@ -930,14 +968,15 @@ impl SpoolOps {
             max_frames,
             width,
         };
-        let _ = spool_engine::extract_frames(
+        drop(spool_engine::extract_frames_with_duration(
             &ffmpeg,
             &input_path,
             &pattern,
             &opts,
+            duration,
             FFMPEG_TIMEOUT,
             None,
-        )?;
+        )?);
 
         let mut frames = Vec::new();
         for entry in fs::read_dir(&out_dir)? {
@@ -1176,9 +1215,9 @@ impl SpoolOps {
             }
         }
 
-        let mut items = Vec::with_capacity(subs.len());
+        let mut pending: Vec<PendingSubPoll> = Vec::with_capacity(subs.len());
         for (sub, fetch_slot) in subs.into_iter().zip(fetched) {
-            let poll_res = (|| -> Result<(Vec<PlaylistEntry>, usize, Vec<String>), OpsError> {
+            let poll_res = (|| -> Result<(Vec<PlaylistEntry>, usize), OpsError> {
                 let entries = fetch_slot
                     .unwrap_or_else(|| {
                         Err("subscription poll worker did not return a result".to_owned())
@@ -1187,59 +1226,104 @@ impl SpoolOps {
 
                 let mut new_entries = Vec::new();
                 let mut skipped_existing = 0usize;
-                for entry in entries {
+                for entry in entries.into_iter().take(limit) {
                     if self.store.has_media_url(&entry.url)? {
                         skipped_existing += 1;
                     } else {
                         new_entries.push(entry);
                     }
                 }
-
-                let mut grabbed = Vec::new();
-                if grab {
-                    for entry in &new_entries {
-                        let outcome = self.grab(GrabRequest {
-                            url: &entry.url,
-                            preset: sub.preset,
-                            quality: None,
-                            output_format: None,
-                            clip: None,
-                            output_dir: None,
-                            route,
-                            cookies: BrowserCookies::None,
-                        })?;
-                        grabbed.push(outcome.file_path.unwrap_or_else(|| entry.url.clone()));
-                    }
-                }
-
-                self.store.mark_subscription_checked(sub.id, now_ms())?;
-                Ok((new_entries, skipped_existing, grabbed))
+                Ok((new_entries, skipped_existing))
             })();
 
             match poll_res {
-                Ok((new_entries, skipped_existing, grabbed)) => {
-                    items.push(SubPollItem {
-                        subscription_id: sub.id,
-                        url: sub.url,
-                        title: sub.title,
-                        new_entries,
-                        skipped_existing,
-                        grabbed,
-                        error: None,
-                    });
-                }
-                Err(err) => {
-                    items.push(SubPollItem {
+                Ok((new_entries, skipped_existing)) => pending.push(PendingSubPoll::Ready {
+                    sub,
+                    new_entries,
+                    skipped_existing,
+                }),
+                Err(err) => pending.push(PendingSubPoll::Failed(SubPollItem {
+                    subscription_id: sub.id,
+                    url: sub.url,
+                    title: sub.title,
+                    new_entries: Vec::new(),
+                    skipped_existing: 0,
+                    grabbed: Vec::new(),
+                    error: Some(err.to_string()),
+                })),
+            }
+        }
+
+        let grab_results: HashMap<String, Result<String, String>> = if grab {
+            let unique_grabs = collect_unique_poll_grabs(&pending);
+            if unique_grabs.is_empty() {
+                HashMap::new()
+            } else {
+                let requests: Vec<GrabRequest<'_>> = unique_grabs
+                    .iter()
+                    .map(|(url, preset)| GrabRequest {
+                        url,
+                        preset: *preset,
+                        route,
+                        include_full_probe: false,
+                        ..GrabRequest::default()
+                    })
+                    .collect();
+                self.grab_requests(&requests, MAX_POLL_WORKERS)?
+                    .into_iter()
+                    .map(|(url, res)| {
+                        let mapped = res
+                            .map(|outcome| outcome.file_path.unwrap_or_else(|| url.clone()))
+                            .map_err(|err| err.to_string());
+                        (url, mapped)
+                    })
+                    .collect()
+            }
+        } else {
+            HashMap::new()
+        };
+
+        let mut items = Vec::with_capacity(pending.len());
+        for slot in pending {
+            let item = match slot {
+                PendingSubPoll::Failed(failed_item) => failed_item,
+                PendingSubPoll::Ready {
+                    sub,
+                    new_entries,
+                    skipped_existing,
+                } => match resolve_sub_poll_grabs(&new_entries, grab, &grab_results) {
+                    Ok(grabbed) => match self.store.mark_subscription_checked(sub.id, now_ms()) {
+                        Ok(()) => SubPollItem {
+                            subscription_id: sub.id,
+                            url: sub.url,
+                            title: sub.title,
+                            new_entries,
+                            skipped_existing,
+                            grabbed,
+                            error: None,
+                        },
+                        Err(err) => SubPollItem {
+                            subscription_id: sub.id,
+                            url: sub.url,
+                            title: sub.title,
+                            new_entries: Vec::new(),
+                            skipped_existing: 0,
+                            grabbed: Vec::new(),
+                            error: Some(err.to_string()),
+                        },
+                    },
+                    Err(err_msg) => SubPollItem {
                         subscription_id: sub.id,
                         url: sub.url,
                         title: sub.title,
                         new_entries: Vec::new(),
                         skipped_existing: 0,
                         grabbed: Vec::new(),
-                        error: Some(err.to_string()),
-                    });
-                }
-            }
+                        error: Some(err_msg),
+                    },
+                },
+            };
+            items.push(item);
         }
 
         notify_desktop(&self.paths);
@@ -1310,6 +1394,63 @@ impl SpoolOps {
             )));
         }
         Ok((None, path, None))
+    }
+}
+
+enum PendingSubPoll {
+    Ready {
+        sub: SubscriptionRecord,
+        new_entries: Vec<PlaylistEntry>,
+        skipped_existing: usize,
+    },
+    Failed(SubPollItem),
+}
+
+fn collect_unique_poll_grabs(pending: &[PendingSubPoll]) -> Vec<(String, Preset)> {
+    let mut unique_grabs = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for slot in pending {
+        let PendingSubPoll::Ready {
+            sub, new_entries, ..
+        } = slot
+        else {
+            continue;
+        };
+        for entry in new_entries {
+            seen.entry(entry.url.clone()).or_insert_with(|| {
+                let idx = unique_grabs.len();
+                unique_grabs.push((entry.url.clone(), sub.preset));
+                idx
+            });
+        }
+    }
+    unique_grabs
+}
+
+fn resolve_sub_poll_grabs(
+    new_entries: &[PlaylistEntry],
+    grab: bool,
+    grab_results: &HashMap<String, Result<String, String>>,
+) -> Result<Vec<String>, String> {
+    if !grab {
+        return Ok(Vec::new());
+    }
+    let mut grabbed = Vec::with_capacity(new_entries.len());
+    let mut errors = Vec::new();
+    for entry in new_entries {
+        match grab_results.get(&entry.url) {
+            Some(Ok(path)) => grabbed.push(path.clone()),
+            Some(Err(err)) => errors.push(err.clone()),
+            None => errors.push(format!(
+                "grab worker did not return a result for {}",
+                entry.url
+            )),
+        }
+    }
+    if errors.is_empty() {
+        Ok(grabbed)
+    } else {
+        Err(errors.join("; "))
     }
 }
 
@@ -1449,5 +1590,159 @@ mod tests {
         assert!(tiny_truncated);
         let parsed_tiny: Vec<TranscriptSegment> = serde_json::from_str(&tiny).unwrap();
         assert!(parsed_tiny.is_empty());
+    }
+
+    #[test]
+    fn truncate_chars_handles_multibyte_utf8() {
+        let sample = "Micheál 日本語 🎬 café";
+        let total = sample.chars().count();
+
+        let (full, truncated, reported_total) = truncate_chars(sample, None);
+        assert!(!truncated);
+        assert_eq!(reported_total, total);
+        assert_eq!(full, sample);
+
+        let (exact, truncated, _) = truncate_chars(sample, Some(total));
+        assert!(!truncated);
+        assert_eq!(exact, sample);
+
+        for limit in 0..total {
+            let (out, truncated, reported_total) = truncate_chars(sample, Some(limit));
+            assert!(truncated);
+            assert_eq!(reported_total, total);
+            assert_eq!(out.chars().count(), limit);
+            assert!(sample.starts_with(&out));
+        }
+    }
+
+    #[test]
+    fn truncate_json_segments_handles_multibyte_utf8() {
+        let segments = vec![
+            TranscriptSegment {
+                start_ms: 0,
+                end_ms: 1_500,
+                text: "Micheál na Gaeilge — naïve résumé".to_owned(),
+            },
+            TranscriptSegment {
+                start_ms: 1_500,
+                end_ms: 3_000,
+                text: "日本語テストの字幕データ".to_owned(),
+            },
+            TranscriptSegment {
+                start_ms: 3_000,
+                end_ms: 4_500,
+                text: "Cinema clips 🎬🍿🚀 ready".to_owned(),
+            },
+        ];
+
+        let (full, truncated, total) = truncate_json_segments(&segments, None);
+        assert!(!truncated);
+        assert_eq!(total, full.chars().count());
+        let parsed_full: Vec<TranscriptSegment> = serde_json::from_str(&full).unwrap();
+        assert_eq!(parsed_full, segments);
+
+        for limit in [0, 2, 10, 80, 140, 200, total.saturating_sub(1)] {
+            let (out, is_truncated, reported_total) =
+                truncate_json_segments(&segments, Some(limit));
+            assert!(is_truncated);
+            assert_eq!(reported_total, total);
+            let parsed: Vec<TranscriptSegment> = serde_json::from_str(&out).unwrap();
+            assert!(parsed.len() <= segments.len());
+            if limit >= 2 {
+                assert!(out.chars().count() <= limit);
+            }
+        }
+    }
+
+    #[test]
+    fn grab_request_defaults_and_include_full_probe_false() {
+        let default_req = GrabRequest::default();
+        assert!(default_req.include_full_probe);
+        assert_eq!(default_req.preset, Preset::Best);
+        assert_eq!(default_req.quality, None);
+        assert_eq!(default_req.output_format, None);
+        assert_eq!(default_req.clip, None);
+        assert_eq!(default_req.output_dir, None);
+        assert_eq!(default_req.route, None);
+        assert_eq!(default_req.cookies, BrowserCookies::None);
+
+        let fast_req = GrabRequest {
+            url: "https://example.com/video",
+            include_full_probe: false,
+            ..GrabRequest::default()
+        };
+        assert_eq!(fast_req.url, "https://example.com/video");
+        assert!(!fast_req.include_full_probe);
+        assert_eq!(fast_req.preset, Preset::Best);
+        assert_eq!(fast_req.quality, None);
+        assert_eq!(fast_req.output_format, None);
+        assert_eq!(fast_req.clip, None);
+        assert_eq!(fast_req.output_dir, None);
+        assert_eq!(fast_req.route, None);
+        assert_eq!(fast_req.cookies, BrowserCookies::None);
+    }
+
+    #[test]
+    fn poll_grab_dedup_and_result_mapping_preserve_order() {
+        let entry = |url: &str| PlaylistEntry {
+            id: url.to_owned(),
+            url: url.to_owned(),
+            title: url.to_owned(),
+        };
+        let sub = |url: &str, preset: Preset| SubscriptionRecord {
+            id: SubscriptionId::new(),
+            url: url.to_owned(),
+            title: None,
+            preset,
+            last_checked_ms: None,
+            created_at_ms: 0,
+        };
+        let e1 = entry("https://example.com/1");
+        let e_shared = entry("https://example.com/shared");
+        let e2 = entry("https://example.com/2");
+        let pending = vec![
+            PendingSubPoll::Ready {
+                sub: sub("https://example.com/sub-a", Preset::Audio),
+                new_entries: vec![e1.clone(), e_shared.clone()],
+                skipped_existing: 0,
+            },
+            PendingSubPoll::Ready {
+                sub: sub("https://example.com/sub-b", Preset::Video1080p),
+                new_entries: vec![e_shared.clone(), e2.clone()],
+                skipped_existing: 1,
+            },
+        ];
+
+        let unique = collect_unique_poll_grabs(&pending);
+        assert_eq!(
+            unique,
+            vec![
+                ("https://example.com/1".to_owned(), Preset::Audio),
+                ("https://example.com/shared".to_owned(), Preset::Audio),
+                ("https://example.com/2".to_owned(), Preset::Video1080p),
+            ]
+        );
+
+        let mut results = HashMap::new();
+        results.insert(
+            "https://example.com/1".to_owned(),
+            Ok("/lib/1.m4a".to_owned()),
+        );
+        results.insert(
+            "https://example.com/shared".to_owned(),
+            Ok("/lib/shared.m4a".to_owned()),
+        );
+        results.insert(
+            "https://example.com/2".to_owned(),
+            Err("network timeout".to_owned()),
+        );
+
+        let sub_a_grabbed = resolve_sub_poll_grabs(&[e1, e_shared.clone()], true, &results);
+        assert_eq!(
+            sub_a_grabbed,
+            Ok(vec!["/lib/1.m4a".to_owned(), "/lib/shared.m4a".to_owned()])
+        );
+        let sub_b_grabbed = resolve_sub_poll_grabs(&[e_shared, e2], true, &results);
+        assert_eq!(sub_b_grabbed, Err("network timeout".to_owned()));
     }
 }
