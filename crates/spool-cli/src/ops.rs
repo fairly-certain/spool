@@ -9,19 +9,24 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use spool_core::{
-    CoreError, clean_subtitles, parse_timestamp_seconds, sanitize_filename, validate_clip_range,
-    validate_media_url,
+    CoreError, clean_subtitles, parse_timestamp_seconds, parse_transcript_text, sanitize_filename,
+    validate_clip_range, validate_media_url,
 };
-use spool_engine::{EngineError, FrameExtractOptions, InlineMediaMeta, ToolDoctor};
+use spool_engine::{
+    AudioExtractFormat, EngineError, FrameExtractOptions, InlineMediaMeta, ToolDoctor,
+};
 use spool_protocol::{
-    BrowserCookies, ClipId, ClipRecord, JobId, JobRecord, JobState, MediaId, MediaProbe,
-    MediaRecord, OutputFormat, PlaylistEntry, Preset, SubscriptionId, SubscriptionRecord, ToolKind,
-    ToolStatus, TranscriptSegment, VideoQuality,
+    BrowserCookies, ClipId, ClipRecord, EventKind, JobId, JobRecord, JobState, MediaId, MediaProbe,
+    MediaRecord, OutputFormat, PlaylistEntry, Preset, SpoolEvent, SubscribeRequest, SubscriptionId,
+    SubscriptionRecord, ToolKind, ToolStatus, TranscriptRecord, TranscriptSegment, VideoQuality,
+    WaitOutcome,
 };
-use spool_store::{SpoolStore, StoreError};
+use spool_store::{EventFilter, SpoolStore, StoreError};
 use uuid::Uuid;
 
+use crate::events_ipc::{self, notify_desktop};
 use crate::paths::SpoolPaths;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -149,6 +154,20 @@ pub(crate) struct GrabOutcome {
 /// Per-URL outcome entry returned by [`SpoolOps::grab_batch`].
 pub(crate) type GrabBatchItem = (String, Result<GrabOutcome, OpsError>);
 
+/// Parameters for [`SpoolOps::transcript`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TranscriptRequest<'a> {
+    pub target: &'a str,
+    pub language: &'a str,
+    pub format: TranscriptFormat,
+    pub max_chars: Option<usize>,
+    pub range: Option<(&'a str, &'a str)>,
+    pub cookies: BrowserCookies,
+    pub refresh: bool,
+    pub from_audio: bool,
+    pub transcriber: Option<&'a str>,
+}
+
 /// Result returned by [`SpoolOps::transcript`].
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct TranscriptOutcome {
@@ -161,6 +180,31 @@ pub(crate) struct TranscriptOutcome {
     pub segments: Vec<TranscriptSegment>,
     pub truncated: bool,
     pub total_chars: usize,
+}
+
+/// Result returned by [`SpoolOps::extract_audio`].
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct AudioOutcome {
+    pub media_id: Option<MediaId>,
+    pub source_path: String,
+    pub output_path: String,
+    pub format: String,
+    pub mono_16k: bool,
+    pub size_bytes: u64,
+}
+
+/// Result returned by [`SpoolOps::trigger`].
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct TriggerOutcome {
+    pub seq: i64,
+    pub boot_epoch: u64,
+    pub event_id: String,
+    pub source: Option<String>,
+    pub job_id: Option<JobId>,
+    pub media_id: Option<MediaId>,
+    pub detail: Option<String>,
+    pub at_ms: i64,
+    pub listener_notified: bool,
 }
 
 /// Result returned by [`SpoolOps::frames`].
@@ -225,25 +269,6 @@ pub(crate) struct SubPollReport {
     pub polled: usize,
     pub items: Vec<SubPollItem>,
 }
-
-/// Best-effort Unix socket ping telling a running `Spool.app` to reload its store snapshot.
-#[cfg(unix)]
-pub(crate) fn notify_desktop(paths: &SpoolPaths) {
-    use std::io::Write;
-    use std::os::unix::net::UnixStream;
-
-    let sock_path = paths.data_dir.join("spool.sock");
-    let Ok(mut stream) = UnixStream::connect(&sock_path) else {
-        return;
-    };
-    // Best-effort wake: the desktop app may not be running or may close the socket
-    // before reading, so non-blocking mode and write errors are intentionally ignored.
-    drop(stream.set_nonblocking(true));
-    drop(stream.write_all(b"reload\n"));
-}
-
-#[cfg(not(unix))]
-pub(crate) fn notify_desktop(_paths: &SpoolPaths) {}
 
 fn find_suite_bin(name: &str) -> Result<PathBuf, OpsError> {
     if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
@@ -750,6 +775,9 @@ impl SpoolOps {
                     return Err(OpsError::Io(err));
                 }
             };
+            let codec = ffmpeg_path.and_then(|ffmpeg| {
+                spool_engine::probe_media_codec(ffmpeg, Path::new(path_str), None)
+            });
             let media_record = MediaRecord {
                 id: MediaId::new(),
                 url: url.as_str().to_owned(),
@@ -757,7 +785,7 @@ impl SpoolOps {
                 uploader: resolved_uploader.map(str::to_owned),
                 duration_seconds: resolved_duration,
                 file_path: path_str.clone(),
-                codec: None,
+                codec,
                 size_bytes: meta.len(),
                 thumbnail_path,
                 created_at_ms: now_ms(),
@@ -785,18 +813,14 @@ impl SpoolOps {
         })
     }
 
-    /// Loads a cached transcript by [`MediaId`] or fetches and cleans subtitles from a URL.
+    /// Loads a cached transcript by [`MediaId`], fetches missing subtitles (with optional
+    /// external transcriber fallback), transcribes directly from audio, or fetches from a URL.
     pub(crate) fn transcript(
         &self,
-        target: &str,
-        language: &str,
-        format: TranscriptFormat,
-        max_chars: Option<usize>,
-        range: Option<(&str, &str)>,
-        cookies: BrowserCookies,
+        req: TranscriptRequest<'_>,
     ) -> Result<TranscriptOutcome, OpsError> {
-        let trimmed = target.trim();
-        let range_ms = match range {
+        let trimmed = req.target.trim();
+        let range_ms = match req.range {
             Some((from_raw, to_raw)) => {
                 let start_s = parse_timestamp_seconds(from_raw)?;
                 let end_s = parse_timestamp_seconds(to_raw)?;
@@ -807,17 +831,131 @@ impl SpoolOps {
         };
 
         self.audit("transcript", trimmed);
+        let transcriber_spec = resolve_configured_transcriber(req.transcriber);
 
         let (media_id, resolved_lang, all_segments) = if let Ok(uuid) = Uuid::parse_str(trimmed) {
             let id = MediaId(uuid);
-            let record = match self.store.get_transcript(id, Some(language))? {
-                Some(found) => found,
-                None => self
-                    .store
-                    .get_transcript(id, None)?
-                    .ok_or_else(|| OpsError::NotFound(format!("no cached transcript for {id}")))?,
-            };
-            (Some(id), record.language, record.segments)
+            if !req.refresh && !req.from_audio {
+                let cached = match self.store.get_transcript(id, Some(req.language))? {
+                    Some(found) => Some(found),
+                    None => self.store.get_transcript(id, None)?,
+                };
+                if let Some(record) = cached {
+                    return Ok(build_transcript_outcome(
+                        trimmed,
+                        Some(id),
+                        record.language,
+                        req.format,
+                        record.segments,
+                        range_ms,
+                        req.max_chars,
+                    ));
+                }
+            }
+
+            let media = self
+                .store
+                .get_media(id)?
+                .ok_or_else(|| OpsError::NotFound(format!("media item not found: {id}")))?;
+
+            if req.from_audio {
+                let spec = transcriber_spec.as_deref().ok_or_else(|| {
+                    OpsError::InvalidArgument(
+                        "no transcriber configured; pass --transcriber <SPEC> or set SPOOL_TRANSCRIBER_CMD"
+                            .to_owned(),
+                    )
+                })?;
+                let record = self.transcribe_media_audio(&media, req.language, spec)?;
+                (Some(id), record.language, record.segments)
+            } else {
+                let url = validate_media_url(&media.url)?;
+                let yt_dlp = self.require_tool(ToolKind::YtDlp)?;
+                let js_runtime = self.resolve_js_runtime();
+                let temp_dir = tempfile::tempdir()?;
+                match spool_engine::fetch_subtitles_with_cookies(
+                    &yt_dlp,
+                    &url,
+                    req.language,
+                    temp_dir.path(),
+                    js_runtime,
+                    req.cookies,
+                    None,
+                ) {
+                    Ok(fetched) => {
+                        let (segments, plain_text) = clean_subtitles(&fetched.raw);
+                        if segments.is_empty() || plain_text.trim().is_empty() {
+                            return self
+                                .handle_missing_transcript(
+                                    &media,
+                                    req.language,
+                                    transcriber_spec.as_deref(),
+                                    OpsError::NotFound(format!(
+                                        "empty subtitles returned for {id}"
+                                    )),
+                                )
+                                .map(|(mid, lang, segs)| {
+                                    build_transcript_outcome(
+                                        trimmed,
+                                        mid,
+                                        lang,
+                                        req.format,
+                                        segs,
+                                        range_ms,
+                                        req.max_chars,
+                                    )
+                                });
+                        }
+                        let record = TranscriptRecord {
+                            media_id: id,
+                            language: fetched.language,
+                            plain_text,
+                            segments,
+                            created_at_ms: now_ms(),
+                        };
+                        self.store.upsert_transcript(&record)?;
+                        notify_desktop(&self.paths);
+                        (Some(id), record.language, record.segments)
+                    }
+                    Err(err) => {
+                        let ops_err = OpsError::Engine(err);
+                        return self
+                            .handle_missing_transcript(
+                                &media,
+                                req.language,
+                                transcriber_spec.as_deref(),
+                                ops_err,
+                            )
+                            .map(|(mid, lang, segs)| {
+                                build_transcript_outcome(
+                                    trimmed,
+                                    mid,
+                                    lang,
+                                    req.format,
+                                    segs,
+                                    range_ms,
+                                    req.max_chars,
+                                )
+                            });
+                    }
+                }
+            }
+        } else if req.from_audio {
+            let input_path = Path::new(trimmed);
+            if !input_path.is_file() {
+                return Err(OpsError::InvalidArgument(
+                    "--from-audio requires a library media_id UUID or existing local file path"
+                        .to_owned(),
+                ));
+            }
+            let spec = transcriber_spec.as_deref().ok_or_else(|| {
+                OpsError::InvalidArgument(
+                    "--from-audio requires --transcriber <spec> or SPOOL_TRANSCRIBER_CMD"
+                        .to_owned(),
+                )
+            })?;
+            let (_plain_text, segments) =
+                self.transcribe_audio_file(input_path, req.language, spec)?;
+            (None, req.language.trim().to_owned(), segments)
         } else {
             let url = validate_media_url(trimmed)?;
             let yt_dlp = self.require_tool(ToolKind::YtDlp)?;
@@ -826,43 +964,317 @@ impl SpoolOps {
             let fetched = spool_engine::fetch_subtitles_with_cookies(
                 &yt_dlp,
                 &url,
-                language,
+                req.language,
                 temp_dir.path(),
                 js_runtime,
-                cookies,
+                req.cookies,
                 None,
             )?;
             let (segments, _plain) = clean_subtitles(&fetched.raw);
             (None, fetched.language, segments)
         };
 
-        let segments: Vec<TranscriptSegment> = match range_ms {
-            Some((start_ms, end_ms)) => all_segments
-                .into_iter()
-                .filter(|seg| seg.end_ms > start_ms && seg.start_ms < end_ms)
-                .collect(),
-            None => all_segments,
-        };
-
-        let plain_text = segments
-            .iter()
-            .map(|seg| seg.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        let (formatted, truncated, total_chars) =
-            format_transcript_output(format, &plain_text, &segments, max_chars);
-
-        Ok(TranscriptOutcome {
-            source: trimmed.to_owned(),
+        Ok(build_transcript_outcome(
+            trimmed,
             media_id,
-            language: resolved_lang,
-            format,
+            resolved_lang,
+            req.format,
+            all_segments,
+            range_ms,
+            req.max_chars,
+        ))
+    }
+
+    fn handle_missing_transcript(
+        &self,
+        media: &MediaRecord,
+        language: &str,
+        transcriber_spec: Option<&str>,
+        err: OpsError,
+    ) -> Result<(Option<MediaId>, String, Vec<TranscriptSegment>), OpsError> {
+        if let Some(spec) = transcriber_spec
+            && Path::new(&media.file_path).is_file()
+        {
+            let record = self.transcribe_media_audio(media, language, spec)?;
+            return Ok((Some(media.id), record.language, record.segments));
+        }
+
+        let detail = json!({
+            "file_path": media.file_path,
+            "url": media.url,
+            "language": language,
+            "reason": err.to_string(),
+        })
+        .to_string();
+        if let Err(event_err) = self.store.record_event(
+            EventKind::TranscriptMissing,
+            None,
+            Some(media.id),
+            None,
+            Some("transcript"),
+            self.agent.as_deref(),
+            Some(&detail),
+            now_ms(),
+        ) {
+            eprintln!("spool: failed to record transcript_missing event: {event_err}");
+        }
+        notify_desktop(&self.paths);
+        Err(err)
+    }
+
+    fn transcribe_audio_file(
+        &self,
+        input_path: &Path,
+        language: &str,
+        transcriber_spec: &str,
+    ) -> Result<(String, Vec<TranscriptSegment>), OpsError> {
+        if !input_path.is_file() {
+            return Err(OpsError::NotFound(format!(
+                "media file missing on disk: {}",
+                input_path.display()
+            )));
+        }
+
+        let raw = if transcriber_spec.trim() == "hex" {
+            spool_engine::run_external_transcriber(
+                transcriber_spec,
+                input_path,
+                Some(language),
+                FFMPEG_TIMEOUT,
+                None,
+            )?
+        } else {
+            let ffmpeg = self.require_tool(ToolKind::Ffmpeg)?;
+            let dir = tempfile::tempdir()?;
+            let wav_path = dir.path().join("audio-16k.wav");
+            drop(spool_engine::extract_audio(
+                &ffmpeg,
+                input_path,
+                &wav_path,
+                AudioExtractFormat::Wav,
+                true,
+                FFMPEG_TIMEOUT,
+                None,
+            )?);
+            spool_engine::run_external_transcriber(
+                transcriber_spec,
+                &wav_path,
+                Some(language),
+                FFMPEG_TIMEOUT,
+                None,
+            )?
+        };
+        let (plain_text, segments) = parse_transcript_payload(&raw);
+        if plain_text.trim().is_empty() || segments.is_empty() {
+            return Err(OpsError::InvalidArgument(
+                "external transcriber produced an empty transcript".to_owned(),
+            ));
+        }
+        Ok((plain_text, segments))
+    }
+
+    fn transcribe_media_audio(
+        &self,
+        media: &MediaRecord,
+        language: &str,
+        transcriber_spec: &str,
+    ) -> Result<TranscriptRecord, OpsError> {
+        let input_path = Path::new(&media.file_path);
+        let (plain_text, segments) =
+            self.transcribe_audio_file(input_path, language, transcriber_spec)?;
+
+        let record = TranscriptRecord {
+            media_id: media.id,
+            language: language.trim().to_owned(),
             plain_text,
-            formatted,
             segments,
-            truncated,
-            total_chars,
+            created_at_ms: now_ms(),
+        };
+        self.store.upsert_transcript(&record)?;
+        notify_desktop(&self.paths);
+        Ok(record)
+    }
+
+    /// Ingests an externally produced transcript (JSON, VTT, SRT, or plain text) into SQLite.
+    pub(crate) fn transcript_ingest(
+        &self,
+        media_id: MediaId,
+        raw_input: &str,
+        language: &str,
+        source: Option<&str>,
+        format: TranscriptFormat,
+        max_chars: Option<usize>,
+    ) -> Result<TranscriptOutcome, OpsError> {
+        let lang = language.trim();
+        if lang.is_empty() {
+            return Err(OpsError::InvalidArgument(
+                "language must not be empty".to_owned(),
+            ));
+        }
+        if self.store.get_media(media_id)?.is_none() {
+            return Err(OpsError::NotFound(format!(
+                "media item not found: {media_id}"
+            )));
+        }
+
+        let (plain_text, segments) = parse_transcript_payload(raw_input);
+        if plain_text.trim().is_empty() || segments.is_empty() {
+            return Err(OpsError::InvalidArgument(
+                "transcript content is empty".to_owned(),
+            ));
+        }
+
+        let src_clean = source.map(str::trim).filter(|s| !s.is_empty());
+        let record = TranscriptRecord {
+            media_id,
+            language: lang.to_owned(),
+            plain_text,
+            segments,
+            created_at_ms: now_ms(),
+        };
+        self.store.upsert_transcript(&record)?;
+
+        if let Some(src) = src_clean {
+            let actor = self.agent.as_deref().unwrap_or(src);
+            if let Err(err) = self.store.record_agent_audit(
+                actor,
+                "transcript.ingest",
+                &format!("{media_id} source={src}"),
+                now_ms(),
+            ) {
+                eprintln!("spool: failed to record ingest audit: {err}");
+            }
+        } else {
+            self.audit("transcript.ingest", &media_id.to_string());
+        }
+
+        notify_desktop(&self.paths);
+
+        let label = src_clean.map_or_else(|| media_id.to_string(), str::to_owned);
+        Ok(build_transcript_outcome(
+            &label,
+            Some(media_id),
+            record.language,
+            format,
+            record.segments,
+            None,
+            max_chars,
+        ))
+    }
+
+    /// Extracts an audio track from a library item or local media file.
+    pub(crate) fn extract_audio(
+        &self,
+        target: &str,
+        format: AudioExtractFormat,
+        mono_16k: bool,
+        output: Option<&Path>,
+    ) -> Result<AudioOutcome, OpsError> {
+        let (media_id, input_path, _duration) = self.resolve_media_target(target)?;
+        self.audit("audio", target.trim());
+
+        let ffmpeg = self.require_tool(ToolKind::Ffmpeg)?;
+        let output_path = output.map_or_else(
+            || default_audio_output_path(&input_path, format, mono_16k),
+            Path::to_path_buf,
+        );
+        drop(spool_engine::extract_audio(
+            &ffmpeg,
+            &input_path,
+            &output_path,
+            format,
+            mono_16k,
+            FFMPEG_TIMEOUT,
+            None,
+        )?);
+        let size_bytes = fs::metadata(&output_path)?.len();
+
+        Ok(AudioOutcome {
+            media_id,
+            source_path: input_path.display().to_string(),
+            output_path: output_path.display().to_string(),
+            format: format.as_str().to_owned(),
+            mono_16k,
+            size_bytes,
+        })
+    }
+
+    /// Lists durable events either newest-first (`after_seq == None`) or ascending (`after_seq == Some(n)`).
+    pub(crate) fn events_list(
+        &self,
+        after_seq: Option<i64>,
+        filter: &EventFilter,
+        limit: usize,
+    ) -> Result<Vec<SpoolEvent>, OpsError> {
+        let events = match after_seq {
+            Some(seq) => self.store.events_after(seq, filter, limit)?,
+            None => self.store.recent_events(filter, limit)?,
+        };
+        Ok(events)
+    }
+
+    /// Clears all rows in the durable events table and advances `purged_before_seq`.
+    pub(crate) fn events_clear(&self) -> Result<usize, OpsError> {
+        self.audit("events.clear", "all");
+        let cleared = self.store.clear_events()?;
+        notify_desktop(&self.paths);
+        Ok(cleared)
+    }
+
+    /// Waits for a single durable event matching `req` using durable catch-up, push socket, and polling.
+    pub(crate) fn wait_for_event(
+        &self,
+        req: &SubscribeRequest,
+        timeout: Duration,
+    ) -> Result<WaitOutcome, OpsError> {
+        let sock_path = events_ipc::socket_path(&self.paths);
+        Ok(events_ipc::wait_for_event(
+            &self.store,
+            &sock_path,
+            req,
+            timeout,
+            None,
+        )?)
+    }
+
+    /// Appends a neutral external `trigger` event and wakes any listening desktop socket.
+    pub(crate) fn trigger(
+        &self,
+        source: &str,
+        job_id: Option<JobId>,
+        media_id: Option<MediaId>,
+        detail: Option<&str>,
+    ) -> Result<TriggerOutcome, OpsError> {
+        let src = source.trim();
+        if src.is_empty() {
+            return Err(OpsError::InvalidArgument(
+                "source must not be empty".to_owned(),
+            ));
+        }
+        let detail_clean = detail.map(str::trim).filter(|s| !s.is_empty());
+        let event = self.store.record_event(
+            EventKind::Trigger,
+            job_id,
+            media_id,
+            None,
+            Some(src),
+            self.agent.as_deref(),
+            detail_clean,
+            now_ms(),
+        )?;
+        let boot_epoch = self.store.event_boot_epoch()?;
+        let listener_notified = events_ipc::notify_desktop_status(&self.paths);
+
+        Ok(TriggerOutcome {
+            seq: event.seq,
+            boot_epoch,
+            event_id: event.event_id,
+            source: event.source,
+            job_id: event.job_id,
+            media_id: event.media_id,
+            detail: event.detail,
+            at_ms: event.at_ms,
+            listener_notified,
         })
     }
 
@@ -1293,15 +1705,38 @@ impl SpoolOps {
                     skipped_existing,
                 } => match resolve_sub_poll_grabs(&new_entries, grab, &grab_results) {
                     Ok(grabbed) => match self.store.mark_subscription_checked(sub.id, now_ms()) {
-                        Ok(()) => SubPollItem {
-                            subscription_id: sub.id,
-                            url: sub.url,
-                            title: sub.title,
-                            new_entries,
-                            skipped_existing,
-                            grabbed,
-                            error: None,
-                        },
+                        Ok(()) => {
+                            if !new_entries.is_empty() {
+                                let detail = json!({
+                                    "subscription_id": sub.id,
+                                    "url": sub.url,
+                                    "count": new_entries.len(),
+                                    "entries": new_entries.iter().map(|e| e.url.as_str()).collect::<Vec<_>>(),
+                                })
+                                .to_string();
+                                if let Err(err) = self.store.record_event(
+                                    EventKind::SubFound,
+                                    None,
+                                    None,
+                                    None,
+                                    Some("subs"),
+                                    self.agent.as_deref(),
+                                    Some(&detail),
+                                    now_ms(),
+                                ) {
+                                    eprintln!("spool: failed to record sub_found event: {err}");
+                                }
+                            }
+                            SubPollItem {
+                                subscription_id: sub.id,
+                                url: sub.url,
+                                title: sub.title,
+                                new_entries,
+                                skipped_existing,
+                                grabbed,
+                                error: None,
+                            }
+                        }
                         Err(err) => SubPollItem {
                             subscription_id: sub.id,
                             url: sub.url,
@@ -1452,6 +1887,172 @@ fn resolve_sub_poll_grabs(
     } else {
         Err(errors.join("; "))
     }
+}
+
+fn resolve_configured_transcriber(explicit: Option<&str>) -> Option<String> {
+    explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            env::var("SPOOL_TRANSCRIBER_CMD")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn build_transcript_outcome(
+    source: &str,
+    media_id: Option<MediaId>,
+    language: String,
+    format: TranscriptFormat,
+    all_segments: Vec<TranscriptSegment>,
+    range_ms: Option<(u64, u64)>,
+    max_chars: Option<usize>,
+) -> TranscriptOutcome {
+    let segments: Vec<TranscriptSegment> = match range_ms {
+        Some((start_ms, end_ms)) => all_segments
+            .into_iter()
+            .filter(|seg| seg.end_ms > start_ms && seg.start_ms < end_ms)
+            .collect(),
+        None => all_segments,
+    };
+
+    let plain_text = segments
+        .iter()
+        .map(|seg| seg.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let (formatted, truncated, total_chars) =
+        format_transcript_output(format, &plain_text, &segments, max_chars);
+
+    TranscriptOutcome {
+        source: source.to_owned(),
+        media_id,
+        language,
+        format,
+        plain_text,
+        formatted,
+        segments,
+        truncated,
+        total_chars,
+    }
+}
+
+fn default_audio_output_path(input: &Path, format: AudioExtractFormat, mono_16k: bool) -> PathBuf {
+    let stem = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("media");
+    let suffix = if mono_16k { "-16k" } else { "-audio" };
+    let filename = format!("{stem}{suffix}.{}", format.extension());
+    match input.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(filename),
+        _ => PathBuf::from(filename),
+    }
+}
+
+fn seconds_value_to_ms(val: &Value) -> Option<u64> {
+    if let Some(secs) = val.as_u64() {
+        return Some(secs.saturating_mul(1_000));
+    }
+    let secs = val.as_f64()?;
+    if !secs.is_finite() || secs < 0.0 {
+        return None;
+    }
+    Some((secs * 1_000.0).round() as u64)
+}
+
+fn parse_segment_array(items: &[Value]) -> Vec<TranscriptSegment> {
+    let mut segments = Vec::with_capacity(items.len());
+    for item in items {
+        if let Ok(seg) = serde_json::from_value::<TranscriptSegment>(item.clone()) {
+            let trimmed = seg.text.trim();
+            if !trimmed.is_empty() {
+                segments.push(TranscriptSegment {
+                    start_ms: seg.start_ms,
+                    end_ms: seg.end_ms.max(seg.start_ms),
+                    text: trimmed.to_owned(),
+                });
+            }
+            continue;
+        }
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(text) = obj
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let start_ms = obj
+            .get("start_ms")
+            .and_then(Value::as_u64)
+            .or_else(|| obj.get("start").and_then(seconds_value_to_ms))
+            .unwrap_or(0);
+        let end_ms = obj
+            .get("end_ms")
+            .and_then(Value::as_u64)
+            .or_else(|| obj.get("end").and_then(seconds_value_to_ms))
+            .unwrap_or(start_ms)
+            .max(start_ms);
+        segments.push(TranscriptSegment {
+            start_ms,
+            end_ms,
+            text: text.to_owned(),
+        });
+    }
+    segments
+}
+
+fn join_segments_text(segments: &[TranscriptSegment]) -> String {
+    segments
+        .iter()
+        .map(|s| s.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Parses an external transcript payload in JSON (`{"text": ...}`, `{"segments": [...]}`, or
+/// `[TranscriptSegment]`), `WebVTT`, SRT, or plain text format.
+pub(crate) fn parse_transcript_payload(raw: &str) -> (String, Vec<TranscriptSegment>) {
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return (String::new(), Vec::new());
+    }
+
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(value) = serde_json::from_str::<Value>(trimmed)
+    {
+        return match value {
+            Value::Array(items) => {
+                let segments = parse_segment_array(&items);
+                (join_segments_text(&segments), segments)
+            }
+            Value::Object(map) => {
+                if let Some(items) = map.get("segments").and_then(Value::as_array) {
+                    let segments = parse_segment_array(items);
+                    if !segments.is_empty() {
+                        return (join_segments_text(&segments), segments);
+                    }
+                }
+                if let Some(text) = map.get("text").and_then(Value::as_str) {
+                    return parse_transcript_text(text);
+                }
+                (String::new(), Vec::new())
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+                (String::new(), Vec::new())
+            }
+        };
+    }
+
+    parse_transcript_text(raw)
 }
 
 /// Parses a `START-END` range specification (e.g. `01:00-02:30`).
@@ -1744,5 +2345,321 @@ mod tests {
         );
         let sub_b_grabbed = resolve_sub_poll_grabs(&[e_shared, e2], true, &results);
         assert_eq!(sub_b_grabbed, Err("network timeout".to_owned()));
+    }
+
+    fn make_file_ops(dir: &Path) -> SpoolOps {
+        let paths = SpoolPaths::resolve(Some(&dir.join("data")), Some(&dir.join("lib")));
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        let store = SpoolStore::open(&paths.db_path).unwrap();
+        let doctor =
+            ToolDoctor::with_search_dirs(vec![ToolKind::YtDlp, ToolKind::Ffmpeg], Vec::new());
+        SpoolOps::new(store, doctor, paths, Some("wave2a-test".to_owned()))
+    }
+
+    fn insert_sample_media(ops: &SpoolOps, title: &str) -> MediaId {
+        let media_id = MediaId::new();
+        ops.store
+            .insert_media(&MediaRecord {
+                id: media_id,
+                url: format!("https://example.com/watch?v={media_id}"),
+                title: title.to_owned(),
+                uploader: None,
+                duration_seconds: Some(120),
+                file_path: "/tmp/sample.mp4".to_owned(),
+                codec: Some("h264".to_owned()),
+                size_bytes: 2048,
+                thumbnail_path: None,
+                created_at_ms: 1_700_000_000_000,
+            })
+            .unwrap();
+        media_id
+    }
+
+    #[test]
+    fn parse_transcript_payload_supports_all_formats_and_rejects_empty() {
+        // Hex JSON {"text": "..."}
+        let (hex_plain, hex_segs) =
+            parse_transcript_payload(r#"{"text":"Hello from Hex transcriber."}"#);
+        assert_eq!(hex_plain, "Hello from Hex transcriber.");
+        assert_eq!(hex_segs.len(), 1);
+        assert_eq!(hex_segs[0].start_ms, 0);
+
+        // Whisper JSON {"segments": [{start, end, text}]}
+        let (whisper_plain, whisper_segs) = parse_transcript_payload(
+            r#"{"text":"ignored","segments":[{"start":1.25,"end":3.5,"text":"First line"},{"start":3.5,"end":6,"text":"Second line"}]}"#,
+        );
+        assert_eq!(whisper_plain, "First line\nSecond line");
+        assert_eq!(whisper_segs.len(), 2);
+        assert_eq!(whisper_segs[0].start_ms, 1_250);
+        assert_eq!(whisper_segs[0].end_ms, 3_500);
+        assert_eq!(whisper_segs[1].start_ms, 3_500);
+        assert_eq!(whisper_segs[1].end_ms, 6_000);
+
+        // Vec<TranscriptSegment>
+        let (arr_plain, arr_segs) = parse_transcript_payload(
+            r#"[{"start_ms":100,"end_ms":900,"text":"Segment one"},{"start_ms":1000,"end_ms":2000,"text":"Segment two"}]"#,
+        );
+        assert_eq!(arr_plain, "Segment one\nSegment two");
+        assert_eq!(arr_segs.len(), 2);
+        assert_eq!(arr_segs[0].start_ms, 100);
+
+        // WebVTT
+        let (vtt_plain, vtt_segs) =
+            parse_transcript_payload("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nVTT caption line\n");
+        assert_eq!(vtt_plain, "VTT caption line");
+        assert_eq!(vtt_segs.len(), 1);
+
+        // SRT
+        let (srt_plain, srt_segs) =
+            parse_transcript_payload("1\n00:00:01,000 --> 00:00:03,000\nSRT caption line\n");
+        assert_eq!(srt_plain, "SRT caption line");
+        assert_eq!(srt_segs.len(), 1);
+
+        // Plain text
+        let (txt_plain, txt_segs) = parse_transcript_payload("Line one\n\nLine two\n");
+        assert_eq!(txt_plain, "Line one\nLine two");
+        assert_eq!(txt_segs.len(), 1);
+
+        // Empty payloads rejected
+        for empty in [
+            "",
+            "   \n\t ",
+            "{}",
+            "[]",
+            r#"{"text":"   "}"#,
+            r#"{"segments":[]}"#,
+        ] {
+            let (plain, segs) = parse_transcript_payload(empty);
+            assert!(plain.is_empty(), "expected empty plain for {empty:?}");
+            assert!(segs.is_empty(), "expected empty segs for {empty:?}");
+        }
+    }
+
+    #[test]
+    fn transcript_ingest_persists_fts_and_emits_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let ops = make_file_ops(dir.path());
+        let media_id = insert_sample_media(&ops, "Ingest Test Video");
+
+        let err = ops
+            .transcript_ingest(
+                media_id,
+                "   ",
+                "en",
+                Some("hex"),
+                TranscriptFormat::Text,
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(err, OpsError::InvalidArgument(_)));
+
+        let missing_err = ops
+            .transcript_ingest(
+                MediaId::new(),
+                "hello",
+                "en",
+                Some("hex"),
+                TranscriptFormat::Text,
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(missing_err, OpsError::NotFound(_)));
+
+        let outcome = ops
+            .transcript_ingest(
+                media_id,
+                r#"{"text":"Spool ingests whisper transcripts cleanly."}"#,
+                "en",
+                Some("hex"),
+                TranscriptFormat::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome.media_id, Some(media_id));
+        assert_eq!(outcome.source, "hex");
+        assert_eq!(
+            outcome.plain_text,
+            "Spool ingests whisper transcripts cleanly."
+        );
+
+        let hits = ops.library_search("whisper", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].media_id, media_id);
+
+        let events = ops
+            .events_list(
+                None,
+                &EventFilter {
+                    kind: Some(EventKind::TranscriptSaved),
+                    media_id: Some(media_id),
+                    ..EventFilter::default()
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, EventKind::TranscriptSaved);
+    }
+
+    #[test]
+    fn trigger_events_list_clear_and_wait_outcomes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ops = make_file_ops(dir.path());
+        let initial_epoch = ops.store.event_boot_epoch().unwrap();
+
+        let trig1 = ops
+            .trigger("hook-a", None, None, Some("first payload"))
+            .unwrap();
+        assert!(!trig1.listener_notified);
+        assert_eq!(trig1.boot_epoch, initial_epoch);
+
+        let trig2 = ops
+            .trigger("hook-b", None, None, Some("second payload"))
+            .unwrap();
+        assert!(trig2.seq > trig1.seq);
+
+        // Recent order is newest-first
+        let recent = ops.events_list(None, &EventFilter::default(), 10).unwrap();
+        assert_eq!(recent[0].seq, trig2.seq);
+        assert_eq!(recent[1].seq, trig1.seq);
+
+        // after_seq order is ascending
+        let after = ops
+            .events_list(Some(trig1.seq), &EventFilter::default(), 10)
+            .unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].seq, trig2.seq);
+
+        // Wait durable catch-up
+        let caught = ops
+            .wait_for_event(
+                &SubscribeRequest {
+                    after_seq: Some(trig1.seq),
+                    kind: Some(EventKind::Trigger),
+                    ..SubscribeRequest::default()
+                },
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert!(!caught.timed_out);
+        assert!(!caught.lagged);
+        assert_eq!(caught.transport, spool_protocol::WaitTransport::Durable);
+        assert_eq!(caught.event.unwrap().seq, trig2.seq);
+
+        // Wait timeout returns timed_out: true without error
+        let timed_out = ops
+            .wait_for_event(
+                &SubscribeRequest {
+                    after_seq: Some(trig2.seq),
+                    kind: Some(EventKind::Trigger),
+                    ..SubscribeRequest::default()
+                },
+                Duration::from_millis(120),
+            )
+            .unwrap();
+        assert!(timed_out.timed_out);
+        assert!(!timed_out.lagged);
+        assert!(timed_out.event.is_none());
+
+        // Wait boot_epoch mismatch returns lagged: true
+        let bad_epoch = ops
+            .wait_for_event(
+                &SubscribeRequest {
+                    after_seq: Some(trig2.seq),
+                    boot_epoch: Some(initial_epoch.saturating_add(99)),
+                    ..SubscribeRequest::default()
+                },
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert!(bad_epoch.lagged);
+        assert!(!bad_epoch.timed_out);
+
+        // Clear events advances purged_before_seq -> older cursor reports lagged
+        let cleared = ops.events_clear().unwrap();
+        assert!(cleared >= 2);
+        let lagged = ops
+            .wait_for_event(
+                &SubscribeRequest {
+                    after_seq: Some(trig1.seq),
+                    ..SubscribeRequest::default()
+                },
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert!(lagged.lagged);
+        assert!(lagged.earliest_seq.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_receives_push_frame_from_spool_sock() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ops = make_file_ops(dir.path());
+        let sock_path = events_ipc::socket_path(&ops.paths);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let boot_epoch = ops.store.event_boot_epoch().unwrap();
+        let start_seq = ops.store.latest_event_seq().unwrap();
+
+        let pushed_event = SpoolEvent {
+            seq: start_seq + 1,
+            event_id: "evt-push-1".to_owned(),
+            at_ms: now_ms(),
+            kind: EventKind::Trigger,
+            job_id: None,
+            media_id: None,
+            clip_id: None,
+            source: Some("push-test".to_owned()),
+            actor_name: None,
+            detail: Some("hello".to_owned()),
+        };
+        let pushed_clone = pushed_event.clone();
+
+        let outcome = std::thread::scope(|scope| {
+            let server = scope.spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let parsed: Value = serde_json::from_str(&line).unwrap();
+                assert!(parsed.get("subscribe").is_some());
+
+                let ready = serde_json::to_string(&spool_protocol::PushFrame::Ready {
+                    current_seq: start_seq,
+                    boot_epoch,
+                })
+                .unwrap();
+                writeln!(stream, ">{ready}").unwrap();
+
+                let item = serde_json::to_string(&spool_protocol::PushFrame::Item {
+                    event: pushed_clone,
+                })
+                .unwrap();
+                writeln!(stream, ">{item}").unwrap();
+                stream.flush().unwrap();
+            });
+
+            let res = ops
+                .wait_for_event(
+                    &SubscribeRequest {
+                        after_seq: Some(start_seq),
+                        kind: Some(EventKind::Trigger),
+                        source: Some("push-test".to_owned()),
+                        ..SubscribeRequest::default()
+                    },
+                    Duration::from_secs(2),
+                )
+                .unwrap();
+            server.join().unwrap();
+            res
+        });
+
+        assert!(!outcome.timed_out);
+        assert!(!outcome.lagged);
+        assert_eq!(outcome.transport, spool_protocol::WaitTransport::Push);
+        assert_eq!(outcome.event, Some(pushed_event));
     }
 }

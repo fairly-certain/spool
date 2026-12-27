@@ -9,6 +9,11 @@
     clippy::redundant_pub_crate,
     reason = "workspace enables unreachable_pub on private binary modules"
 )]
+mod events_ipc;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "workspace enables unreachable_pub on private binary modules"
+)]
 mod mcp;
 #[expect(
     clippy::redundant_pub_crate,
@@ -22,20 +27,27 @@ mod ops;
 mod paths;
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use spool_engine::ToolDoctor;
+use spool_engine::{AudioExtractFormat, ToolDoctor};
 use spool_protocol::{
-    BrowserCookies, JobId, JobState, MediaId, OutputFormat, Preset, SubscriptionId, VideoQuality,
+    BrowserCookies, JobId, JobState, MediaId, OutputFormat, Preset, SpoolEvent, SubscribeRequest,
+    SubscriptionId, VideoQuality,
 };
-use spool_store::SpoolStore;
+use spool_store::{EventFilter, SpoolStore};
 use uuid::Uuid;
 
-use crate::ops::{GrabRequest, OpsError, SpoolOps, TranscriptFormat, parse_range};
+use crate::events_ipc::{DEFAULT_WAIT_SECS, FollowError, MAX_WAIT_SECS};
+use crate::ops::{
+    GrabRequest, OpsError, SpoolOps, TranscriptFormat, TranscriptRequest, parse_range,
+};
 use crate::paths::SpoolPaths;
+
+const MAX_STDIN_INGEST_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -113,7 +125,7 @@ enum Command {
         #[arg(long)]
         offload: Option<String>,
     },
-    /// Fetch or display a cleaned transcript.
+    /// Fetch, display, transcribe, or ingest a cleaned transcript.
     Transcript {
         /// `MediaId` UUID or HTTP(S) URL.
         target: String,
@@ -130,9 +142,110 @@ enum Command {
         /// Optional browser to read cookies from for authenticated media.
         #[arg(long, value_enum, default_value_t = BrowserCookiesArg::None)]
         cookies_from_browser: BrowserCookiesArg,
+        /// Bypass cached transcript and re-fetch subtitles or re-transcribe.
+        #[arg(long)]
+        refresh: bool,
+        /// Transcribe local media audio directly using an external transcriber.
+        #[arg(long)]
+        from_audio: bool,
+        /// External transcriber spec (`hex`, `whisperkit`, or custom command). Falls back to `SPOOL_TRANSCRIBER_CMD`.
+        #[arg(long)]
+        transcriber: Option<String>,
+        /// Ingest an external transcript from a file path, or `-` to read from stdin.
+        #[arg(long)]
+        ingest: Option<String>,
+        /// Optional producer label recorded when using `--ingest` (e.g. `hex`, `whisper`).
+        #[arg(long)]
+        source: Option<String>,
         /// Send the cleaned transcript text to Shelf.
         #[arg(long)]
         to_shelf: bool,
+    },
+    /// Extract an audio track from a library item or local media file.
+    Audio {
+        /// `MediaId` UUID or local media file path.
+        target: String,
+        /// Target audio format (wav, m4a, mp3, flac).
+        #[arg(long, value_enum, default_value_t = AudioExtractFormatArg::Wav)]
+        format: AudioExtractFormatArg,
+        /// Resample to 16 kHz mono for Whisper / STT pipelines.
+        #[arg(long)]
+        mono_16k: bool,
+        /// Optional output audio file path.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Query, follow, or clear the durable event log.
+    Events {
+        /// Maximum events to return when listing.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Return or follow events strictly after this sequence cursor (ascending).
+        #[arg(long)]
+        after_seq: Option<i64>,
+        /// Filter by event kind.
+        #[arg(long)]
+        kind: Option<String>,
+        /// Filter by event source.
+        #[arg(long)]
+        source: Option<String>,
+        /// Filter by job UUID.
+        #[arg(long)]
+        job: Option<String>,
+        /// Filter by media UUID.
+        #[arg(long)]
+        media: Option<String>,
+        /// Stream matching events as NDJSON lines as they arrive.
+        #[arg(long)]
+        follow: bool,
+        /// Stop following after N seconds.
+        #[arg(long)]
+        timeout_sec: Option<u64>,
+        /// Follow indefinitely until EOF or SIGPIPE (incompatible with `--timeout-sec` and `--json`).
+        #[arg(long)]
+        forever: bool,
+        /// Clear all stored events and advance the purge cursor.
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Block until the next matching durable event arrives or timeout expires.
+    Wait {
+        /// Resume cursor sequence number.
+        #[arg(long)]
+        after_seq: Option<i64>,
+        /// Expected store boot epoch to detect store resets.
+        #[arg(long)]
+        boot_epoch: Option<u64>,
+        /// Filter by event kind.
+        #[arg(long)]
+        kind: Option<String>,
+        /// Filter by event source.
+        #[arg(long)]
+        source: Option<String>,
+        /// Filter by job UUID.
+        #[arg(long)]
+        job: Option<String>,
+        /// Filter by media UUID.
+        #[arg(long)]
+        media: Option<String>,
+        /// Maximum wait duration in seconds (1..=55, default: 45).
+        #[arg(long, default_value_t = DEFAULT_WAIT_SECS)]
+        timeout_sec: u64,
+    },
+    /// Emit a neutral external trigger event into the durable log.
+    Trigger {
+        /// Source identifier for the trigger event.
+        #[arg(long)]
+        source: String,
+        /// Optional related job UUID.
+        #[arg(long)]
+        job: Option<String>,
+        /// Optional related media UUID.
+        #[arg(long)]
+        media: Option<String>,
+        /// Optional detail text or JSON payload.
+        #[arg(long)]
+        detail: Option<String>,
     },
     /// Cut a timestamp range into a standalone clip.
     Clip {
@@ -311,6 +424,25 @@ impl From<TranscriptFormatArg> for TranscriptFormat {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum AudioExtractFormatArg {
+    Wav,
+    M4a,
+    Mp3,
+    Flac,
+}
+
+impl From<AudioExtractFormatArg> for AudioExtractFormat {
+    fn from(value: AudioExtractFormatArg) -> Self {
+        match value {
+            AudioExtractFormatArg::Wav => Self::Wav,
+            AudioExtractFormatArg::M4a => Self::M4a,
+            AudioExtractFormatArg::Mp3 => Self::Mp3,
+            AudioExtractFormatArg::Flac => Self::Flac,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum QueueCommand {
     /// List queued and historical jobs.
@@ -427,6 +559,73 @@ fn parse_subscription_id(raw: &str) -> Result<SubscriptionId, OpsError> {
     let uuid = Uuid::parse_str(raw.trim())
         .map_err(|_| OpsError::InvalidArgument(format!("invalid subscription_id UUID '{raw}'")))?;
     Ok(SubscriptionId(uuid))
+}
+
+fn read_ingest_input(spec: &str) -> Result<String, OpsError> {
+    if spec == "-" {
+        let stdin = io::stdin();
+        let mut buf = Vec::new();
+        let bytes = stdin
+            .lock()
+            .take(MAX_STDIN_INGEST_BYTES + 1)
+            .read_to_end(&mut buf)?;
+        if u64::try_from(bytes).unwrap_or(u64::MAX) > MAX_STDIN_INGEST_BYTES {
+            return Err(OpsError::InvalidArgument(
+                "stdin transcript exceeds 16 MiB limit".to_owned(),
+            ));
+        }
+        String::from_utf8(buf)
+            .map_err(|err| OpsError::InvalidArgument(format!("stdin is not valid UTF-8: {err}")))
+    } else {
+        Ok(fs::read_to_string(spec)?)
+    }
+}
+
+fn build_event_filter(
+    kind: Option<&str>,
+    source: Option<&str>,
+    job: Option<&str>,
+    media: Option<&str>,
+) -> Result<EventFilter, OpsError> {
+    let parsed_kind = kind
+        .map(events_ipc::parse_event_kind)
+        .transpose()
+        .map_err(OpsError::InvalidArgument)?;
+    let parsed_job = job.map(parse_job_id).transpose()?;
+    let parsed_media = media.map(parse_media_id).transpose()?;
+    Ok(EventFilter {
+        kind: parsed_kind,
+        source: source
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        job_id: parsed_job,
+        media_id: parsed_media,
+    })
+}
+
+fn format_event_tsv(event: &SpoolEvent) -> String {
+    let source = event.source.as_deref().unwrap_or("-");
+    let job = event
+        .job_id
+        .map_or_else(|| "-".to_owned(), |id| id.to_string());
+    let media = event
+        .media_id
+        .map_or_else(|| "-".to_owned(), |id| id.to_string());
+    let detail = event
+        .detail
+        .as_deref()
+        .map_or_else(|| "-".to_owned(), |s| s.replace(['\t', '\n', '\r'], " "));
+    format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        event.seq,
+        event.at_ms,
+        event.kind.as_str(),
+        source,
+        job,
+        media,
+        detail
+    )
 }
 
 fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
@@ -638,17 +837,44 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
             max_chars,
             range,
             cookies_from_browser,
+            refresh,
+            from_audio,
+            transcriber,
+            ingest,
+            source,
             to_shelf,
         } => {
-            let range_pair = range.as_deref().map(parse_range).transpose()?;
-            let outcome = ops.transcript(
-                target,
-                lang,
-                (*format).into(),
-                *max_chars,
-                range_pair,
-                (*cookies_from_browser).into(),
-            )?;
+            let outcome = if let Some(ingest_path) = ingest.as_deref() {
+                if *refresh || *from_audio || range.is_some() || transcriber.is_some() {
+                    return Err(OpsError::InvalidArgument(
+                        "--ingest cannot be combined with --refresh, --from-audio, --transcriber, or --range"
+                            .to_owned(),
+                    ));
+                }
+                let media_id = parse_media_id(target)?;
+                let raw_input = read_ingest_input(ingest_path)?;
+                ops.transcript_ingest(
+                    media_id,
+                    &raw_input,
+                    lang,
+                    source.as_deref(),
+                    (*format).into(),
+                    *max_chars,
+                )?
+            } else {
+                let range_pair = range.as_deref().map(parse_range).transpose()?;
+                ops.transcript(TranscriptRequest {
+                    target,
+                    language: lang,
+                    format: (*format).into(),
+                    max_chars: *max_chars,
+                    range: range_pair,
+                    cookies: (*cookies_from_browser).into(),
+                    refresh: *refresh,
+                    from_audio: *from_audio,
+                    transcriber: transcriber.as_deref(),
+                })?
+            };
             if *to_shelf {
                 SpoolOps::send_text_to_shelf(&outcome.plain_text, "Spool Transcript")?;
             }
@@ -663,6 +889,197 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
                     );
                 }
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Audio {
+            target,
+            format,
+            mono_16k,
+            output,
+        } => {
+            let outcome =
+                ops.extract_audio(target, (*format).into(), *mono_16k, output.as_deref())?;
+            if cli.json {
+                write_json_output(&outcome)?;
+            } else {
+                write_line(&format!(
+                    "audio ({}, {} bytes) -> {}",
+                    outcome.format, outcome.size_bytes, outcome.output_path
+                ))?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Events {
+            limit,
+            after_seq,
+            kind,
+            source,
+            job,
+            media,
+            follow,
+            timeout_sec,
+            forever,
+            clear,
+        } => {
+            if *clear {
+                if after_seq.is_some()
+                    || kind.is_some()
+                    || source.is_some()
+                    || job.is_some()
+                    || media.is_some()
+                    || *follow
+                    || timeout_sec.is_some()
+                    || *forever
+                {
+                    return Err(OpsError::InvalidArgument(
+                        "--clear cannot be combined with filter or streaming flags".to_owned(),
+                    ));
+                }
+                let cleared = ops.events_clear()?;
+                if cli.json {
+                    write_json_output(&serde_json::json!({ "cleared": cleared }))?;
+                } else {
+                    let noun = if cleared == 1 { "event" } else { "events" };
+                    write_line(&format!("cleared {cleared} {noun}"))?;
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+
+            if *forever && timeout_sec.is_some() {
+                return Err(OpsError::InvalidArgument(
+                    "--forever cannot be combined with --timeout-sec".to_owned(),
+                ));
+            }
+            if *forever && cli.json {
+                return Err(OpsError::InvalidArgument(
+                    "--forever cannot be combined with --json (use NDJSON streaming without --json)"
+                        .to_owned(),
+                ));
+            }
+            if !*follow && (*forever || timeout_sec.is_some()) {
+                return Err(OpsError::InvalidArgument(
+                    "--forever and --timeout-sec require --follow".to_owned(),
+                ));
+            }
+            if let Some(secs) = timeout_sec
+                && *secs == 0
+            {
+                return Err(OpsError::InvalidArgument(
+                    "--timeout-sec must be at least 1".to_owned(),
+                ));
+            }
+
+            let filter = build_event_filter(
+                kind.as_deref(),
+                source.as_deref(),
+                job.as_deref(),
+                media.as_deref(),
+            )?;
+
+            if *follow {
+                let timeout = timeout_sec.map(Duration::from_secs);
+                let sock_path = events_ipc::socket_path(&ops.paths);
+                let res = events_ipc::follow_events(
+                    &ops.store,
+                    &sock_path,
+                    *after_seq,
+                    &filter,
+                    timeout,
+                    &mut |event| {
+                        let line = serde_json::to_string(event)
+                            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                        write_line(&line)
+                    },
+                );
+                return match res {
+                    Ok(()) => Ok(ExitCode::SUCCESS),
+                    Err(FollowError::Io(err)) if err.kind() == io::ErrorKind::BrokenPipe => {
+                        Ok(ExitCode::SUCCESS)
+                    }
+                    Err(FollowError::Store(err)) => Err(OpsError::Store(err)),
+                    Err(FollowError::Io(err)) => Err(OpsError::Io(err)),
+                    Err(FollowError::Lagged {
+                        earliest_seq,
+                        boot_epoch,
+                    }) => Err(OpsError::InvalidArgument(format!(
+                        "event stream lagged (earliest available seq={earliest_seq}, boot_epoch={boot_epoch})"
+                    ))),
+                };
+            }
+
+            let events = ops.events_list(*after_seq, &filter, *limit)?;
+            if cli.json {
+                write_json_output(&events)?;
+            } else if events.is_empty() {
+                write_line("no events")?;
+            } else {
+                let lines: Vec<String> = events.iter().map(format_event_tsv).collect();
+                write_line(&lines.join("\n"))?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Wait {
+            after_seq,
+            boot_epoch,
+            kind,
+            source,
+            job,
+            media,
+            timeout_sec,
+        } => {
+            if *timeout_sec == 0 || *timeout_sec > MAX_WAIT_SECS {
+                return Err(OpsError::InvalidArgument(format!(
+                    "--timeout-sec must be between 1 and {MAX_WAIT_SECS}"
+                )));
+            }
+            let filter = build_event_filter(
+                kind.as_deref(),
+                source.as_deref(),
+                job.as_deref(),
+                media.as_deref(),
+            )?;
+            let (cursor_seq, current_epoch) = events_ipc::initial_cursor(&ops.store, *after_seq)?;
+            eprintln!("spool: cursor_seq={cursor_seq} boot_epoch={current_epoch}");
+
+            let req = SubscribeRequest {
+                after_seq: *after_seq,
+                boot_epoch: *boot_epoch,
+                kind: filter.kind,
+                source: filter.source,
+                job_id: filter.job_id,
+                media_id: filter.media_id,
+                label: Some("cli".to_owned()),
+            };
+            let outcome = ops.wait_for_event(&req, Duration::from_secs(*timeout_sec))?;
+            if cli.json {
+                write_json_output(&outcome)?;
+            } else if outcome.lagged {
+                write_line(&format!(
+                    "lagged earliest_seq={} cursor_seq={} boot_epoch={}",
+                    outcome.earliest_seq.unwrap_or(outcome.cursor_seq),
+                    outcome.cursor_seq,
+                    outcome.boot_epoch
+                ))?;
+            } else if let Some(event) = &outcome.event {
+                write_line(&format_event_tsv(event))?;
+            } else {
+                write_line(&format!(
+                    "timed_out cursor_seq={} boot_epoch={}",
+                    outcome.cursor_seq, outcome.boot_epoch
+                ))?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Trigger {
+            source,
+            job,
+            media,
+            detail,
+        } => {
+            let job_id = job.as_deref().map(parse_job_id).transpose()?;
+            let media_id = media.as_deref().map(parse_media_id).transpose()?;
+            let outcome = ops.trigger(source, job_id, media_id, detail.as_deref())?;
+            write_json_output(&outcome)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Clip {
@@ -1012,7 +1429,7 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
         } => {
             let stdin = io::stdin();
             let stdout = io::stdout();
-            mcp::serve_stdio(ops, stdin.lock(), stdout.lock())?;
+            mcp::serve_stdio(ops, stdin.lock(), stdout)?;
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -1082,5 +1499,84 @@ mod tests {
         };
         assert_eq!(urls, vec!["https://example.com/1", "https://example.com/2"]);
         assert_eq!(concurrency, 4);
+    }
+
+    #[test]
+    fn cli_parses_wave2a_commands() {
+        let tx = Cli::try_parse_from([
+            "spool",
+            "transcript",
+            "01960000-0000-7000-8000-000000000001",
+            "--refresh",
+            "--from-audio",
+            "--transcriber",
+            "hex",
+        ])
+        .unwrap();
+        assert!(matches!(
+            tx.command,
+            Command::Transcript {
+                refresh: true,
+                from_audio: true,
+                ..
+            }
+        ));
+
+        let ingest = Cli::try_parse_from([
+            "spool",
+            "transcript",
+            "01960000-0000-7000-8000-000000000001",
+            "--ingest",
+            "-",
+            "--source",
+            "whisper",
+        ])
+        .unwrap();
+        assert!(matches!(ingest.command, Command::Transcript { .. }));
+
+        let audio = Cli::try_parse_from([
+            "spool",
+            "audio",
+            "/tmp/video.mp4",
+            "--format",
+            "wav",
+            "--mono-16k",
+        ])
+        .unwrap();
+        assert!(matches!(
+            audio.command,
+            Command::Audio {
+                mono_16k: true,
+                format: AudioExtractFormatArg::Wav,
+                ..
+            }
+        ));
+
+        let events =
+            Cli::try_parse_from(["spool", "events", "--follow", "--timeout-sec", "5"]).unwrap();
+        assert!(matches!(
+            events.command,
+            Command::Events {
+                follow: true,
+                timeout_sec: Some(5),
+                ..
+            }
+        ));
+
+        let wait =
+            Cli::try_parse_from(["spool", "wait", "--after-seq", "0", "--timeout-sec", "10"])
+                .unwrap();
+        assert!(matches!(
+            wait.command,
+            Command::Wait {
+                after_seq: Some(0),
+                timeout_sec: 10,
+                ..
+            }
+        ));
+
+        let trigger =
+            Cli::try_parse_from(["spool", "trigger", "--source", "ci", "--detail", "ok"]).unwrap();
+        assert!(matches!(trigger.command, Command::Trigger { .. }));
     }
 }

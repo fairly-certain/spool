@@ -2,19 +2,26 @@
 
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use serde_json::{Value, json};
+use spool_engine::AudioExtractFormat;
 use spool_protocol::{
-    BrowserCookies, JobId, JobState, MediaId, OutputFormat, Preset, SubscriptionId, VideoQuality,
+    BrowserCookies, JobId, JobState, MediaId, OutputFormat, Preset, SubscribeRequest,
+    SubscriptionId, VideoQuality,
 };
+use spool_store::{EventFilter, SpoolStore};
 use uuid::Uuid;
 
-use crate::ops::{GrabRequest, SpoolOps, TranscriptFormat};
+use crate::events_ipc::{self, DEFAULT_WAIT_SECS, MAX_WAIT_SECS};
+use crate::ops::{GrabRequest, SpoolOps, TranscriptFormat, TranscriptRequest};
 
 const MAX_LINE_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_MCP_TRANSCRIPT_MAX_CHARS: usize = 24_000;
 const MAX_MCP_LIMIT: usize = 100;
+const MAX_ACTIVE_WAITS: usize = 8;
 const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-11-25";
 
@@ -34,69 +41,186 @@ impl From<String> for CallError {
     }
 }
 
-/// Runs the newline-delimited JSON-RPC 2.0 MCP loop until EOF.
-pub(crate) fn serve_stdio<R: BufRead, W: Write>(
-    ops: &SpoolOps,
-    mut reader: R,
-    mut writer: W,
-) -> io::Result<()> {
-    let mut buf = Vec::new();
+struct ActiveWaitGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl Drop for ActiveWaitGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_wait_slot(counter: &AtomicUsize) -> Option<ActiveWaitGuard<'_>> {
+    let mut current = counter.load(Ordering::Acquire);
     loop {
-        buf.clear();
-        let bytes_read = reader
-            .by_ref()
-            .take(MAX_LINE_BYTES + 1)
-            .read_until(b'\n', &mut buf)?;
-        if bytes_read == 0 {
-            break;
+        if current >= MAX_ACTIVE_WAITS {
+            return None;
         }
-        if u64::try_from(bytes_read).unwrap_or(u64::MAX) > MAX_LINE_BYTES {
-            // Drain the remainder of the oversized line so subsequent messages stay aligned.
-            if !buf.ends_with(b"\n") {
-                drain_until_newline(&mut reader)?;
-            }
-            write_json(
-                &mut writer,
-                &jsonrpc_error(
-                    &Value::Null,
-                    ERR_INVALID_REQUEST,
-                    "message exceeds 16 MiB limit",
-                ),
-            )?;
-            continue;
-        }
-
-        let line = match std::str::from_utf8(&buf) {
-            Ok(s) => s.trim(),
-            Err(err) => {
-                write_json(
-                    &mut writer,
-                    &jsonrpc_error(&Value::Null, ERR_PARSE, &format!("invalid UTF-8: {err}")),
-                )?;
-                continue;
-            }
-        };
-        if line.is_empty() {
-            continue;
-        }
-
-        let request: Value = match serde_json::from_str(line) {
-            Ok(val) => val,
-            Err(err) => {
-                write_json(
-                    &mut writer,
-                    &jsonrpc_error(&Value::Null, ERR_PARSE, &format!("invalid JSON: {err}")),
-                )?;
-                continue;
-            }
-        };
-
-        if let Some(response) = handle_request(ops, &request) {
-            write_json(&mut writer, &response)?;
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(ActiveWaitGuard { counter }),
+            Err(observed) => current = observed,
         }
     }
+}
 
-    Ok(())
+fn write_json_locked<W: Write>(
+    writer: &Mutex<W>,
+    broken_pipe: &AtomicBool,
+    value: &Value,
+) -> io::Result<()> {
+    let mut guard = writer
+        .lock()
+        .map_err(|_| io::Error::other("MCP writer mutex poisoned"))?;
+    let res = write_json(&mut *guard, value);
+    if let Err(err) = &res
+        && err.kind() == io::ErrorKind::BrokenPipe
+    {
+        broken_pipe.store(true, Ordering::Relaxed);
+    }
+    res
+}
+
+/// Runs the newline-delimited JSON-RPC 2.0 MCP loop until EOF.
+///
+/// `spool_wait` calls run on bounded scoped worker threads with independent WAL SQLite
+/// connections so `ping`, `tools/list`, and read/write tools stay responsive while waits block.
+pub(crate) fn serve_stdio<R: BufRead, W: Write + Send>(
+    ops: &SpoolOps,
+    mut reader: R,
+    writer: W,
+) -> io::Result<()> {
+    let writer = Mutex::new(writer);
+    let active_waits = AtomicUsize::new(0);
+    let broken_pipe = AtomicBool::new(false);
+    let mut buf = Vec::new();
+
+    std::thread::scope(|scope| {
+        loop {
+            if broken_pipe.load(Ordering::Relaxed) {
+                break;
+            }
+            buf.clear();
+            let bytes_read = reader
+                .by_ref()
+                .take(MAX_LINE_BYTES + 1)
+                .read_until(b'\n', &mut buf)?;
+            if bytes_read == 0 {
+                break;
+            }
+            if u64::try_from(bytes_read).unwrap_or(u64::MAX) > MAX_LINE_BYTES {
+                // Drain the remainder of the oversized line so subsequent messages stay aligned.
+                if !buf.ends_with(b"\n") {
+                    drain_until_newline(&mut reader)?;
+                }
+                write_json_locked(
+                    &writer,
+                    &broken_pipe,
+                    &jsonrpc_error(
+                        &Value::Null,
+                        ERR_INVALID_REQUEST,
+                        "message exceeds 16 MiB limit",
+                    ),
+                )?;
+                continue;
+            }
+
+            let line = match std::str::from_utf8(&buf) {
+                Ok(s) => s.trim(),
+                Err(err) => {
+                    write_json_locked(
+                        &writer,
+                        &broken_pipe,
+                        &jsonrpc_error(&Value::Null, ERR_PARSE, &format!("invalid UTF-8: {err}")),
+                    )?;
+                    continue;
+                }
+            };
+            if line.is_empty() {
+                continue;
+            }
+
+            let request: Value = match serde_json::from_str(line) {
+                Ok(val) => val,
+                Err(err) => {
+                    write_json_locked(
+                        &writer,
+                        &broken_pipe,
+                        &jsonrpc_error(&Value::Null, ERR_PARSE, &format!("invalid JSON: {err}")),
+                    )?;
+                    continue;
+                }
+            };
+
+            match handle_request_dispatch(ops, &request) {
+                RequestDispatch::None => {}
+                RequestDispatch::Immediate(response) => {
+                    write_json_locked(&writer, &broken_pipe, &response)?;
+                }
+                RequestDispatch::Wait {
+                    id,
+                    sub_req,
+                    timeout,
+                } => {
+                    if ops.paths.db_path.is_file() {
+                        let Some(guard) = try_acquire_wait_slot(&active_waits) else {
+                            write_json_locked(
+                                &writer,
+                                &broken_pipe,
+                                &tool_err(
+                                    &id,
+                                    &format!(
+                                        "too many concurrent spool_wait calls (max {MAX_ACTIVE_WAITS})"
+                                    ),
+                                ),
+                            )?;
+                            continue;
+                        };
+                        let db_path = &ops.paths.db_path;
+                        let sock_path = events_ipc::socket_path(&ops.paths);
+                        let writer_ref = &writer;
+                        let broken_ref = &broken_pipe;
+                        scope.spawn(move || {
+                            let _guard = guard;
+                            let response = match SpoolStore::open(db_path) {
+                                Ok(store) => match events_ipc::wait_for_event(
+                                    &store,
+                                    &sock_path,
+                                    &sub_req,
+                                    timeout,
+                                    Some(broken_ref),
+                                ) {
+                                    Ok(outcome) => match serde_json::to_value(outcome) {
+                                        Ok(payload) => tool_ok(&id, &payload),
+                                        Err(err) => tool_err(&id, &err.to_string()),
+                                    },
+                                    Err(err) => tool_err(&id, &err.to_string()),
+                                },
+                                Err(err) => tool_err(&id, &err.to_string()),
+                            };
+                            drop(write_json_locked(writer_ref, broken_ref, &response));
+                        });
+                    } else {
+                        let response = match ops.wait_for_event(&sub_req, timeout) {
+                            Ok(outcome) => match serde_json::to_value(outcome) {
+                                Ok(payload) => tool_ok(&id, &payload),
+                                Err(err) => tool_err(&id, &err.to_string()),
+                            },
+                            Err(err) => tool_err(&id, &err.to_string()),
+                        };
+                        write_json_locked(&writer, &broken_pipe, &response)?;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    })
 }
 
 fn drain_until_newline<R: BufRead>(reader: &mut R) -> io::Result<()> {
@@ -122,9 +246,19 @@ fn write_json<W: Write>(writer: &mut W, value: &Value) -> io::Result<()> {
     writer.flush()
 }
 
-fn handle_request(ops: &SpoolOps, request: &Value) -> Option<Value> {
+enum RequestDispatch {
+    None,
+    Immediate(Value),
+    Wait {
+        id: Value,
+        sub_req: SubscribeRequest,
+        timeout: Duration,
+    },
+}
+
+fn handle_request_dispatch(ops: &SpoolOps, request: &Value) -> RequestDispatch {
     let Some(obj) = request.as_object() else {
-        return Some(jsonrpc_error(
+        return RequestDispatch::Immediate(jsonrpc_error(
             &Value::Null,
             ERR_INVALID_REQUEST,
             "request must be a JSON object",
@@ -133,7 +267,7 @@ fn handle_request(ops: &SpoolOps, request: &Value) -> Option<Value> {
 
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         let id = obj.get("id").unwrap_or(&Value::Null);
-        return Some(jsonrpc_error(
+        return RequestDispatch::Immediate(jsonrpc_error(
             id,
             ERR_INVALID_REQUEST,
             "jsonrpc field must be \"2.0\"",
@@ -142,7 +276,7 @@ fn handle_request(ops: &SpoolOps, request: &Value) -> Option<Value> {
 
     let Some(method) = obj.get("method").and_then(Value::as_str) else {
         let id = obj.get("id").unwrap_or(&Value::Null);
-        return Some(jsonrpc_error(
+        return RequestDispatch::Immediate(jsonrpc_error(
             id,
             ERR_INVALID_REQUEST,
             "missing method field",
@@ -150,22 +284,25 @@ fn handle_request(ops: &SpoolOps, request: &Value) -> Option<Value> {
     };
 
     // Notifications omit `id` and expect no reply.
-    let id = obj.get("id")?;
+    let Some(id) = obj.get("id") else {
+        return RequestDispatch::None;
+    };
     let params = obj.get("params").unwrap_or(&Value::Null);
 
-    let response = match method {
-        "initialize" => handle_initialize(id, params),
-        "notifications/initialized" => return None,
-        "ping" => jsonrpc_ok(id, &json!({})),
-        "tools/list" => jsonrpc_ok(id, &json!({ "tools": tool_definitions() })),
+    match method {
+        "initialize" => RequestDispatch::Immediate(handle_initialize(id, params)),
+        "notifications/initialized" => RequestDispatch::None,
+        "ping" => RequestDispatch::Immediate(jsonrpc_ok(id, &json!({}))),
+        "tools/list" => {
+            RequestDispatch::Immediate(jsonrpc_ok(id, &json!({ "tools": tool_definitions() })))
+        }
         "tools/call" => handle_tools_call(ops, id, params),
-        other => jsonrpc_error(
+        other => RequestDispatch::Immediate(jsonrpc_error(
             id,
             ERR_METHOD_NOT_FOUND,
             &format!("method not found: {other}"),
-        ),
-    };
-    Some(response)
+        )),
+    }
 }
 
 fn handle_initialize(id: &Value, params: &Value) -> Value {
@@ -190,47 +327,73 @@ fn handle_initialize(id: &Value, params: &Value) -> Value {
                 "name": "spool",
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "instructions": "Local-first media grabber, transcript store, and clip engine. Use spool_probe to inspect URLs before grabbing, spool_transcript for cleaned subtitles, spool_clip/spool_frames for ffmpeg extraction, spool_queue to inspect jobs, spool_library to search cached transcripts, and spool_doctor to verify tools."
+            "instructions": "Local-first media grabber, transcript store, and clip engine. Use spool_probe to inspect URLs before grabbing, spool_transcript for cleaned subtitles or audio STT fallback, spool_transcript_ingest to save external transcripts, spool_audio for audio extraction, spool_clip/spool_frames for ffmpeg extraction, spool_queue to inspect jobs, spool_library to search cached transcripts, spool_events/spool_wait/spool_trigger for reactive event coordination, and spool_doctor to verify tools."
         }),
     )
 }
 
-fn handle_tools_call(ops: &SpoolOps, id: &Value, params: &Value) -> Value {
+fn handle_tools_call(ops: &SpoolOps, id: &Value, params: &Value) -> RequestDispatch {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
-        return jsonrpc_error(id, ERR_INVALID_PARAMS, "tools/call requires a tool name");
+        return RequestDispatch::Immediate(jsonrpc_error(
+            id,
+            ERR_INVALID_PARAMS,
+            "tools/call requires a tool name",
+        ));
     };
     let args = match params.get("arguments") {
         None | Some(Value::Null) => &Value::Null,
         Some(val) if val.is_object() => val,
         Some(_) => {
-            return jsonrpc_error(
+            return RequestDispatch::Immediate(jsonrpc_error(
                 id,
                 ERR_INVALID_PARAMS,
                 "tools/call arguments must be a JSON object",
-            );
+            ));
         }
     };
+
+    if name == "spool_wait" {
+        return match parse_wait_args(args) {
+            Ok((sub_req, timeout)) => RequestDispatch::Wait {
+                id: id.clone(),
+                sub_req,
+                timeout,
+            },
+            Err(CallError::InvalidParams(message)) => {
+                RequestDispatch::Immediate(jsonrpc_error(id, ERR_INVALID_PARAMS, &message))
+            }
+            Err(CallError::Tool(message)) => RequestDispatch::Immediate(tool_err(id, &message)),
+        };
+    }
 
     let result = match name {
         "spool_probe" => call_probe(ops, args),
         "spool_grab" => call_grab(ops, args),
         "spool_transcript" => call_transcript(ops, args),
+        "spool_transcript_ingest" => call_transcript_ingest(ops, args),
+        "spool_audio" => call_audio(ops, args),
         "spool_clip" => call_clip(ops, args),
         "spool_frames" => call_frames(ops, args),
         "spool_queue" => call_queue(ops, args),
         "spool_library" => call_library(ops, args),
         "spool_subs" => call_subs(ops, args),
+        "spool_events" => call_events(ops, args),
+        "spool_trigger" => call_trigger(ops, args),
         "spool_doctor" => call_doctor(ops, args),
         other => {
-            return jsonrpc_error(id, ERR_INVALID_PARAMS, &format!("unknown tool: {other}"));
+            return RequestDispatch::Immediate(jsonrpc_error(
+                id,
+                ERR_INVALID_PARAMS,
+                &format!("unknown tool: {other}"),
+            ));
         }
     };
 
-    match result {
+    RequestDispatch::Immediate(match result {
         Ok(payload) => tool_ok(id, &payload),
         Err(CallError::InvalidParams(message)) => jsonrpc_error(id, ERR_INVALID_PARAMS, &message),
         Err(CallError::Tool(message)) => tool_err(id, &message),
-    }
+    })
 }
 
 fn parse_cookies_arg(args: &Value) -> Result<BrowserCookies, String> {
@@ -317,8 +480,21 @@ fn call_transcript(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
         }
     };
     let cookies = parse_cookies_arg(args)?;
+    let refresh = opt_bool(args, "refresh")?.unwrap_or(false);
+    let from_audio = opt_bool(args, "from_audio")?.unwrap_or(false);
+    let transcriber = opt_str(args, "transcriber")?;
     let outcome = ops
-        .transcript(target, language, format, max_chars, range, cookies)
+        .transcript(TranscriptRequest {
+            target,
+            language,
+            format,
+            max_chars,
+            range,
+            cookies,
+            refresh,
+            from_audio,
+            transcriber,
+        })
         .map_err(|e| e.to_string())?;
     let returned_chars = outcome.formatted.chars().count();
     Ok(json!({
@@ -331,6 +507,123 @@ fn call_transcript(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
         "segment_count": outcome.segments.len(),
         "text": outcome.formatted,
     }))
+}
+
+fn call_transcript_ingest(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
+    let media_id = parse_media_id_arg(args)?;
+    let content = req_str(args, "content")?;
+    let language = opt_str(args, "language")?.unwrap_or("en");
+    let source = opt_str(args, "source")?;
+    let outcome = ops
+        .transcript_ingest(
+            media_id,
+            content,
+            language,
+            source,
+            TranscriptFormat::Text,
+            Some(DEFAULT_MCP_TRANSCRIPT_MAX_CHARS),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(json!({
+        "media_id": outcome.media_id,
+        "language": outcome.language,
+        "source": outcome.source,
+        "segment_count": outcome.segments.len(),
+        "total_chars": outcome.total_chars,
+        "truncated": outcome.truncated,
+        "text": outcome.formatted,
+    }))
+}
+
+fn call_audio(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
+    let target = req_str(args, "target")?;
+    let format = match opt_str(args, "format")? {
+        Some(raw) => raw
+            .parse::<AudioExtractFormat>()
+            .map_err(|e| e.to_string())?,
+        None => AudioExtractFormat::Wav,
+    };
+    let mono_16k = opt_bool(args, "mono_16k")?.unwrap_or(false);
+    let output = opt_str(args, "output")?.map(Path::new);
+    let outcome = ops
+        .extract_audio(target, format, mono_16k, output)
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
+}
+
+fn parse_event_filter_args(args: &Value) -> Result<EventFilter, CallError> {
+    let kind = match opt_str(args, "kind")? {
+        Some(raw) => Some(events_ipc::parse_event_kind(raw)?),
+        None => None,
+    };
+    let source = opt_str(args, "source")?.map(str::to_owned);
+    let job_id = if args.get("job_id").is_some_and(|v| !v.is_null()) {
+        Some(parse_job_id_arg(args)?)
+    } else {
+        None
+    };
+    let media_id = if args.get("media_id").is_some_and(|v| !v.is_null()) {
+        Some(parse_media_id_arg(args)?)
+    } else {
+        None
+    };
+    Ok(EventFilter {
+        kind,
+        source,
+        job_id,
+        media_id,
+    })
+}
+
+fn call_events(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
+    let after_seq = opt_i64_non_negative(args, "after_seq")?;
+    let filter = parse_event_filter_args(args)?;
+    let limit = opt_usize(args, "limit")?.unwrap_or(50).min(MAX_MCP_LIMIT);
+    let events = ops
+        .events_list(after_seq, &filter, limit)
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::to_value(events).map_err(|e| e.to_string())?)
+}
+
+fn parse_wait_args(args: &Value) -> Result<(SubscribeRequest, Duration), CallError> {
+    let after_seq = opt_i64_non_negative(args, "after_seq")?;
+    let boot_epoch = opt_u64_any(args, "boot_epoch")?;
+    let filter = parse_event_filter_args(args)?;
+    let timeout_sec = opt_u64(args, "timeout_sec")?.unwrap_or(DEFAULT_WAIT_SECS);
+    if timeout_sec > MAX_WAIT_SECS {
+        return Err(CallError::InvalidParams(format!(
+            "parameter 'timeout_sec' must be between 1 and {MAX_WAIT_SECS}"
+        )));
+    }
+    let req = SubscribeRequest {
+        after_seq,
+        boot_epoch,
+        kind: filter.kind,
+        source: filter.source,
+        job_id: filter.job_id,
+        media_id: filter.media_id,
+        label: Some("mcp".to_owned()),
+    };
+    Ok((req, Duration::from_secs(timeout_sec)))
+}
+
+fn call_trigger(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
+    let source = req_str(args, "source")?;
+    let job_id = if args.get("job_id").is_some_and(|v| !v.is_null()) {
+        Some(parse_job_id_arg(args)?)
+    } else {
+        None
+    };
+    let media_id = if args.get("media_id").is_some_and(|v| !v.is_null()) {
+        Some(parse_media_id_arg(args)?)
+    } else {
+        None
+    };
+    let detail = opt_str(args, "detail")?;
+    let outcome = ops
+        .trigger(source, job_id, media_id, detail)
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
 }
 
 fn call_clip(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
@@ -528,6 +821,24 @@ fn opt_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
     }
 }
 
+fn opt_u64_any(args: &Value, key: &str) -> Result<Option<u64>, CallError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => val.as_u64().map(Some).ok_or_else(|| {
+            CallError::InvalidParams(format!("parameter '{key}' must be a non-negative integer"))
+        }),
+    }
+}
+
+fn opt_i64_non_negative(args: &Value, key: &str) -> Result<Option<i64>, CallError> {
+    let Some(val) = opt_u64_any(args, key)? else {
+        return Ok(None);
+    };
+    i64::try_from(val)
+        .map(Some)
+        .map_err(|_| CallError::InvalidParams(format!("parameter '{key}' exceeds i64 range")))
+}
+
 fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>, CallError> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -692,7 +1003,53 @@ fn tool_definitions() -> &'static Value {
                         "type": "string",
                         "enum": ["none", "brave", "chrome", "firefox", "safari", "edge"],
                         "description": "Optional browser to read cookies from for authenticated media."
+                    },
+                    "refresh": {
+                        "type": "boolean",
+                        "description": "Bypass cached transcript and re-fetch subtitles or re-transcribe."
+                    },
+                    "from_audio": {
+                        "type": "boolean",
+                        "description": "Transcribe local audio directly using an external transcriber."
+                    },
+                    "transcriber": {
+                        "type": "string",
+                        "description": "External transcriber spec (hex, whisperkit, or custom command). Falls back to SPOOL_TRANSCRIBER_CMD."
                     }
+                },
+                "required": ["target"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "spool_transcript_ingest",
+            "description": "Save an externally generated transcript (JSON, WebVTT, SRT, or plain text) for a saved media item.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "media_id": { "type": "string", "description": "Media UUID to attach the transcript to." },
+                    "content": { "type": "string", "description": "Raw transcript content (JSON, WebVTT, SRT, or plain text)." },
+                    "language": { "type": "string", "description": "Language code (default: en)." },
+                    "source": { "type": "string", "description": "Optional producer label (e.g. hex, whisper)." }
+                },
+                "required": ["media_id", "content"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "spool_audio",
+            "description": "Extract an audio track from a saved media item (UUID) or local media file path using ffmpeg.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "MediaId UUID or local media file path." },
+                    "format": {
+                        "type": "string",
+                        "enum": ["wav", "m4a", "mp3", "flac"],
+                        "description": "Target audio format (default: wav)."
+                    },
+                    "mono_16k": { "type": "boolean", "description": "Resample to 16 kHz mono for speech-to-text (default: false)." },
+                    "output": { "type": "string", "description": "Optional output audio file path." }
                 },
                 "required": ["target"],
                 "additionalProperties": false
@@ -804,6 +1161,62 @@ fn tool_definitions() -> &'static Value {
             }
         },
         {
+            "name": "spool_events",
+            "description": "Query durable Spool events newest-first or ascending after a sequence cursor.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "after_seq": { "type": "integer", "minimum": 0, "description": "Return events strictly after this sequence number (ascending)." },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["job_queued", "job_state_changed", "media_added", "media_deleted", "transcript_saved", "transcript_missing", "clip_created", "sub_found", "trigger"],
+                        "description": "Optional event kind filter."
+                    },
+                    "source": { "type": "string", "description": "Optional event source filter." },
+                    "job_id": { "type": "string", "description": "Optional job UUID filter." },
+                    "media_id": { "type": "string", "description": "Optional media UUID filter." },
+                    "limit": { "type": "integer", "minimum": 1, "description": "Maximum events to return (default: 50, max: 100)." }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "spool_wait",
+            "description": "Block up to timeout_sec waiting for the next matching durable event. Returns isError: false with timed_out: true on timeout.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "after_seq": { "type": "integer", "minimum": 0, "description": "Resume cursor sequence number." },
+                    "boot_epoch": { "type": "integer", "minimum": 0, "description": "Expected store boot epoch to detect store resets." },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["job_queued", "job_state_changed", "media_added", "media_deleted", "transcript_saved", "transcript_missing", "clip_created", "sub_found", "trigger"],
+                        "description": "Optional event kind filter."
+                    },
+                    "source": { "type": "string", "description": "Optional event source filter." },
+                    "job_id": { "type": "string", "description": "Optional job UUID filter." },
+                    "media_id": { "type": "string", "description": "Optional media UUID filter." },
+                    "timeout_sec": { "type": "integer", "minimum": 1, "maximum": 55, "description": "Maximum wait duration in seconds (default: 45, max: 55)." }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "spool_trigger",
+            "description": "Emit a neutral external trigger event into the durable log and notify any listening desktop socket.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "Source identifier for the trigger." },
+                    "job_id": { "type": "string", "description": "Optional related job UUID." },
+                    "media_id": { "type": "string", "description": "Optional related media UUID." },
+                    "detail": { "type": "string", "description": "Optional detail text or JSON payload." }
+                },
+                "required": ["source"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "spool_doctor",
             "description": "Check yt-dlp, deno, node, ffmpeg, and ffprobe health and optionally update yt-dlp nightly.",
             "inputSchema": {
@@ -895,17 +1308,23 @@ mod tests {
 
         let tools = responses[2]["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names.len(), 14);
         assert_eq!(
             names,
             vec![
                 "spool_probe",
                 "spool_grab",
                 "spool_transcript",
+                "spool_transcript_ingest",
+                "spool_audio",
                 "spool_clip",
                 "spool_frames",
                 "spool_queue",
                 "spool_library",
                 "spool_subs",
+                "spool_events",
+                "spool_wait",
+                "spool_trigger",
                 "spool_doctor",
             ]
         );
@@ -1474,5 +1893,193 @@ mod tests {
                 i + 1
             );
         }
+    }
+
+    #[test]
+    fn mcp_events_trigger_wait_and_transcript_ingest() {
+        let ops = make_test_ops();
+        let media_id = MediaId::new();
+        ops.store
+            .insert_media(&MediaRecord {
+                id: media_id,
+                url: "https://example.com/watch?v=ingest".to_owned(),
+                title: "Ingest MCP Video".to_owned(),
+                uploader: None,
+                duration_seconds: Some(60),
+                file_path: "/tmp/ingest.mp4".to_owned(),
+                codec: None,
+                size_bytes: 512,
+                thumbnail_path: None,
+                created_at_ms: 1_700_000_000_000,
+            })
+            .unwrap();
+
+        let responses = run_rpc(
+            &ops,
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_transcript_ingest",
+                        "arguments": {
+                            "media_id": media_id.to_string(),
+                            "content": "{\"text\":\"MCP transcript ingest works cleanly.\"}",
+                            "language": "en",
+                            "source": "hex"
+                        }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_trigger",
+                        "arguments": {
+                            "source": "ext-hook",
+                            "media_id": media_id.to_string(),
+                            "detail": "ping"
+                        }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_events",
+                        "arguments": { "after_seq": 0, "limit": 10 }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_wait",
+                        "arguments": { "after_seq": 0, "kind": "trigger", "timeout_sec": 1 }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_wait",
+                        "arguments": { "after_seq": 999, "timeout_sec": 1 }
+                    }
+                }),
+            ],
+        );
+
+        assert_eq!(responses.len(), 5);
+        assert_eq!(responses[0]["result"]["isError"], false);
+        assert_eq!(responses[1]["result"]["isError"], false);
+        assert_eq!(responses[2]["result"]["isError"], false);
+        assert_eq!(responses[3]["result"]["isError"], false);
+        assert_eq!(responses[4]["result"]["isError"], false);
+
+        let events: Value = serde_json::from_str(
+            responses[2]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(events.as_array().unwrap().len() >= 3);
+
+        let caught: Value = serde_json::from_str(
+            responses[3]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(caught["timed_out"], false);
+        assert_eq!(caught["event"]["kind"], "trigger");
+        assert_eq!(caught["event"]["source"], "ext-hook");
+
+        let timed_out: Value = serde_json::from_str(
+            responses[4]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(timed_out["timed_out"], true);
+        assert!(timed_out["event"].is_null());
+    }
+
+    #[test]
+    fn mcp_ping_responds_while_spool_wait_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SpoolPaths::resolve(
+            Some(&dir.path().join("data")),
+            Some(&dir.path().join("lib")),
+        );
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let store = SpoolStore::open(&paths.db_path).unwrap();
+        let doctor =
+            ToolDoctor::with_search_dirs(vec![ToolKind::YtDlp, ToolKind::Ffmpeg], Vec::new());
+        let ops = SpoolOps::new(store, doctor, paths.clone(), Some("concurrent".to_owned()));
+
+        let input = format!(
+            "{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "tools/call",
+                "params": {
+                    "name": "spool_wait",
+                    "arguments": { "after_seq": 0, "kind": "trigger", "timeout_sec": 3 }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "ping"
+            })
+        );
+
+        let mut out = Vec::new();
+        std::thread::scope(|scope| {
+            let db_path = paths.db_path.clone();
+            let writer = scope.spawn(move || {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "test pauses briefly so spool_wait is active before emitting trigger"
+                )]
+                std::thread::sleep(Duration::from_millis(120));
+                let conn = SpoolStore::open(&db_path).unwrap();
+                conn.record_event(
+                    spool_protocol::EventKind::Trigger,
+                    None,
+                    None,
+                    None,
+                    Some("wake"),
+                    None,
+                    Some("go"),
+                    crate::ops::now_ms(),
+                )
+                .unwrap();
+            });
+            serve_stdio(&ops, Cursor::new(input.as_bytes()), &mut out).unwrap();
+            writer.join().unwrap();
+        });
+
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        // ping (id 101) completes BEFORE spool_wait (id 100) wakes up on the trigger event!
+        assert_eq!(lines[0]["id"], 101);
+        assert_eq!(lines[0]["result"], json!({}));
+        assert_eq!(lines[1]["id"], 100);
+        let wait_body: Value =
+            serde_json::from_str(lines[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(wait_body["timed_out"], false);
+        assert_eq!(wait_body["event"]["source"], "wake");
     }
 }
