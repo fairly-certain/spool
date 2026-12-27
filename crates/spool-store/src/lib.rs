@@ -7,16 +7,16 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use spool_protocol::{
-    AgentAuditEntry, BrowserCookies, ClipId, ClipRecord, EventKind, JobId, JobRecord, JobState,
-    MediaId, MediaRecord, MediaSummaryMeta, OutputFormat, Preset, SpoolEvent, SubscriptionId,
-    SubscriptionRecord, ToolKind, ToolStatus, TranscriptRecord, TranscriptSearchHit,
-    TranscriptSegment, VideoQuality,
+    AgentAuditEntry, BrowserCookies, ClipId, ClipRecord, EventKind, HookId, HookRecord, JobId,
+    JobRecord, JobState, MediaId, MediaRecord, MediaSummaryMeta, OutputFormat, Preset, SpoolEvent,
+    SubscriptionId, SubscriptionRecord, ToolKind, ToolStatus, TranscriptRecord,
+    TranscriptSearchHit, TranscriptSegment, VideoQuality,
 };
 use thiserror::Error;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 4;
-const USER_SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i64 = 5;
+const USER_SCHEMA_VERSION: i32 = 5;
 const EVENTS_BOOT_EPOCH_KEY: &str = "events.boot_epoch";
 const EVENTS_PURGED_BEFORE_SEQ_KEY: &str = "events.purged_before_seq";
 /// Default age retention bound (in days) for durable events (`0` disables age pruning).
@@ -25,6 +25,8 @@ pub const DEFAULT_EVENT_RETENTION_DAYS: u64 = 30;
 pub const DEFAULT_EVENT_MAX_ROWS: usize = 50_000;
 /// Maximum byte length stored in `events.detail` (UTF-8 boundary safe).
 pub const MAX_EVENT_DETAIL_BYTES: usize = 4_096;
+/// Maximum byte length stored in `hooks.last_error` (UTF-8 boundary safe).
+pub const MAX_HOOK_ERROR_BYTES: usize = 512;
 /// `settings` key configuring durable event age retention in days.
 pub const EVENTS_RETENTION_DAYS_KEY: &str = "events.retention_days";
 /// `settings` key configuring maximum retained durable event rows.
@@ -175,6 +177,18 @@ CREATE TABLE IF NOT EXISTS events (
     detail TEXT
 );
 
+CREATE TABLE IF NOT EXISTS hooks (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    event_kind TEXT NOT NULL,
+    command TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_run_at_ms INTEGER,
+    last_status TEXT,
+    last_error TEXT,
+    created_at_ms INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_jobs_state_created ON jobs(state, created_at_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_url ON jobs(url);
@@ -185,6 +199,7 @@ CREATE INDEX IF NOT EXISTS idx_transcripts_media_created ON transcripts(media_id
 CREATE INDEX IF NOT EXISTS idx_events_kind_seq ON events(kind, seq);
 CREATE INDEX IF NOT EXISTS idx_events_media_seq ON events(media_id, seq);
 CREATE INDEX IF NOT EXISTS idx_events_at_ms ON events(at_ms);
+CREATE INDEX IF NOT EXISTS idx_hooks_kind_enabled ON hooks(event_kind, enabled);
 ";
 
 /// Filter criteria for querying durable events from [`SpoolStore`].
@@ -1038,6 +1053,8 @@ impl SpoolStore {
             .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         {
+            let mut clear_stmt = tx.prepare_cached("DELETE FROM tool_checks")?;
+            clear_stmt.execute([])?;
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO tool_checks (tool, available, version, path, error, checked_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -1173,6 +1190,104 @@ impl SpoolStore {
             .prepare_cached("UPDATE subscriptions SET last_checked_ms = ?1 WHERE id = ?2")?;
         stmt.execute(params![checked_at_ms, id.to_string()])?;
         Ok(())
+    }
+
+    /// Inserts a new reactive event hook.
+    pub fn insert_hook(&self, hook: &HookRecord) -> Result<(), StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "INSERT INTO hooks (
+                id, name, event_kind, command, enabled,
+                last_run_at_ms, last_status, last_error, created_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?;
+        let last_error = cap_utf8_bytes(hook.last_error.as_deref(), MAX_HOOK_ERROR_BYTES);
+        stmt.execute(params![
+            hook.id.to_string(),
+            hook.name,
+            hook.event_kind.as_str(),
+            hook.command,
+            i64::from(hook.enabled),
+            hook.last_run_at_ms,
+            hook.last_status,
+            last_error,
+            hook.created_at_ms,
+        ])?;
+        Ok(())
+    }
+
+    /// Lists all configured hooks ordered by creation time ascending.
+    pub fn list_hooks(&self) -> Result<Vec<HookRecord>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, name, event_kind, command, enabled,
+                    last_run_at_ms, last_status, last_error, created_at_ms
+             FROM hooks
+             ORDER BY created_at_ms ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map([], read_hook_row)?;
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(row??);
+        }
+        Ok(results)
+    }
+
+    /// Lists enabled hooks matching `kind`, ordered by creation time ascending.
+    pub fn list_enabled_hooks_for_kind(
+        &self,
+        kind: EventKind,
+    ) -> Result<Vec<HookRecord>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, name, event_kind, command, enabled,
+                    last_run_at_ms, last_status, last_error, created_at_ms
+             FROM hooks
+             WHERE event_kind = ?1 AND enabled = 1
+             ORDER BY created_at_ms ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map([kind.as_str()], read_hook_row)?;
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(row??);
+        }
+        Ok(results)
+    }
+
+    /// Enables or disables a hook by ID. Returns `true` when a row was updated.
+    pub fn set_hook_enabled(&self, id: HookId, enabled: bool) -> Result<bool, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("UPDATE hooks SET enabled = ?1 WHERE id = ?2")?;
+        let affected = stmt.execute(params![i64::from(enabled), id.to_string()])?;
+        Ok(affected > 0)
+    }
+
+    /// Deletes a hook by ID. Returns `true` when a row was deleted.
+    pub fn delete_hook(&self, id: HookId) -> Result<bool, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("DELETE FROM hooks WHERE id = ?1")?;
+        let affected = stmt.execute([id.to_string()])?;
+        Ok(affected > 0)
+    }
+
+    /// Records the latest execution timestamp, status, and optional error (UTF-8-safely capped
+    /// to [`MAX_HOOK_ERROR_BYTES`]) for a hook. Returns `true` when a row was updated.
+    pub fn record_hook_run(
+        &self,
+        id: HookId,
+        at_ms: i64,
+        status: &str,
+        error: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let capped_error = cap_utf8_bytes(error, MAX_HOOK_ERROR_BYTES);
+        let mut stmt = self.conn.prepare_cached(
+            "UPDATE hooks
+             SET last_run_at_ms = ?1,
+                 last_status = ?2,
+                 last_error = ?3
+             WHERE id = ?4",
+        )?;
+        let affected = stmt.execute(params![at_ms, status, capped_error, id.to_string()])?;
+        Ok(affected > 0)
     }
 
     /// Returns `true` if `url` already exists in `media_items` or in a non-failed,
@@ -1393,15 +1508,19 @@ impl SpoolStore {
     }
 }
 
-fn cap_event_detail(detail: Option<&str>) -> Option<&str> {
-    detail.map(|text| {
-        if text.len() <= MAX_EVENT_DETAIL_BYTES {
-            text
+fn cap_utf8_bytes(text: Option<&str>, max_bytes: usize) -> Option<&str> {
+    text.map(|value| {
+        if value.len() <= max_bytes {
+            value
         } else {
-            let end = text.floor_char_boundary(MAX_EVENT_DETAIL_BYTES);
-            text.get(..end).unwrap_or("")
+            let end = value.floor_char_boundary(max_bytes);
+            value.get(..end).unwrap_or("")
         }
     })
+}
+
+fn cap_event_detail(detail: Option<&str>) -> Option<&str> {
+    cap_utf8_bytes(detail, MAX_EVENT_DETAIL_BYTES)
 }
 
 fn read_purged_before_seq(conn: &Connection) -> Result<i64, StoreError> {
@@ -1720,6 +1839,18 @@ fn parse_subscription_id(raw: &str) -> Result<SubscriptionId, StoreError> {
     Ok(SubscriptionId(parse_uuid("subscriptions.id", raw)?))
 }
 
+fn parse_hook_id(raw: &str) -> Result<HookId, StoreError> {
+    Ok(HookId(parse_uuid("hooks.id", raw)?))
+}
+
+fn parse_hook_event_kind(raw: &str) -> Result<EventKind, StoreError> {
+    raw.parse::<EventKind>()
+        .map_err(|_| StoreError::InvalidStoredValue {
+            column: "hooks.event_kind",
+            value: raw.to_owned(),
+        })
+}
+
 fn parse_job_state(raw: &str) -> Result<JobState, StoreError> {
     JobState::parse(raw).ok_or_else(|| StoreError::InvalidStoredValue {
         column: "jobs.state",
@@ -1936,6 +2067,32 @@ fn read_subscription_row(
             title,
             preset,
             last_checked_ms,
+            created_at_ms,
+        })
+    })())
+}
+
+fn read_hook_row(row: &Row<'_>) -> rusqlite::Result<Result<HookRecord, StoreError>> {
+    let id_raw: String = row.get(0)?;
+    let name: String = row.get(1)?;
+    let event_kind_raw: String = row.get(2)?;
+    let command: String = row.get(3)?;
+    let enabled_raw: i64 = row.get(4)?;
+    let last_run_at_ms: Option<i64> = row.get(5)?;
+    let last_status: Option<String> = row.get(6)?;
+    let last_error: Option<String> = row.get(7)?;
+    let created_at_ms: i64 = row.get(8)?;
+
+    Ok((|| {
+        Ok(HookRecord {
+            id: parse_hook_id(&id_raw)?,
+            name,
+            event_kind: parse_hook_event_kind(&event_kind_raw)?,
+            command,
+            enabled: enabled_raw != 0,
+            last_run_at_ms,
+            last_status,
+            last_error,
             created_at_ms,
         })
     })())
@@ -3039,8 +3196,8 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(user_version, 4);
-        assert_eq!(store.schema_version().unwrap(), 4);
+        assert_eq!(user_version, USER_SCHEMA_VERSION);
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(store.event_boot_epoch().unwrap(), saved_epoch);
 
         let idx_count: i64 = store
@@ -3056,6 +3213,271 @@ mod tests {
         let events = store.events_after(0, &EventFilter::default(), 10).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].detail.as_deref(), Some("kept"));
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test constructs a legacy v4 SQLite database fixture before opening via SpoolStore"
+    )]
+    fn migrates_v4_schema_transactionally_to_v5() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v4.sqlite");
+        let saved_epoch: u64 = 99_887_766;
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_version (version INTEGER PRIMARY KEY NOT NULL);
+                 INSERT INTO schema_version (version) VALUES (4);
+                 CREATE TABLE settings (
+                     key TEXT PRIMARY KEY NOT NULL,
+                     value TEXT NOT NULL,
+                     updated_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE events (
+                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                     event_id TEXT NOT NULL,
+                     at_ms INTEGER NOT NULL,
+                     kind TEXT NOT NULL,
+                     job_id TEXT,
+                     media_id TEXT,
+                     clip_id TEXT,
+                     source TEXT,
+                     actor_name TEXT,
+                     detail TEXT
+                 );
+                 CREATE INDEX idx_events_at_ms ON events(at_ms);
+                 PRAGMA user_version = 4;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO settings (key, value, updated_at_ms) VALUES (?1, ?2, 1000)",
+                params![EVENTS_BOOT_EPOCH_KEY, saved_epoch.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO events (event_id, at_ms, kind, source, detail)
+                 VALUES ('ev-1', 1000, 'trigger', 'v4', 'kept')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = SpoolStore::open(&db_path).unwrap();
+        let user_version: i32 = store
+            .conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, 5);
+        assert_eq!(store.schema_version().unwrap(), 5);
+        assert_eq!(store.event_boot_epoch().unwrap(), saved_epoch);
+
+        let idx_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_hooks_kind_enabled'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_count, 1);
+        assert!(store.list_hooks().unwrap().is_empty());
+
+        let events = store.events_after(0, &EventFilter::default(), 10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].detail.as_deref(), Some("kept"));
+    }
+
+    #[test]
+    fn hook_crud_filtering_and_run_status_work() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let first = HookRecord {
+            id: HookId::new(),
+            name: "First".to_owned(),
+            event_kind: EventKind::MediaAdded,
+            command: "echo {media_id}".to_owned(),
+            enabled: true,
+            last_run_at_ms: None,
+            last_status: None,
+            last_error: None,
+            created_at_ms: 100,
+        };
+        let second = HookRecord {
+            id: HookId::new(),
+            name: "Disabled".to_owned(),
+            event_kind: EventKind::MediaAdded,
+            command: "echo disabled".to_owned(),
+            enabled: false,
+            last_run_at_ms: None,
+            last_status: None,
+            last_error: None,
+            created_at_ms: 200,
+        };
+        let third = HookRecord {
+            id: HookId::new(),
+            name: "SameTime".to_owned(),
+            event_kind: EventKind::TranscriptSaved,
+            command: "echo saved".to_owned(),
+            enabled: true,
+            last_run_at_ms: None,
+            last_status: None,
+            last_error: None,
+            created_at_ms: 100,
+        };
+        store.insert_hook(&first).unwrap();
+        store.insert_hook(&second).unwrap();
+        store.insert_hook(&third).unwrap();
+
+        assert_eq!(
+            store.list_hooks().unwrap(),
+            vec![first.clone(), third.clone(), second.clone()]
+        );
+        assert_eq!(
+            store
+                .list_enabled_hooks_for_kind(EventKind::MediaAdded)
+                .unwrap(),
+            vec![first.clone()]
+        );
+        assert_eq!(
+            store
+                .list_enabled_hooks_for_kind(EventKind::TranscriptSaved)
+                .unwrap(),
+            vec![third.clone()]
+        );
+        assert!(
+            store
+                .list_enabled_hooks_for_kind(EventKind::ClipCreated)
+                .unwrap()
+                .is_empty()
+        );
+
+        assert!(store.set_hook_enabled(second.id, true).unwrap());
+        assert_eq!(
+            store
+                .list_enabled_hooks_for_kind(EventKind::MediaAdded)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(!store.set_hook_enabled(HookId::new(), false).unwrap());
+
+        let mut long_err = "e".repeat(MAX_HOOK_ERROR_BYTES - 1);
+        long_err.push('🚀'); // crosses 512-byte boundary
+        long_err.push_str("tail");
+        assert!(
+            store
+                .record_hook_run(first.id, 500, "failed", Some(&long_err))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .record_hook_run(HookId::new(), 500, "ok", None)
+                .unwrap()
+        );
+
+        let updated = store
+            .list_hooks()
+            .unwrap()
+            .into_iter()
+            .find(|h| h.id == first.id)
+            .unwrap();
+        assert_eq!(updated.last_run_at_ms, Some(500));
+        assert_eq!(updated.last_status.as_deref(), Some("failed"));
+        let err_str = updated.last_error.unwrap();
+        assert_eq!(err_str.len(), MAX_HOOK_ERROR_BYTES - 1);
+
+        assert!(store.delete_hook(third.id).unwrap());
+        assert!(!store.delete_hook(third.id).unwrap());
+        assert_eq!(store.list_hooks().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn record_tool_statuses_replaces_stale_tool_rows() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let initial = vec![
+            ToolStatus {
+                tool: ToolKind::YtDlp,
+                available: true,
+                version: Some("2026.12.01".to_owned()),
+                path: Some("/usr/local/bin/yt-dlp".to_owned()),
+                error: None,
+            },
+            ToolStatus {
+                tool: ToolKind::Deno,
+                available: false,
+                version: None,
+                path: None,
+                error: Some("deno not found".to_owned()),
+            },
+            ToolStatus {
+                tool: ToolKind::Ffmpeg,
+                available: true,
+                version: Some("7.1".to_owned()),
+                path: Some("/usr/local/bin/ffmpeg".to_owned()),
+                error: None,
+            },
+            ToolStatus {
+                tool: ToolKind::Ffprobe,
+                available: true,
+                version: Some("7.1".to_owned()),
+                path: Some("/usr/local/bin/ffprobe".to_owned()),
+                error: None,
+            },
+        ];
+        store.record_tool_statuses(&initial).unwrap();
+        assert!(
+            store
+                .list_tool_statuses()
+                .unwrap()
+                .iter()
+                .any(|status| status.tool == ToolKind::Deno)
+        );
+
+        let fresh = vec![
+            ToolStatus {
+                tool: ToolKind::YtDlp,
+                available: true,
+                version: Some("2026.12.22".to_owned()),
+                path: Some("/usr/local/bin/yt-dlp".to_owned()),
+                error: None,
+            },
+            ToolStatus {
+                tool: ToolKind::Node,
+                available: true,
+                version: Some("22.12.0".to_owned()),
+                path: Some("/opt/homebrew/bin/node".to_owned()),
+                error: None,
+            },
+            ToolStatus {
+                tool: ToolKind::Ffmpeg,
+                available: true,
+                version: Some("7.1".to_owned()),
+                path: Some("/usr/local/bin/ffmpeg".to_owned()),
+                error: None,
+            },
+            ToolStatus {
+                tool: ToolKind::Ffprobe,
+                available: true,
+                version: Some("7.1".to_owned()),
+                path: Some("/usr/local/bin/ffprobe".to_owned()),
+                error: None,
+            },
+        ];
+        store.record_tool_statuses(&fresh).unwrap();
+
+        let stored = store.list_tool_statuses().unwrap();
+        assert_eq!(stored.len(), 4);
+        assert!(stored.iter().all(|status| status.tool != ToolKind::Deno));
+        assert!(
+            stored
+                .iter()
+                .any(|status| status.tool == ToolKind::Node && status.available)
+        );
+
+        // Empty slice leaves the persisted rows intact.
+        store.record_tool_statuses(&[]).unwrap();
+        assert_eq!(store.list_tool_statuses().unwrap().len(), 4);
     }
 
     #[test]

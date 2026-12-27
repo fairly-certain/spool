@@ -104,6 +104,38 @@ impl fmt::Display for SubscriptionId {
     }
 }
 
+/// Strongly typed identifier for a reactive event hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct HookId(pub Uuid);
+
+impl HookId {
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Uuid::now_v7())
+    }
+}
+
+impl Default for HookId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Display for HookId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl FromStr for HookId {
+    type Err = uuid::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self(Uuid::parse_str(s)?))
+    }
+}
+
 /// Explicit lifecycle state for a Spool job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -731,6 +763,23 @@ pub struct SpoolEvent {
     pub actor_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+/// Persistent reactive event hook stored in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookRecord {
+    pub id: HookId,
+    pub name: String,
+    pub event_kind: EventKind,
+    pub command: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub created_at_ms: i64,
 }
 
 /// Client subscription filter sent when attaching to the live event push stream.
@@ -1395,6 +1444,61 @@ mod tests {
                 .ok()
                 .and_then(|j| serde_json::from_str::<WaitOutcome>(&j).ok()),
             Some(outcome_lagged)
+        );
+    }
+
+    #[test]
+    fn hook_id_and_hook_record_round_trip_json() {
+        let id = HookId::new();
+        let id_str = id.to_string();
+        assert_eq!(id_str.parse::<HookId>().ok(), Some(id));
+        assert!("not-a-uuid".parse::<HookId>().is_err());
+
+        let id_json = serde_json::to_string(&id).ok();
+        assert_eq!(id_json, Some(format!("\"{id}\"")));
+        assert_eq!(
+            id_json.and_then(|j| serde_json::from_str::<HookId>(&j).ok()),
+            Some(id)
+        );
+
+        let minimal = HookRecord {
+            id,
+            name: "Notify".to_owned(),
+            event_kind: EventKind::MediaAdded,
+            command: "echo {media_id}".to_owned(),
+            enabled: true,
+            last_run_at_ms: None,
+            last_status: None,
+            last_error: None,
+            created_at_ms: 1_700_000_000_000,
+        };
+        let min_json = serde_json::to_string(&minimal).ok();
+        assert!(min_json.as_deref().is_some_and(|j| {
+            !j.contains("\"last_run_at_ms\"")
+                && !j.contains("\"last_status\"")
+                && !j.contains("\"last_error\"")
+        }));
+        assert_eq!(
+            min_json.and_then(|j| serde_json::from_str::<HookRecord>(&j).ok()),
+            Some(minimal)
+        );
+
+        let full = HookRecord {
+            id: HookId::new(),
+            name: "Transcribe".to_owned(),
+            event_kind: EventKind::TranscriptMissing,
+            command: "spool transcript {media_id}".to_owned(),
+            enabled: false,
+            last_run_at_ms: Some(1_700_000_005_000),
+            last_status: Some("failed".to_owned()),
+            last_error: Some("exit 1".to_owned()),
+            created_at_ms: 1_700_000_000_000,
+        };
+        assert_eq!(
+            serde_json::to_string(&full)
+                .ok()
+                .and_then(|j| serde_json::from_str::<HookRecord>(&j).ok()),
+            Some(full)
         );
     }
 }

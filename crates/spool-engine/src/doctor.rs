@@ -691,7 +691,10 @@ fn default_search_dirs() -> Vec<PathBuf> {
     }
 
     if let Some(home) = std::env::var_os("HOME") {
-        push_unique(&mut dirs, PathBuf::from(home).join(".bun/bin"));
+        let home = PathBuf::from(home);
+        push_unique(&mut dirs, home.join(".bun/bin"));
+        push_unique(&mut dirs, home.join(".local/share/mise/shims"));
+        push_unique(&mut dirs, home.join(".local/bin"));
     }
 
     if let Some(path_var) = std::env::var_os("PATH") {
@@ -1107,6 +1110,24 @@ mod tests {
     fn default_spool_bin_dir_ends_with_spool_bin() {
         if let Some(dir) = default_spool_bin_dir() {
             assert!(dir.ends_with(".local/share/spool/bin"));
+        }
+    }
+
+    #[test]
+    fn default_search_dirs_include_mise_shims_and_local_bin_when_home_set() {
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            let dirs = ToolDoctor::standard().search_dirs().to_vec();
+            let bun_idx = dirs.iter().position(|d| d == &home.join(".bun/bin"));
+            let mise_idx = dirs
+                .iter()
+                .position(|d| d == &home.join(".local/share/mise/shims"));
+            let local_bin_idx = dirs.iter().position(|d| d == &home.join(".local/bin"));
+            assert!(bun_idx.is_some());
+            assert!(mise_idx.is_some());
+            assert!(local_bin_idx.is_some());
+            assert!(mise_idx > bun_idx);
+            assert!(local_bin_idx > mise_idx);
         }
     }
 

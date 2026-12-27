@@ -7,6 +7,7 @@ use thiserror::Error;
 
 pub mod doctor;
 pub mod ffmpeg;
+pub mod hooks;
 pub mod process;
 pub mod seams;
 pub mod transcribe;
@@ -19,6 +20,10 @@ pub use doctor::{
 pub use ffmpeg::{
     AudioExtractFormat, FrameExtractOptions, build_extract_audio_args, build_single_frame_args,
     clip_media, extract_audio, extract_frames, extract_frames_with_duration, probe_media_codec,
+};
+pub use hooks::{
+    DEFAULT_HOOK_TIMEOUT, HookContext, MAX_HOOK_OUTPUT_BYTES, expand_hook_argv, run_hook_command,
+    validate_hook_command,
 };
 pub use process::{CommandOutput, CommandSpec, run_command, run_command_streaming};
 pub use seams::{read_url_from_shelf, resolve_route_proxy, run_offload_grab, send_text_to_shelf};
