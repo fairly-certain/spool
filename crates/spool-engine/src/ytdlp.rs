@@ -776,10 +776,34 @@ pub fn probe_url_with_options(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Result<MediaProbe, EngineError> {
+    probe_url_with_options_and_js_runtime(yt_dlp, url, proxy, None, cookies, timeout, cancel)
+}
+
+fn probe_url_with_options_and_js_runtime(
+    yt_dlp: &Path,
+    url: &Url,
+    proxy: Option<&str>,
+    js_runtime: Option<(ToolKind, &Path)>,
+    cookies: BrowserCookies,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<MediaProbe, EngineError> {
     let safe_proxy = validate_optional_proxy(proxy)?;
+    let mut args = build_probe_args(url);
+    if let Some((tool, path)) = js_runtime {
+        let insert_at = args
+            .iter()
+            .rposition(|arg| arg == "--")
+            .unwrap_or(args.len());
+        args.insert(insert_at, "--js-runtimes".to_owned());
+        args.insert(
+            insert_at + 1,
+            format!("{}:{}", tool.binary_name(), path.display()),
+        );
+    }
     let spec = CommandSpec {
         program: yt_dlp.to_path_buf(),
-        args: with_cookies_from_browser(with_proxy_arg(build_probe_args(url), safe_proxy), cookies),
+        args: with_cookies_from_browser(with_proxy_arg(args, safe_proxy), cookies),
         cwd: None,
         timeout,
         max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
@@ -1212,8 +1236,86 @@ pub fn fetch_subtitles_with_js_runtime(
     )
 }
 
+/// Picks the best exact subtitle language tag from `available` matching `requested`.
+///
+/// Priority order:
+/// 1. Exact case-insensitive match (e.g. `"en"` -> `"en"` or `"EN"`)
+/// 2. `{lang}-orig` then `{lang}_orig`
+/// 3. `{lang}-US` (case-insensitive)
+/// 4. `{lang}-GB` (case-insensitive)
+/// 5. First `{lang}-*` or `{lang}_*` variant (ignoring tags where `lang` is not the prefix,
+///    such as `"ab-en"` or `"eng"`).
+#[must_use]
+pub fn pick_matching_subtitle_lang(requested: &str, available: &[String]) -> Option<String> {
+    let req = requested.trim();
+    if req.is_empty() {
+        return None;
+    }
+
+    let mut best: Option<(u8, &str)> = None;
+    for raw_tag in available {
+        let tag = raw_tag.trim();
+        if tag.is_empty() {
+            continue;
+        }
+        let rank = if tag.eq_ignore_ascii_case(req) {
+            0
+        } else if let Some(rest) = strip_ascii_prefix_ignore_case(tag, req) {
+            if let Some(sub) = rest.strip_prefix('-') {
+                if sub.is_empty() {
+                    continue;
+                }
+                if sub.eq_ignore_ascii_case("orig") {
+                    1
+                } else if sub.eq_ignore_ascii_case("us") {
+                    3
+                } else if sub.eq_ignore_ascii_case("gb") {
+                    4
+                } else {
+                    5
+                }
+            } else if let Some(sub) = rest.strip_prefix('_') {
+                if sub.is_empty() {
+                    continue;
+                }
+                if sub.eq_ignore_ascii_case("orig") {
+                    2
+                } else {
+                    5
+                }
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+
+        if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+            best = Some((rank, tag));
+            if rank == 0 {
+                break;
+            }
+        }
+    }
+
+    best.map(|(_, tag)| tag.to_owned())
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
+}
+
+fn is_bare_subtitle_lang(lang: &str) -> bool {
+    !lang.is_empty() && !lang.contains([',', '-', '_', '.'])
+}
+
 /// Runs `yt-dlp` to download subtitles for `url` using an explicit JS runtime and optional
 /// `--cookies-from-browser`.
+///
+/// When an exact bare base code (such as `"en"`) produces no subtitle file, probes available
+/// subtitle tags and retries once with the best exact matching regional variant (such as `"en-US"`).
 pub fn fetch_subtitles_with_cookies(
     yt_dlp_path: &Path,
     url: &Url,
@@ -1225,21 +1327,55 @@ pub fn fetch_subtitles_with_cookies(
 ) -> Result<FetchedSubtitles, EngineError> {
     let valid_lang = spool_core::validate_sub_langs(language)?;
     let output_template = work_dir.join("%(id)s.%(ext)s");
-    let spec = CommandSpec {
-        program: yt_dlp_path.to_path_buf(),
-        args: with_cookies_from_browser(
-            build_subtitle_args_with_js_runtime(url, valid_lang, &output_template, js_runtime),
-            cookies,
-        ),
-        cwd: None,
-        timeout: SUBTITLE_TIMEOUT,
-        max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
-        max_stderr_bytes: DEFAULT_MAX_STDERR_BYTES,
+    let run_sub_fetch = |sub_lang: &str| -> Result<(), EngineError> {
+        let spec = CommandSpec {
+            program: yt_dlp_path.to_path_buf(),
+            args: with_cookies_from_browser(
+                build_subtitle_args_with_js_runtime(url, sub_lang, &output_template, js_runtime),
+                cookies,
+            ),
+            cwd: None,
+            timeout: SUBTITLE_TIMEOUT,
+            max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
+            max_stderr_bytes: DEFAULT_MAX_STDERR_BYTES,
+        };
+        run_command(&spec, cancel)?;
+        Ok(())
     };
 
-    run_command(&spec, cancel)?;
+    run_sub_fetch(valid_lang)?;
 
-    let path = find_subtitle_file(work_dir)?.ok_or_else(|| EngineError::ParseError {
+    let mut chosen_lang = valid_lang.to_owned();
+    let mut found_path = find_subtitle_file(work_dir, valid_lang)?;
+
+    if found_path.is_none() && is_bare_subtitle_lang(valid_lang) {
+        let probe_result = probe_url_with_options_and_js_runtime(
+            yt_dlp_path,
+            url,
+            None,
+            js_runtime,
+            cookies,
+            SUBTITLE_TIMEOUT,
+            cancel,
+        );
+        match probe_result {
+            Ok(probe) => {
+                if let Some(matched) =
+                    pick_matching_subtitle_lang(valid_lang, &probe.subtitle_languages)
+                    && matched != valid_lang
+                    && let Ok(safe_matched) = spool_core::validate_sub_langs(&matched)
+                {
+                    run_sub_fetch(safe_matched)?;
+                    chosen_lang = safe_matched.to_owned();
+                    found_path = find_subtitle_file(work_dir, safe_matched)?;
+                }
+            }
+            Err(err @ EngineError::Cancelled { .. }) => return Err(err),
+            Err(_) => {}
+        }
+    }
+
+    let path = found_path.ok_or_else(|| EngineError::ParseError {
         context: "subtitles".to_owned(),
         detail: "no subtitles available for requested language".to_owned(),
     })?;
@@ -1249,7 +1385,7 @@ pub fn fetch_subtitles_with_cookies(
         detail: err.to_string(),
     })?;
 
-    let detected_lang = extract_subtitle_language(&path).unwrap_or_else(|| language.to_owned());
+    let detected_lang = extract_subtitle_language(&path).unwrap_or(chosen_lang);
 
     Ok(FetchedSubtitles {
         language: detected_lang,
@@ -1348,7 +1484,10 @@ pub fn fetch_thumbnail(thumbnail_url: &str, dest_path: &Path) -> Result<PathBuf,
     Ok(dest_path.to_path_buf())
 }
 
-fn find_subtitle_file(work_dir: &Path) -> Result<Option<PathBuf>, EngineError> {
+fn find_subtitle_file(
+    work_dir: &Path,
+    preferred_lang: &str,
+) -> Result<Option<PathBuf>, EngineError> {
     let entries = std::fs::read_dir(work_dir).map_err(|err| EngineError::Io {
         context: format!("reading subtitle directory '{}'", work_dir.display()),
         detail: err.to_string(),
@@ -1380,6 +1519,26 @@ fn find_subtitle_file(work_dir: &Path) -> Result<Option<PathBuf>, EngineError> {
 
     vtt_files.sort();
     srt_files.sort();
+
+    let preferred = preferred_lang.trim();
+    let pick_by = |files: &[PathBuf], matcher: &dyn Fn(&str) -> bool| -> Option<PathBuf> {
+        files
+            .iter()
+            .find(|p| extract_subtitle_language(p).is_some_and(|lang| matcher(&lang)))
+            .cloned()
+    };
+
+    if !preferred.is_empty() {
+        let exact = |lang: &str| lang == preferred;
+        let ci = |lang: &str| lang.eq_ignore_ascii_case(preferred);
+        if let Some(found) = pick_by(&vtt_files, &exact)
+            .or_else(|| pick_by(&vtt_files, &ci))
+            .or_else(|| pick_by(&srt_files, &exact))
+            .or_else(|| pick_by(&srt_files, &ci))
+        {
+            return Ok(Some(found));
+        }
+    }
 
     Ok(vtt_files
         .into_iter()
@@ -1639,6 +1798,146 @@ spool-progress:finished|1024|1024|NA|NA|NA
         assert_eq!(fetched.language, "en");
         assert_eq!(fetched.path, sub_path);
         assert!(fetched.raw.contains("Hello world"));
+    }
+
+    #[test]
+    fn pick_matching_subtitle_lang_follows_priority_and_prefix_rules() {
+        let s = |v: &str| v.to_owned();
+
+        assert_eq!(
+            pick_matching_subtitle_lang("en", &[s("en-US"), s("fr"), s("en")]),
+            Some(s("en"))
+        );
+        assert_eq!(
+            pick_matching_subtitle_lang("en", &[s("en-US"), s("EN")]),
+            Some(s("EN"))
+        );
+        assert_eq!(
+            pick_matching_subtitle_lang("en", &[s("en-US"), s("en-orig")]),
+            Some(s("en-orig"))
+        );
+        assert_eq!(
+            pick_matching_subtitle_lang("en", &[s("en_orig"), s("en-orig")]),
+            Some(s("en-orig"))
+        );
+        assert_eq!(
+            pick_matching_subtitle_lang("en", &[s("en-GB"), s("en_orig")]),
+            Some(s("en_orig"))
+        );
+        assert_eq!(
+            pick_matching_subtitle_lang("en", &[s("en-GB"), s("en-US")]),
+            Some(s("en-US"))
+        );
+        assert_eq!(
+            pick_matching_subtitle_lang("en", &[s("en-AU"), s("en-GB")]),
+            Some(s("en-GB"))
+        );
+        assert_eq!(
+            pick_matching_subtitle_lang("en", &[s("en-AU"), s("en-CA")]),
+            Some(s("en-AU"))
+        );
+        assert_eq!(
+            pick_matching_subtitle_lang("en", &[s("ab-en"), s("eng"), s("en-"), s("fr")]),
+            None
+        );
+        assert_eq!(pick_matching_subtitle_lang("  ", &[s("en")]), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture creates a fake yt-dlp script inside a TempDir"
+    )]
+    fn fetch_subtitles_retries_with_regional_variant_when_exact_bare_code_misses() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let script_path = dir.path().join("fake-yt-dlp-regional.sh");
+        let work_dir = dir.path().join("work");
+        let log_path = dir.path().join("calls.log");
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let sub_path = work_dir.join("8oxekrSRzWc.en-US.vtt");
+        let body = format!(
+            "#!/bin/sh
+echo \"$*\" >> '{log}'
+case \"$*\" in
+  *--dump-json*)
+    printf '{{\"id\":\"8oxekrSRzWc\",\"webpage_url\":\"https://example.com/watch?v=8oxekrSRzWc\",\"title\":\"Regional\",\"subtitles\":{{\"en-US\":[],\"es\":[]}}}}\\n'
+    exit 0
+    ;;
+  *\"--sub-langs en-US\"*)
+    cat <<'EOF' > '{sub}'
+WEBVTT
+
+00:00:00.000 --> 00:00:02.000
+Hello regional world
+EOF
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+",
+            log = log_path.display(),
+            sub = sub_path.display()
+        );
+        std::fs::write(&script_path, body).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let url = Url::parse("https://example.com/watch?v=8oxekrSRzWc").unwrap();
+        let fetched = fetch_subtitles_with_cookies(
+            &script_path,
+            &url,
+            "en",
+            &work_dir,
+            Some((ToolKind::Deno, Path::new("/opt/homebrew/bin/deno"))),
+            BrowserCookies::None,
+            None,
+        )
+        .expect("should fall back to en-US");
+
+        assert_eq!(fetched.language, "en-US");
+        assert_eq!(fetched.path, sub_path);
+        assert!(fetched.raw.contains("Hello regional world"));
+
+        let calls = std::fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = calls.lines().collect();
+        assert_eq!(lines.len(), 3, "expected exact fetch, probe, retry fetch");
+        assert!(lines[0].contains("--sub-langs en "));
+        assert!(lines[1].contains("--dump-json"));
+        assert!(lines[1].contains("--js-runtimes deno:/opt/homebrew/bin/deno"));
+        assert!(lines[2].contains("--sub-langs en-US"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture creates a fake yt-dlp script inside a TempDir"
+    )]
+    fn find_subtitle_file_prefers_requested_language_tag() {
+        let dir = TempDir::new().unwrap();
+        let es_vtt = dir.path().join("vid.es.vtt");
+        let en_srt = dir.path().join("vid.en.srt");
+        let en_us_vtt = dir.path().join("vid.en-US.vtt");
+        std::fs::write(&es_vtt, "WEBVTT\n").unwrap();
+        std::fs::write(&en_srt, "1\n").unwrap();
+        std::fs::write(&en_us_vtt, "WEBVTT\n").unwrap();
+
+        assert_eq!(find_subtitle_file(dir.path(), "en").unwrap(), Some(en_srt));
+        assert_eq!(
+            find_subtitle_file(dir.path(), "en-US").unwrap(),
+            Some(en_us_vtt.clone())
+        );
+        assert_eq!(
+            find_subtitle_file(dir.path(), "fr").unwrap(),
+            Some(en_us_vtt)
+        );
     }
 
     #[cfg(unix)]

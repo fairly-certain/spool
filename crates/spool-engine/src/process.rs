@@ -191,10 +191,15 @@ fn run_command_inner(
 
     let exit_code = exit_status.code().unwrap_or(-1);
     if exit_code != 0 {
+        let diagnostic = if stderr.data.trim().is_empty() && !stdout.data.trim().is_empty() {
+            stdout.data
+        } else {
+            stderr.data
+        };
         return Err(EngineError::ProcessFailed {
             program: spec.program.clone(),
             exit_code,
-            stderr: stderr.data,
+            stderr: diagnostic,
         });
     }
 

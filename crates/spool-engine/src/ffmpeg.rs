@@ -1,6 +1,8 @@
 //! `ffmpeg` argument builders and runners for clipping and bounded keyframe extraction.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -548,19 +550,241 @@ fn build_interval_timestamps(
     out
 }
 
+/// Supported audio output formats for [`extract_audio`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioExtractFormat {
+    Wav,
+    M4a,
+    Mp3,
+    Flac,
+}
+
+impl AudioExtractFormat {
+    /// Returns the canonical lowercase format name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Wav => "wav",
+            Self::M4a => "m4a",
+            Self::Mp3 => "mp3",
+            Self::Flac => "flac",
+        }
+    }
+
+    /// Returns the file extension (without leading dot) for this format.
+    #[must_use]
+    pub const fn extension(self) -> &'static str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for AudioExtractFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AudioExtractFormat {
+    type Err = EngineError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "wav" => Ok(Self::Wav),
+            "m4a" => Ok(Self::M4a),
+            "mp3" => Ok(Self::Mp3),
+            "flac" => Ok(Self::Flac),
+            other => Err(EngineError::InvalidArgument(format!(
+                "unsupported audio extract format '{other}'; expected wav, m4a, mp3, or flac"
+            ))),
+        }
+    }
+}
+
+/// Builds `ffmpeg` arguments for extracting audio from a local media file.
+///
+/// When `mono_16k` is `true`, resamples to 16 kHz mono (`-ar 16000 -ac 1`) for Whisper / STT.
+pub fn build_extract_audio_args(
+    input: &Path,
+    output: &Path,
+    format: AudioExtractFormat,
+    mono_16k: bool,
+) -> Result<Vec<String>, EngineError> {
+    let input_str = validate_ffmpeg_path(input, "input path")?;
+    let output_str = validate_ffmpeg_path(output, "output path")?;
+
+    let mut args = vec![
+        "-hide_banner".to_owned(),
+        "-loglevel".to_owned(),
+        "error".to_owned(),
+        "-y".to_owned(),
+        "-protocol_whitelist".to_owned(),
+        "file".to_owned(),
+        "-i".to_owned(),
+        input_str,
+        "-vn".to_owned(),
+    ];
+
+    if mono_16k {
+        args.push("-ar".to_owned());
+        args.push("16000".to_owned());
+        args.push("-ac".to_owned());
+        args.push("1".to_owned());
+    }
+
+    match format {
+        AudioExtractFormat::Wav => {
+            args.push("-c:a".to_owned());
+            args.push("pcm_s16le".to_owned());
+        }
+        AudioExtractFormat::M4a => {
+            args.push("-c:a".to_owned());
+            args.push("aac".to_owned());
+            args.push("-b:a".to_owned());
+            args.push("192k".to_owned());
+            args.push("-movflags".to_owned());
+            args.push("+faststart".to_owned());
+        }
+        AudioExtractFormat::Mp3 => {
+            args.push("-c:a".to_owned());
+            args.push("libmp3lame".to_owned());
+            args.push("-q:a".to_owned());
+            args.push("2".to_owned());
+        }
+        AudioExtractFormat::Flac => {
+            args.push("-c:a".to_owned());
+            args.push("flac".to_owned());
+        }
+    }
+
+    args.push(output_str);
+    Ok(args)
+}
+
+/// Extracts an audio track from a local media file using `ffmpeg`.
+///
+/// Creates parent directories if needed and verifies the produced output file is non-empty.
+pub fn extract_audio(
+    ffmpeg_path: &Path,
+    input: &Path,
+    output: &Path,
+    format: AudioExtractFormat,
+    mono_16k: bool,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<PathBuf, EngineError> {
+    let args = build_extract_audio_args(input, output, format, mono_16k)?;
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|err| EngineError::Io {
+            context: format!("creating audio output directory '{}'", parent.display()),
+            detail: err.to_string(),
+        })?;
+    }
+
+    let spec = CommandSpec {
+        program: ffmpeg_path.to_path_buf(),
+        args,
+        cwd: None,
+        timeout,
+        max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
+        max_stderr_bytes: DEFAULT_MAX_STDERR_BYTES,
+    };
+    run_command(&spec, cancel)?;
+
+    let meta = std::fs::metadata(output).map_err(|err| EngineError::Io {
+        context: format!("verifying extracted audio '{}'", output.display()),
+        detail: err.to_string(),
+    })?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(EngineError::Io {
+            context: format!("verifying extracted audio '{}'", output.display()),
+            detail: "extracted audio file is empty".to_owned(),
+        });
+    }
+
+    Ok(output.to_path_buf())
+}
+
+/// Probes the primary codec name of a local media file using `ffprobe`.
+///
+/// Checks the first video stream (`v:0`) first, falling back to the first audio stream (`a:0`)
+/// for audio-only containers. Returns the trimmed lowercase codec name (for example `"h264"`,
+/// `"av1"`, or `"pcm_s16le"`).
+#[must_use]
+pub fn probe_media_codec(
+    ffmpeg_or_ffprobe_path: &Path,
+    input: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Option<String> {
+    let input_str = validate_ffmpeg_path(input, "input path").ok()?;
+    let ffprobe = resolve_ffprobe_path(ffmpeg_or_ffprobe_path);
+
+    let probe_stream = |selector: &str| -> Option<String> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return None;
+        }
+        let spec = CommandSpec {
+            program: ffprobe.clone(),
+            args: vec![
+                "-v".to_owned(),
+                "error".to_owned(),
+                "-protocol_whitelist".to_owned(),
+                "file".to_owned(),
+                "-select_streams".to_owned(),
+                selector.to_owned(),
+                "-show_entries".to_owned(),
+                "stream=codec_name".to_owned(),
+                "-of".to_owned(),
+                "default=noprint_wrappers=1:nokey=1".to_owned(),
+                "--".to_owned(),
+                input_str.clone(),
+            ],
+            cwd: None,
+            timeout: Duration::from_secs(10),
+            max_stdout_bytes: 4096,
+            max_stderr_bytes: 4096,
+        };
+        let out = run_command(&spec, cancel).ok()?;
+        out.stdout
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(str::to_ascii_lowercase)
+    };
+
+    probe_stream("v:0").or_else(|| probe_stream("a:0"))
+}
+
+fn resolve_ffprobe_path(ffmpeg_or_ffprobe_path: &Path) -> PathBuf {
+    let file_name = ffmpeg_or_ffprobe_path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str);
+    if file_name.is_some_and(|name| {
+        name.eq_ignore_ascii_case("ffprobe") || name.eq_ignore_ascii_case("ffprobe.exe")
+    }) {
+        return ffmpeg_or_ffprobe_path.to_path_buf();
+    }
+    let sibling_name = if file_name.is_some_and(|name| name.to_ascii_lowercase().ends_with(".exe"))
+    {
+        "ffprobe.exe"
+    } else {
+        "ffprobe"
+    };
+    let sibling = ffmpeg_or_ffprobe_path.with_file_name(sibling_name);
+    if sibling.is_file() {
+        sibling
+    } else {
+        PathBuf::from("ffprobe")
+    }
+}
+
 fn probe_media_duration_seconds(
     ffmpeg: &Path,
     input: &Path,
     cancel: Option<&AtomicBool>,
 ) -> Option<f64> {
-    let ffprobe = {
-        let sibling = ffmpeg.with_file_name("ffprobe");
-        if sibling.is_file() {
-            sibling
-        } else {
-            PathBuf::from("ffprobe")
-        }
-    };
+    let ffprobe = resolve_ffprobe_path(ffmpeg);
     let input_str = validate_ffmpeg_path(input, "input path").ok()?;
     let spec = CommandSpec {
         program: ffprobe,
@@ -890,5 +1114,157 @@ mod tests {
         assert!(!should_use_fast_seek_for_interval(30, None, 2));
         assert!(should_use_fast_seek_for_interval(15, Some(60.0), 4));
         assert!(should_use_fast_seek_for_interval(15, None, 3));
+    }
+
+    #[test]
+    fn audio_extract_format_round_trips_and_builds_expected_args() {
+        for (raw, expected) in [
+            ("wav", AudioExtractFormat::Wav),
+            ("M4A", AudioExtractFormat::M4a),
+            (" mp3 ", AudioExtractFormat::Mp3),
+            ("flac", AudioExtractFormat::Flac),
+        ] {
+            let parsed: AudioExtractFormat = raw.parse().expect("valid audio format");
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.to_string(), parsed.as_str());
+            assert_eq!(parsed.extension(), parsed.as_str());
+        }
+        assert!("ogg".parse::<AudioExtractFormat>().is_err());
+
+        let wav = build_extract_audio_args(
+            Path::new("in.mp4"),
+            Path::new("out.wav"),
+            AudioExtractFormat::Wav,
+            true,
+        )
+        .expect("wav args succeed");
+        assert!(wav.windows(2).any(|w| w == ["-protocol_whitelist", "file"]));
+        assert!(wav.contains(&"-vn".to_owned()));
+        assert!(wav.windows(2).any(|w| w == ["-ar", "16000"]));
+        assert!(wav.windows(2).any(|w| w == ["-ac", "1"]));
+        assert!(wav.windows(2).any(|w| w == ["-c:a", "pcm_s16le"]));
+        assert_eq!(wav.last().map(String::as_str), Some("out.wav"));
+
+        let m4a = build_extract_audio_args(
+            Path::new("in.mp4"),
+            Path::new("out.m4a"),
+            AudioExtractFormat::M4a,
+            false,
+        )
+        .expect("m4a args succeed");
+        assert!(!m4a.contains(&"-ar".to_owned()));
+        assert!(m4a.windows(2).any(|w| w == ["-c:a", "aac"]));
+        assert!(m4a.windows(2).any(|w| w == ["-b:a", "192k"]));
+        assert!(m4a.windows(2).any(|w| w == ["-movflags", "+faststart"]));
+
+        let mp3 = build_extract_audio_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp3"),
+            AudioExtractFormat::Mp3,
+            false,
+        )
+        .expect("mp3 args succeed");
+        assert!(mp3.windows(2).any(|w| w == ["-c:a", "libmp3lame"]));
+        assert!(mp3.windows(2).any(|w| w == ["-q:a", "2"]));
+
+        let flac = build_extract_audio_args(
+            Path::new("in.mp4"),
+            Path::new("out.flac"),
+            AudioExtractFormat::Flac,
+            false,
+        )
+        .expect("flac args succeed");
+        assert!(flac.windows(2).any(|w| w == ["-c:a", "flac"]));
+
+        assert!(matches!(
+            build_extract_audio_args(
+                Path::new("-bad.mp4"),
+                Path::new("out.wav"),
+                AudioExtractFormat::Wav,
+                true,
+            ),
+            Err(EngineError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            build_extract_audio_args(
+                Path::new("in.mp4"),
+                Path::new("bad\n.wav"),
+                AudioExtractFormat::Wav,
+                true,
+            ),
+            Err(EngineError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn probe_media_codec_and_extract_audio_real_ffmpeg_smoke_test_if_available() {
+        let ffmpeg = [
+            "/opt/homebrew/bin/ffmpeg",
+            "/usr/local/bin/ffmpeg",
+            "/usr/bin/ffmpeg",
+        ]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.is_file());
+        let Some(ffmpeg) = ffmpeg else {
+            return;
+        };
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let video = dir.path().join("sample.mp4");
+        let make = CommandSpec {
+            program: ffmpeg.to_path_buf(),
+            args: vec![
+                "-hide_banner".to_owned(),
+                "-loglevel".to_owned(),
+                "error".to_owned(),
+                "-y".to_owned(),
+                "-f".to_owned(),
+                "lavfi".to_owned(),
+                "-i".to_owned(),
+                "testsrc=duration=1:size=160x120:rate=10".to_owned(),
+                "-f".to_owned(),
+                "lavfi".to_owned(),
+                "-i".to_owned(),
+                "sine=frequency=440:duration=1".to_owned(),
+                "-c:v".to_owned(),
+                "libx264".to_owned(),
+                "-pix_fmt".to_owned(),
+                "yuv420p".to_owned(),
+                "-c:a".to_owned(),
+                "aac".to_owned(),
+                "-shortest".to_owned(),
+                video.display().to_string(),
+            ],
+            cwd: None,
+            timeout: Duration::from_secs(15),
+            max_stdout_bytes: 4096,
+            max_stderr_bytes: 4096,
+        };
+        if run_command(&make, None).is_err() {
+            return;
+        }
+
+        assert_eq!(
+            probe_media_codec(ffmpeg, &video, None).as_deref(),
+            Some("h264")
+        );
+
+        let wav = dir.path().join("nested").join("audio.wav");
+        let produced = extract_audio(
+            ffmpeg,
+            &video,
+            &wav,
+            AudioExtractFormat::Wav,
+            true,
+            Duration::from_secs(15),
+            None,
+        )
+        .expect("extract_audio wav should succeed");
+        assert_eq!(produced, wav);
+        assert_eq!(
+            probe_media_codec(ffmpeg, &wav, None).as_deref(),
+            Some("pcm_s16le")
+        );
     }
 }

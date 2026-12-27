@@ -9,6 +9,7 @@ pub mod doctor;
 pub mod ffmpeg;
 pub mod process;
 pub mod seams;
+pub mod transcribe;
 pub mod ytdlp;
 
 pub use doctor::{
@@ -16,11 +17,12 @@ pub use doctor::{
     parse_tool_version,
 };
 pub use ffmpeg::{
-    FrameExtractOptions, build_single_frame_args, clip_media, extract_frames,
-    extract_frames_with_duration,
+    AudioExtractFormat, FrameExtractOptions, build_extract_audio_args, build_single_frame_args,
+    clip_media, extract_audio, extract_frames, extract_frames_with_duration, probe_media_codec,
 };
 pub use process::{CommandOutput, CommandSpec, run_command, run_command_streaming};
 pub use seams::{read_url_from_shelf, resolve_route_proxy, run_offload_grab, send_text_to_shelf};
+pub use transcribe::{resolve_transcriber_spec, run_external_transcriber};
 pub use ytdlp::{
     FetchedSubtitles, GrabResult, InlineMediaMeta, META_PRINT_TEMPLATE, PROGRESS_TEMPLATE,
     SinglePassGrabOutcome, build_format_args, build_grab_args, build_grab_args_full,
@@ -30,8 +32,8 @@ pub use ytdlp::{
     grab_url_full, grab_url_routed, grab_url_routed_with_js_runtime, grab_url_single_pass,
     grab_url_with_cookies, grab_url_with_output, list_playlist_entries, parse_filepath_from_stdout,
     parse_inline_meta_line, parse_playlist_ndjson, parse_probe_json, parse_progress_line,
-    probe_url, probe_url_routed, probe_url_with_options, with_cookies_from_browser,
-    with_ffmpeg_location, with_proxy_arg,
+    pick_matching_subtitle_lang, probe_url, probe_url_routed, probe_url_with_options,
+    with_cookies_from_browser, with_ffmpeg_location, with_proxy_arg,
 };
 
 /// Engine errors returned by `spool-engine`.
