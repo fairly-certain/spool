@@ -3,6 +3,7 @@
 //! Leaf crate with zero OS, UI, SQLite, or async runtime dependencies.
 
 use std::fmt;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -641,6 +642,156 @@ pub struct PlaylistEntry {
     pub title: String,
 }
 
+/// Durable event kind emitted into the SQLite event log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    JobQueued,
+    JobStateChanged,
+    MediaAdded,
+    MediaDeleted,
+    TranscriptSaved,
+    TranscriptMissing,
+    ClipCreated,
+    SubFound,
+    Trigger,
+}
+
+impl EventKind {
+    /// Returns the stable `snake_case` wire/storage string for this event kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::JobQueued => "job_queued",
+            Self::JobStateChanged => "job_state_changed",
+            Self::MediaAdded => "media_added",
+            Self::MediaDeleted => "media_deleted",
+            Self::TranscriptSaved => "transcript_saved",
+            Self::TranscriptMissing => "transcript_missing",
+            Self::ClipCreated => "clip_created",
+            Self::SubFound => "sub_found",
+            Self::Trigger => "trigger",
+        }
+    }
+}
+
+impl fmt::Display for EventKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Error returned when parsing an unknown [`EventKind`] string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseEventKindError(pub String);
+
+impl fmt::Display for ParseEventKindError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "unknown event kind: {}", self.0)
+    }
+}
+
+impl std::error::Error for ParseEventKindError {}
+
+impl FromStr for EventKind {
+    type Err = ParseEventKindError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "job_queued" => Ok(Self::JobQueued),
+            "job_state_changed" => Ok(Self::JobStateChanged),
+            "media_added" => Ok(Self::MediaAdded),
+            "media_deleted" => Ok(Self::MediaDeleted),
+            "transcript_saved" => Ok(Self::TranscriptSaved),
+            "transcript_missing" => Ok(Self::TranscriptMissing),
+            "clip_created" => Ok(Self::ClipCreated),
+            "sub_found" => Ok(Self::SubFound),
+            "trigger" => Ok(Self::Trigger),
+            other => Err(ParseEventKindError(other.to_owned())),
+        }
+    }
+}
+
+/// Durable event row persisted in the Spool event log and streamed to subscribers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpoolEvent {
+    pub seq: i64,
+    pub event_id: String,
+    pub at_ms: i64,
+    pub kind: EventKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<JobId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_id: Option<MediaId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_id: Option<ClipId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Client subscription filter sent when attaching to the live event push stream.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscribeRequest {
+    #[serde(default)]
+    pub after_seq: Option<i64>,
+    #[serde(default)]
+    pub boot_epoch: Option<u64>,
+    #[serde(default)]
+    pub kind: Option<EventKind>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub job_id: Option<JobId>,
+    #[serde(default)]
+    pub media_id: Option<MediaId>,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+/// Server-to-client frame emitted over the live event push socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PushFrame {
+    Ready { current_seq: i64, boot_epoch: u64 },
+    Item { event: SpoolEvent },
+    Lagged { earliest_seq: i64, boot_epoch: u64 },
+}
+
+/// Transport mechanism that satisfied a wait request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitTransport {
+    Durable,
+    Push,
+    Poll,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T signature"
+)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Structured result returned by event-waiting commands and MCP tools.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitOutcome {
+    pub timed_out: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lagged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_seq: Option<i64>,
+    pub cursor_seq: i64,
+    pub boot_epoch: u64,
+    pub transport: WaitTransport,
+    pub event: Option<SpoolEvent>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1064,6 +1215,186 @@ mod tests {
                 clip_count: 0,
                 transcript_updated_at_ms: None,
             })
+        );
+    }
+
+    #[test]
+    fn event_kind_as_str_display_from_str_and_serde_round_trip() {
+        let all = [
+            (EventKind::JobQueued, "job_queued"),
+            (EventKind::JobStateChanged, "job_state_changed"),
+            (EventKind::MediaAdded, "media_added"),
+            (EventKind::MediaDeleted, "media_deleted"),
+            (EventKind::TranscriptSaved, "transcript_saved"),
+            (EventKind::TranscriptMissing, "transcript_missing"),
+            (EventKind::ClipCreated, "clip_created"),
+            (EventKind::SubFound, "sub_found"),
+            (EventKind::Trigger, "trigger"),
+        ];
+        for (kind, expected) in all {
+            assert_eq!(kind.as_str(), expected);
+            assert_eq!(kind.to_string(), expected);
+            assert_eq!(expected.parse::<EventKind>(), Ok(kind));
+            let json = serde_json::to_string(&kind).ok();
+            assert_eq!(json, Some(format!("\"{expected}\"")));
+            if let Some(raw) = json {
+                assert_eq!(serde_json::from_str::<EventKind>(&raw).ok(), Some(kind));
+            }
+        }
+        assert_eq!(
+            "unknown_kind".parse::<EventKind>(),
+            Err(ParseEventKindError("unknown_kind".to_owned()))
+        );
+    }
+
+    #[test]
+    fn spool_event_round_trips_and_omits_none_fields() {
+        let minimal = SpoolEvent {
+            seq: 1,
+            event_id: "ev-1".to_owned(),
+            at_ms: 1_700_000_000_000,
+            kind: EventKind::Trigger,
+            job_id: None,
+            media_id: None,
+            clip_id: None,
+            source: None,
+            actor_name: None,
+            detail: None,
+        };
+        let min_json = serde_json::to_string(&minimal).ok();
+        assert_eq!(
+            min_json.as_deref(),
+            Some(r#"{"seq":1,"event_id":"ev-1","at_ms":1700000000000,"kind":"trigger"}"#)
+        );
+        assert_eq!(
+            min_json.and_then(|j| serde_json::from_str::<SpoolEvent>(&j).ok()),
+            Some(minimal)
+        );
+
+        let full = SpoolEvent {
+            seq: 42,
+            event_id: "ev-42".to_owned(),
+            at_ms: 1_700_000_001_000,
+            kind: EventKind::ClipCreated,
+            job_id: Some(JobId::new()),
+            media_id: Some(MediaId::new()),
+            clip_id: Some(ClipId::new()),
+            source: Some("cli".to_owned()),
+            actor_name: Some("claude".to_owned()),
+            detail: Some("/tmp/clip.mp4".to_owned()),
+        };
+        assert_eq!(
+            serde_json::to_string(&full)
+                .ok()
+                .and_then(|j| serde_json::from_str::<SpoolEvent>(&j).ok()),
+            Some(full)
+        );
+    }
+
+    #[test]
+    fn subscribe_request_push_frame_and_wait_outcome_round_trip_json() {
+        assert_eq!(
+            serde_json::from_str::<SubscribeRequest>("{}").ok(),
+            Some(SubscribeRequest::default())
+        );
+
+        let sub = SubscribeRequest {
+            after_seq: Some(10),
+            boot_epoch: Some(99),
+            kind: Some(EventKind::TranscriptSaved),
+            source: Some("watcher".to_owned()),
+            job_id: Some(JobId::new()),
+            media_id: Some(MediaId::new()),
+            label: Some("agent-1".to_owned()),
+        };
+        assert_eq!(
+            serde_json::to_string(&sub)
+                .ok()
+                .and_then(|j| serde_json::from_str::<SubscribeRequest>(&j).ok()),
+            Some(sub)
+        );
+
+        let event = SpoolEvent {
+            seq: 11,
+            event_id: "ev-11".to_owned(),
+            at_ms: 1_700_000_002_000,
+            kind: EventKind::TranscriptSaved,
+            job_id: None,
+            media_id: Some(MediaId::new()),
+            clip_id: None,
+            source: None,
+            actor_name: None,
+            detail: Some("en".to_owned()),
+        };
+
+        for frame in [
+            PushFrame::Ready {
+                current_seq: 11,
+                boot_epoch: 99,
+            },
+            PushFrame::Item {
+                event: event.clone(),
+            },
+            PushFrame::Lagged {
+                earliest_seq: 5,
+                boot_epoch: 99,
+            },
+        ] {
+            assert_eq!(
+                serde_json::to_string(&frame)
+                    .ok()
+                    .and_then(|j| serde_json::from_str::<PushFrame>(&j).ok()),
+                Some(frame)
+            );
+        }
+
+        for transport in [
+            WaitTransport::Durable,
+            WaitTransport::Push,
+            WaitTransport::Poll,
+        ] {
+            assert_eq!(
+                serde_json::to_string(&transport)
+                    .ok()
+                    .and_then(|j| serde_json::from_str::<WaitTransport>(&j).ok()),
+                Some(transport)
+            );
+        }
+
+        let outcome_default = WaitOutcome {
+            timed_out: false,
+            lagged: false,
+            earliest_seq: None,
+            cursor_seq: 11,
+            boot_epoch: 99,
+            transport: WaitTransport::Push,
+            event: Some(event),
+        };
+        let encoded = serde_json::to_string(&outcome_default).ok();
+        assert!(
+            encoded
+                .as_deref()
+                .is_some_and(|j| !j.contains("\"lagged\"") && !j.contains("\"earliest_seq\""))
+        );
+        assert_eq!(
+            encoded.and_then(|j| serde_json::from_str::<WaitOutcome>(&j).ok()),
+            Some(outcome_default)
+        );
+
+        let outcome_lagged = WaitOutcome {
+            timed_out: false,
+            lagged: true,
+            earliest_seq: Some(5),
+            cursor_seq: 5,
+            boot_epoch: 100,
+            transport: WaitTransport::Durable,
+            event: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&outcome_lagged)
+                .ok()
+                .and_then(|j| serde_json::from_str::<WaitOutcome>(&j).ok()),
+            Some(outcome_lagged)
         );
     }
 }

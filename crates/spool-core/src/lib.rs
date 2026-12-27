@@ -173,6 +173,93 @@ pub fn clean_subtitles(raw: &str) -> (Vec<TranscriptSegment>, String) {
     (segments, plain_text)
 }
 
+/// Parses `WebVTT`, SRT, or plain text transcript input and returns `(plain_text, segments)`.
+///
+/// Cue-based formats delegate to [`clean_subtitles`]. Plain text strips any UTF-8 BOM, trims
+/// each line, drops blank lines, joins non-empty lines with `\n`, and emits a single
+/// [`TranscriptSegment`] spanning `0..0` when non-empty.
+#[must_use]
+pub fn parse_transcript_text(raw: &str) -> (String, Vec<TranscriptSegment>) {
+    let stripped = raw.trim_start_matches('\u{feff}');
+    let trimmed = stripped.trim_start();
+    let is_cues = trimmed.starts_with("WEBVTT")
+        || trimmed
+            .lines()
+            .any(|line| parse_cue_timing(line.trim()).is_some());
+    if is_cues {
+        let (segments, plain_text) = clean_subtitles(raw);
+        return (plain_text, segments);
+    }
+
+    let mut plain_text = String::new();
+    for line in stripped.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !plain_text.is_empty() {
+            plain_text.push('\n');
+        }
+        plain_text.push_str(line);
+    }
+    if plain_text.is_empty() {
+        return (plain_text, Vec::new());
+    }
+    let segment = TranscriptSegment {
+        start_ms: 0,
+        end_ms: 0,
+        text: plain_text.clone(),
+    };
+    (plain_text, vec![segment])
+}
+
+/// Selects the best matching exact subtitle language tag for a bare request (e.g. `"en"`).
+///
+/// Priority (case-insensitive):
+/// 1. Exact match (`en`)
+/// 2. Original track (`en-orig` or `en_orig`)
+/// 3. Regional `en-US` / `en_US`, then `en-GB` / `en_GB`
+/// 4. Any other `{lang}-*` or `{lang}_*` variant (sorted deterministically; ignores targets like
+///    `ab-en` where `requested` is not the prefix).
+#[must_use]
+pub fn pick_matching_subtitle_lang<'a>(
+    requested: &str,
+    available: &'a [String],
+) -> Option<&'a str> {
+    let req = requested.trim().to_ascii_lowercase();
+    if req.is_empty() {
+        return None;
+    }
+
+    let mut best: Option<(u8, String, &'a str)> = None;
+    for candidate in available {
+        let tag = candidate.as_str();
+        let lower = tag.to_ascii_lowercase();
+        let rank = if lower == req {
+            0_u8
+        } else if let Some(rest) = lower.strip_prefix(&req)
+            && let Some(suffix) = rest.strip_prefix('-').or_else(|| rest.strip_prefix('_'))
+            && !suffix.is_empty()
+        {
+            match suffix {
+                "orig" => 1,
+                "us" => 2,
+                "gb" => 3,
+                _ => 4,
+            }
+        } else {
+            continue;
+        };
+
+        let replace = best
+            .as_ref()
+            .is_none_or(|(best_rank, best_lower, best_tag)| {
+                (rank, lower.as_str(), tag) < (*best_rank, best_lower.as_str(), *best_tag)
+            });
+        if replace {
+            best = Some((rank, lower, tag));
+        }
+    }
+
+    best.map(|(_, _, tag)| tag)
+}
+
 /// Parses a media timestamp in `SS`, `MM:SS`, or `HH:MM:SS` form into whole seconds.
 pub fn parse_timestamp_seconds(input: &str) -> Result<u64, CoreError> {
     let trimmed = input.trim();
@@ -1129,5 +1216,95 @@ Go raibh míle &amp; maith agat
                 },
             ]
         );
+    }
+
+    #[test]
+    fn parse_transcript_text_handles_vtt_srt_plain_blank_and_utf8() {
+        let vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:01.500\nHello VTT\n";
+        let (vtt_text, vtt_segs) = parse_transcript_text(vtt);
+        assert_eq!(vtt_text, "Hello VTT");
+        assert_eq!(
+            vtt_segs,
+            vec![TranscriptSegment {
+                start_ms: 0,
+                end_ms: 1_500,
+                text: "Hello VTT".to_owned(),
+            }]
+        );
+
+        let srt = "1\n00:00:02,000 --> 00:00:04,250\n<i>Hello</i> SRT\n";
+        let (srt_text, srt_segs) = parse_transcript_text(srt);
+        assert_eq!(srt_text, "Hello SRT");
+        assert_eq!(
+            srt_segs,
+            vec![TranscriptSegment {
+                start_ms: 2_000,
+                end_ms: 4_250,
+                text: "Hello SRT".to_owned(),
+            }]
+        );
+
+        let plain = "\u{feff}  First line ☘️ \n\n\n  Second 東京 line 🎉  \n  \nThird line\n";
+        let (plain_text, plain_segs) = parse_transcript_text(plain);
+        assert_eq!(plain_text, "First line ☘️\nSecond 東京 line 🎉\nThird line");
+        assert_eq!(
+            plain_segs,
+            vec![TranscriptSegment {
+                start_ms: 0,
+                end_ms: 0,
+                text: "First line ☘️\nSecond 東京 line 🎉\nThird line".to_owned(),
+            }]
+        );
+
+        let arrow_plain = "Stage a --> b transitions cleanly\nNext line";
+        let (arrow_text, arrow_segs) = parse_transcript_text(arrow_plain);
+        assert_eq!(arrow_text, "Stage a --> b transitions cleanly\nNext line");
+        assert_eq!(arrow_segs.len(), 1);
+        assert_eq!(arrow_segs[0].start_ms, 0);
+
+        let (empty_text, empty_segs) = parse_transcript_text("\u{feff}  \n\t\n");
+        assert_eq!(empty_text, "");
+        assert!(empty_segs.is_empty());
+    }
+
+    #[test]
+    fn pick_matching_subtitle_lang_follows_deterministic_priority() {
+        let langs =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_owned()).collect() };
+
+        assert_eq!(
+            pick_matching_subtitle_lang("en", &langs(&["en-US", "en", "en-orig"])),
+            Some("en")
+        );
+        assert_eq!(
+            pick_matching_subtitle_lang("en", &langs(&["en-GB", "en-orig", "en-US"])),
+            Some("en-orig")
+        );
+        assert_eq!(
+            pick_matching_subtitle_lang("en", &langs(&["en-GB", "en_orig"])),
+            Some("en_orig")
+        );
+        assert_eq!(
+            pick_matching_subtitle_lang("en", &langs(&["en-AU", "en-GB", "en-US"])),
+            Some("en-US")
+        );
+        assert_eq!(
+            pick_matching_subtitle_lang("en", &langs(&["en-CA", "en-GB"])),
+            Some("en-GB")
+        );
+        assert_eq!(
+            pick_matching_subtitle_lang("en", &langs(&["en-IE", "en-AU", "ab-en", "eng"])),
+            Some("en-AU")
+        );
+        assert_eq!(
+            pick_matching_subtitle_lang("EN", &langs(&["en-us"])),
+            Some("en-us")
+        );
+        assert_eq!(
+            pick_matching_subtitle_lang("en", &langs(&["ab-en", "fr-en", "eng", "de"])),
+            None
+        );
+        assert_eq!(pick_matching_subtitle_lang("  ", &langs(&["en"])), None);
+        assert_eq!(pick_matching_subtitle_lang("en", &[]), None);
     }
 }

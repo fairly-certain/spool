@@ -7,15 +7,19 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use spool_protocol::{
-    AgentAuditEntry, BrowserCookies, ClipId, ClipRecord, JobId, JobRecord, JobState, MediaId,
-    MediaRecord, MediaSummaryMeta, OutputFormat, Preset, SubscriptionId, SubscriptionRecord,
-    ToolKind, ToolStatus, TranscriptRecord, TranscriptSearchHit, TranscriptSegment, VideoQuality,
+    AgentAuditEntry, BrowserCookies, ClipId, ClipRecord, EventKind, JobId, JobRecord, JobState,
+    MediaId, MediaRecord, MediaSummaryMeta, OutputFormat, Preset, SpoolEvent, SubscriptionId,
+    SubscriptionRecord, ToolKind, ToolStatus, TranscriptRecord, TranscriptSearchHit,
+    TranscriptSegment, VideoQuality,
 };
 use thiserror::Error;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 2;
-const USER_SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i64 = 3;
+const USER_SCHEMA_VERSION: i32 = 3;
+const EVENTS_BOOT_EPOCH_KEY: &str = "events.boot_epoch";
+const EVENTS_PURGED_BEFORE_SEQ_KEY: &str = "events.purged_before_seq";
+const JS_SAFE_INT_MASK: u64 = (1_u64 << 53) - 1;
 
 const PER_CONN_PRAGMAS: &str = "
 PRAGMA foreign_keys = ON;
@@ -146,6 +150,19 @@ CREATE TABLE IF NOT EXISTS settings (
     updated_at_ms INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    job_id TEXT,
+    media_id TEXT,
+    clip_id TEXT,
+    source TEXT,
+    actor_name TEXT,
+    detail TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_jobs_state_created ON jobs(state, created_at_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_url ON jobs(url);
@@ -153,7 +170,18 @@ CREATE INDEX IF NOT EXISTS idx_media_url ON media_items(url);
 CREATE INDEX IF NOT EXISTS idx_media_created ON media_items(created_at_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_clips_media ON clips(media_id, start_seconds);
 CREATE INDEX IF NOT EXISTS idx_transcripts_media_created ON transcripts(media_id, created_at_ms DESC, rowid DESC);
+CREATE INDEX IF NOT EXISTS idx_events_kind_seq ON events(kind, seq);
+CREATE INDEX IF NOT EXISTS idx_events_media_seq ON events(media_id, seq);
 ";
+
+/// Filter criteria for querying durable events from [`SpoolStore`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EventFilter {
+    pub kind: Option<EventKind>,
+    pub source: Option<String>,
+    pub job_id: Option<JobId>,
+    pub media_id: Option<MediaId>,
+}
 
 /// Persistence errors returned by `spool-store`.
 #[derive(Debug, Error)]
@@ -215,6 +243,16 @@ impl SpoolStore {
             ensure_column(&tx, "jobs", "output_format", "TEXT")?;
             ensure_column(&tx, "jobs", "cookies", "TEXT")?;
             ensure_column(&tx, "media_items", "thumbnail_path", "TEXT")?;
+            let now_ms = sql_now_ms(&tx)?;
+            let boot_epoch = generate_boot_epoch();
+            tx.execute(
+                "INSERT OR IGNORE INTO settings (key, value, updated_at_ms) VALUES (?1, ?2, ?3)",
+                params![EVENTS_BOOT_EPOCH_KEY, boot_epoch.to_string(), now_ms],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO settings (key, value, updated_at_ms) VALUES (?1, '0', ?2)",
+                params![EVENTS_PURGED_BEFORE_SEQ_KEY, now_ms],
+            )?;
             tx.execute(
                 "INSERT OR REPLACE INTO schema_version (version) VALUES (?1)",
                 [SCHEMA_VERSION],
@@ -243,35 +281,50 @@ impl SpoolStore {
         Ok(version)
     }
 
-    /// Inserts a new job row.
+    /// Inserts a new job row and atomically records a [`EventKind::JobQueued`] event.
     pub fn insert_job(&self, job: &JobRecord) -> Result<(), StoreError> {
-        let mut stmt = self.conn.prepare_cached(
-            "INSERT INTO jobs (
-                id, url, preset, quality, output_format, cookies,
-                state, source_agent, media_id, output_path, error,
-                title, uploader, duration_seconds, thumbnail_path,
-                created_at_ms, updated_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-        )?;
-        stmt.execute(params![
-            job.id.to_string(),
-            job.url,
-            job.preset.as_str(),
-            job.quality.map(VideoQuality::as_str),
-            job.output_format.map(OutputFormat::as_str),
-            job.cookies.as_str(),
-            job.state.as_str(),
-            job.source_agent,
-            job.media_id.map(|id| id.to_string()),
-            job.output_path,
-            job.error,
-            job.title,
-            job.uploader,
-            job.duration_seconds.map(u64_to_i64),
-            job.thumbnail_path,
-            job.created_at_ms,
-            job.updated_at_ms,
-        ])?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO jobs (
+                    id, url, preset, quality, output_format, cookies,
+                    state, source_agent, media_id, output_path, error,
+                    title, uploader, duration_seconds, thumbnail_path,
+                    created_at_ms, updated_at_ms
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            )?;
+            stmt.execute(params![
+                job.id.to_string(),
+                job.url,
+                job.preset.as_str(),
+                job.quality.map(VideoQuality::as_str),
+                job.output_format.map(OutputFormat::as_str),
+                job.cookies.as_str(),
+                job.state.as_str(),
+                job.source_agent,
+                job.media_id.map(|id| id.to_string()),
+                job.output_path,
+                job.error,
+                job.title,
+                job.uploader,
+                job.duration_seconds.map(u64_to_i64),
+                job.thumbnail_path,
+                job.created_at_ms,
+                job.updated_at_ms,
+            ])?;
+            drop(insert_event_tx(
+                &tx,
+                EventKind::JobQueued,
+                Some(job.id),
+                job.media_id,
+                None,
+                None,
+                job.source_agent.as_deref(),
+                Some(job.url.as_str()),
+                job.created_at_ms,
+            )?);
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -448,7 +501,19 @@ impl SpoolStore {
                  FROM jobs
                  WHERE id = ?1",
             )?;
-            fetch_stmt.query_row([id.to_string()], read_job_row)??
+            let row = fetch_stmt.query_row([id.to_string()], read_job_row)??;
+            drop(insert_event_tx(
+                &tx,
+                EventKind::JobStateChanged,
+                Some(row.id),
+                row.media_id,
+                None,
+                None,
+                row.source_agent.as_deref(),
+                Some(next.as_str()),
+                now_ms,
+            )?);
+            row
         };
         tx.commit()?;
         Ok(updated)
@@ -547,26 +612,42 @@ impl SpoolStore {
         Ok(())
     }
 
-    /// Inserts a new media item into the library.
+    /// Inserts a new media item into the library and atomically records a
+    /// [`EventKind::MediaAdded`] event.
     pub fn insert_media(&self, media: &MediaRecord) -> Result<(), StoreError> {
-        let mut stmt = self.conn.prepare_cached(
-            "INSERT INTO media_items (
-                id, url, title, uploader, duration_seconds, file_path, codec, size_bytes,
-                thumbnail_path, created_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        )?;
-        stmt.execute(params![
-            media.id.to_string(),
-            media.url,
-            media.title,
-            media.uploader,
-            media.duration_seconds.map(u64_to_i64),
-            media.file_path,
-            media.codec,
-            u64_to_i64(media.size_bytes),
-            media.thumbnail_path,
-            media.created_at_ms,
-        ])?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO media_items (
+                    id, url, title, uploader, duration_seconds, file_path, codec, size_bytes,
+                    thumbnail_path, created_at_ms
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            stmt.execute(params![
+                media.id.to_string(),
+                media.url,
+                media.title,
+                media.uploader,
+                media.duration_seconds.map(u64_to_i64),
+                media.file_path,
+                media.codec,
+                u64_to_i64(media.size_bytes),
+                media.thumbnail_path,
+                media.created_at_ms,
+            ])?;
+            drop(insert_event_tx(
+                &tx,
+                EventKind::MediaAdded,
+                None,
+                Some(media.id),
+                None,
+                None,
+                None,
+                Some(media.file_path.as_str()),
+                media.created_at_ms,
+            )?);
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -688,30 +769,64 @@ impl SpoolStore {
 
     /// Deletes a media item and cascades to its transcripts, FTS5 entries, and clips.
     ///
+    /// Atomically records [`EventKind::MediaDeleted`] when a row was deleted.
     /// Returns `true` when a row was deleted.
     pub fn delete_media(&self, id: MediaId) -> Result<bool, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("DELETE FROM media_items WHERE id = ?1")?;
-        let affected = stmt.execute([id.to_string()])?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let affected = {
+            let mut stmt = tx.prepare_cached("DELETE FROM media_items WHERE id = ?1")?;
+            let affected = stmt.execute([id.to_string()])?;
+            if affected > 0 {
+                let now_ms = sql_now_ms(&tx)?;
+                drop(insert_event_tx(
+                    &tx,
+                    EventKind::MediaDeleted,
+                    None,
+                    Some(id),
+                    None,
+                    None,
+                    None,
+                    None,
+                    now_ms,
+                )?);
+            }
+            affected
+        };
+        tx.commit()?;
         Ok(affected > 0)
     }
 
-    /// Inserts a clip derived from a media item.
+    /// Inserts a clip derived from a media item and atomically records a
+    /// [`EventKind::ClipCreated`] event.
     pub fn insert_clip(&self, clip: &ClipRecord) -> Result<(), StoreError> {
-        let mut stmt = self.conn.prepare_cached(
-            "INSERT INTO clips (
-                id, media_id, start_seconds, end_seconds, file_path, created_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )?;
-        stmt.execute(params![
-            clip.id.to_string(),
-            clip.media_id.to_string(),
-            u64_to_i64(clip.start_seconds),
-            u64_to_i64(clip.end_seconds),
-            clip.file_path,
-            clip.created_at_ms,
-        ])?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO clips (
+                    id, media_id, start_seconds, end_seconds, file_path, created_at_ms
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            stmt.execute(params![
+                clip.id.to_string(),
+                clip.media_id.to_string(),
+                u64_to_i64(clip.start_seconds),
+                u64_to_i64(clip.end_seconds),
+                clip.file_path,
+                clip.created_at_ms,
+            ])?;
+            drop(insert_event_tx(
+                &tx,
+                EventKind::ClipCreated,
+                None,
+                Some(clip.media_id),
+                Some(clip.id),
+                None,
+                None,
+                Some(clip.file_path.as_str()),
+                clip.created_at_ms,
+            )?);
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -731,24 +846,40 @@ impl SpoolStore {
         Ok(results)
     }
 
-    /// Inserts or updates a transcript for `(media_id, language)` and keeps FTS5 in sync.
+    /// Inserts or updates a transcript for `(media_id, language)`, keeps FTS5 in sync, and
+    /// atomically records a [`EventKind::TranscriptSaved`] event.
     pub fn upsert_transcript(&self, record: &TranscriptRecord) -> Result<(), StoreError> {
         let segments_json = serde_json::to_string(&record.segments)?;
-        let mut stmt = self.conn.prepare_cached(
-            "INSERT INTO transcripts (media_id, language, plain_text, segments_json, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(media_id, language) DO UPDATE SET
-                 plain_text = excluded.plain_text,
-                 segments_json = excluded.segments_json,
-                 created_at_ms = excluded.created_at_ms",
-        )?;
-        stmt.execute(params![
-            record.media_id.to_string(),
-            record.language,
-            record.plain_text,
-            segments_json,
-            record.created_at_ms,
-        ])?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO transcripts (media_id, language, plain_text, segments_json, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(media_id, language) DO UPDATE SET
+                     plain_text = excluded.plain_text,
+                     segments_json = excluded.segments_json,
+                     created_at_ms = excluded.created_at_ms",
+            )?;
+            stmt.execute(params![
+                record.media_id.to_string(),
+                record.language,
+                record.plain_text,
+                segments_json,
+                record.created_at_ms,
+            ])?;
+            drop(insert_event_tx(
+                &tx,
+                EventKind::TranscriptSaved,
+                None,
+                Some(record.media_id),
+                None,
+                None,
+                None,
+                Some(record.language.as_str()),
+                record.created_at_ms,
+            )?);
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1035,6 +1166,324 @@ impl SpoolStore {
         let exists: i64 = stmt.query_row([url], |row| row.get(0))?;
         Ok(exists != 0)
     }
+
+    /// Returns the persisted non-zero 53-bit JavaScript-safe event boot epoch for this store.
+    pub fn event_boot_epoch(&self) -> Result<u64, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT value FROM settings WHERE key = ?1")?;
+        let raw: Option<String> = stmt
+            .query_row([EVENTS_BOOT_EPOCH_KEY], |row| row.get(0))
+            .optional()?;
+        let value = raw.ok_or_else(|| StoreError::InvalidStoredValue {
+            column: "settings.events.boot_epoch",
+            value: String::new(),
+        })?;
+        value
+            .parse::<u64>()
+            .ok()
+            .filter(|epoch| (1..=JS_SAFE_INT_MASK).contains(epoch))
+            .ok_or(StoreError::InvalidStoredValue {
+                column: "settings.events.boot_epoch",
+                value,
+            })
+    }
+
+    /// Returns SQLite's connection-local `PRAGMA data_version` counter for cheap WAL change detection.
+    pub fn data_version(&self) -> Result<i64, StoreError> {
+        let mut stmt = self.conn.prepare_cached("PRAGMA data_version;")?;
+        let version: i64 = stmt.query_row([], |row| row.get(0))?;
+        Ok(version)
+    }
+
+    /// Returns the latest sequence number in `events`, or `0` when the log is empty.
+    pub fn latest_event_seq(&self) -> Result<i64, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT COALESCE(MAX(seq), 0) FROM events")?;
+        let seq: i64 = stmt.query_row([], |row| row.get(0))?;
+        Ok(seq)
+    }
+
+    /// Returns the earliest sequence number currently retained in `events`, if any.
+    pub fn earliest_event_seq(&self) -> Result<Option<i64>, StoreError> {
+        let mut stmt = self.conn.prepare_cached("SELECT MIN(seq) FROM events")?;
+        let seq: Option<i64> = stmt.query_row([], |row| row.get(0))?;
+        Ok(seq)
+    }
+
+    /// Returns the high-water sequence number cleared by [`Self::clear_events`].
+    pub fn purged_before_seq(&self) -> Result<i64, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT value FROM settings WHERE key = ?1")?;
+        let raw: Option<String> = stmt
+            .query_row([EVENTS_PURGED_BEFORE_SEQ_KEY], |row| row.get(0))
+            .optional()?;
+        let Some(value) = raw else {
+            return Ok(0);
+        };
+        value
+            .parse::<i64>()
+            .map_err(|_| StoreError::InvalidStoredValue {
+                column: "settings.events.purged_before_seq",
+                value,
+            })
+    }
+
+    /// Appends a durable event to the log and returns the persisted [`SpoolEvent`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "maps 1:1 to durable events table columns"
+    )]
+    pub fn record_event(
+        &self,
+        kind: EventKind,
+        job_id: Option<JobId>,
+        media_id: Option<MediaId>,
+        clip_id: Option<ClipId>,
+        source: Option<&str>,
+        actor_name: Option<&str>,
+        detail: Option<&str>,
+        at_ms: i64,
+    ) -> Result<SpoolEvent, StoreError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let event = insert_event_tx(
+            &tx, kind, job_id, media_id, clip_id, source, actor_name, detail, at_ms,
+        )?;
+        tx.commit()?;
+        Ok(event)
+    }
+
+    /// Returns up to `limit` events with `seq > after_seq` matching `filter`, ordered ascending.
+    pub fn events_after(
+        &self,
+        after_seq: i64,
+        filter: &EventFilter,
+        limit: usize,
+    ) -> Result<Vec<SpoolEvent>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let kind = filter.kind.map(EventKind::as_str);
+        let job_id = filter.job_id.map(|id| id.to_string());
+        let media_id = filter.media_id.map(|id| id.to_string());
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT seq, event_id, at_ms, kind, job_id, media_id, clip_id, source, actor_name, detail
+             FROM events
+             WHERE seq > ?1
+               AND (?2 IS NULL OR kind = ?2)
+               AND (?3 IS NULL OR source = ?3)
+               AND (?4 IS NULL OR job_id = ?4)
+               AND (?5 IS NULL OR media_id = ?5)
+             ORDER BY seq ASC
+             LIMIT ?6",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                after_seq,
+                kind,
+                filter.source.as_deref(),
+                job_id,
+                media_id,
+                usize_to_i64(limit),
+            ],
+            read_event_row,
+        )?;
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(row??);
+        }
+        Ok(results)
+    }
+
+    /// Returns up to `limit` most recent events matching `filter`, ordered descending.
+    pub fn recent_events(
+        &self,
+        filter: &EventFilter,
+        limit: usize,
+    ) -> Result<Vec<SpoolEvent>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let kind = filter.kind.map(EventKind::as_str);
+        let job_id = filter.job_id.map(|id| id.to_string());
+        let media_id = filter.media_id.map(|id| id.to_string());
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT seq, event_id, at_ms, kind, job_id, media_id, clip_id, source, actor_name, detail
+             FROM events
+             WHERE (?1 IS NULL OR kind = ?1)
+               AND (?2 IS NULL OR source = ?2)
+               AND (?3 IS NULL OR job_id = ?3)
+               AND (?4 IS NULL OR media_id = ?4)
+             ORDER BY seq DESC
+             LIMIT ?5",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                kind,
+                filter.source.as_deref(),
+                job_id,
+                media_id,
+                usize_to_i64(limit),
+            ],
+            read_event_row,
+        )?;
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(row??);
+        }
+        Ok(results)
+    }
+
+    /// Clears all rows from `events` and advances `events.purged_before_seq` inside a single
+    /// `BEGIN IMMEDIATE` transaction. Returns the number of deleted event rows.
+    pub fn clear_events(&self) -> Result<usize, StoreError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let deleted = {
+            let latest: i64 = {
+                let mut stmt = tx.prepare_cached("SELECT COALESCE(MAX(seq), 0) FROM events")?;
+                stmt.query_row([], |row| row.get(0))?
+            };
+            let current_purged: i64 = {
+                let mut stmt = tx.prepare_cached("SELECT value FROM settings WHERE key = ?1")?;
+                let raw: Option<String> = stmt
+                    .query_row([EVENTS_PURGED_BEFORE_SEQ_KEY], |row| row.get(0))
+                    .optional()?;
+                match raw {
+                    None => 0,
+                    Some(value) => {
+                        value
+                            .parse::<i64>()
+                            .map_err(|_| StoreError::InvalidStoredValue {
+                                column: "settings.events.purged_before_seq",
+                                value,
+                            })?
+                    }
+                }
+            };
+            if latest > current_purged {
+                let now_ms = sql_now_ms(&tx)?;
+                let mut set_stmt = tx.prepare_cached(
+                    "INSERT INTO settings (key, value, updated_at_ms)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET
+                         value = excluded.value,
+                         updated_at_ms = excluded.updated_at_ms",
+                )?;
+                set_stmt.execute(params![
+                    EVENTS_PURGED_BEFORE_SEQ_KEY,
+                    latest.to_string(),
+                    now_ms,
+                ])?;
+            }
+            let mut del_stmt = tx.prepare_cached("DELETE FROM events")?;
+            del_stmt.execute([])?
+        };
+        tx.commit()?;
+        Ok(deleted)
+    }
+}
+
+fn generate_boot_epoch() -> u64 {
+    let bytes = Uuid::now_v7().into_bytes();
+    let raw = u64::from_le_bytes([
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    ]);
+    (raw & JS_SAFE_INT_MASK).max(1)
+}
+
+fn sql_now_ms(tx: &Transaction<'_>) -> Result<i64, StoreError> {
+    let mut stmt = tx.prepare_cached("SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)")?;
+    let ms: i64 = stmt.query_row([], |row| row.get(0))?;
+    Ok(ms)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "maps 1:1 to durable events table columns"
+)]
+fn insert_event_tx(
+    tx: &Transaction<'_>,
+    kind: EventKind,
+    job_id: Option<JobId>,
+    media_id: Option<MediaId>,
+    clip_id: Option<ClipId>,
+    source: Option<&str>,
+    actor_name: Option<&str>,
+    detail: Option<&str>,
+    at_ms: i64,
+) -> Result<SpoolEvent, StoreError> {
+    let mut insert_stmt = tx.prepare_cached(
+        "INSERT INTO events (
+            event_id, at_ms, kind, job_id, media_id, clip_id, source, actor_name, detail
+        ) VALUES ('', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?;
+    let job_id_str = job_id.map(|id| id.to_string());
+    let media_id_str = media_id.map(|id| id.to_string());
+    let clip_id_str = clip_id.map(|id| id.to_string());
+    insert_stmt.execute(params![
+        at_ms,
+        kind.as_str(),
+        job_id_str,
+        media_id_str,
+        clip_id_str,
+        source,
+        actor_name,
+        detail,
+    ])?;
+    let seq = tx.last_insert_rowid();
+    let event_id = format!("ev-{seq}");
+    let mut update_stmt = tx.prepare_cached("UPDATE events SET event_id = ?1 WHERE seq = ?2")?;
+    update_stmt.execute(params![&event_id, seq])?;
+    Ok(SpoolEvent {
+        seq,
+        event_id,
+        at_ms,
+        kind,
+        job_id,
+        media_id,
+        clip_id,
+        source: source.map(str::to_owned),
+        actor_name: actor_name.map(str::to_owned),
+        detail: detail.map(str::to_owned),
+    })
+}
+
+fn parse_event_kind(raw: &str) -> Result<EventKind, StoreError> {
+    raw.parse::<EventKind>()
+        .map_err(|_| StoreError::InvalidStoredValue {
+            column: "events.kind",
+            value: raw.to_owned(),
+        })
+}
+
+fn read_event_row(row: &Row<'_>) -> rusqlite::Result<Result<SpoolEvent, StoreError>> {
+    let seq: i64 = row.get(0)?;
+    let event_id: String = row.get(1)?;
+    let at_ms: i64 = row.get(2)?;
+    let kind_raw: String = row.get(3)?;
+    let job_id_raw: Option<String> = row.get(4)?;
+    let media_id_raw: Option<String> = row.get(5)?;
+    let clip_id_raw: Option<String> = row.get(6)?;
+    let source: Option<String> = row.get(7)?;
+    let actor_name: Option<String> = row.get(8)?;
+    let detail: Option<String> = row.get(9)?;
+
+    Ok((|| {
+        Ok(SpoolEvent {
+            seq,
+            event_id,
+            at_ms,
+            kind: parse_event_kind(&kind_raw)?,
+            job_id: job_id_raw.as_deref().map(parse_job_id).transpose()?,
+            media_id: media_id_raw.as_deref().map(parse_media_id).transpose()?,
+            clip_id: clip_id_raw.as_deref().map(parse_clip_id).transpose()?,
+            source,
+            actor_name,
+            detail,
+        })
+    })())
 }
 
 fn read_media_meta_rows<P: rusqlite::Params>(
@@ -2284,6 +2733,307 @@ mod tests {
         let loaded_media = store.get_media(media_id).unwrap().unwrap();
         assert_eq!(loaded_media.title, "Legacy Video");
         assert_eq!(loaded_media.thumbnail_path, None);
+
+        let epoch = store.event_boot_epoch().unwrap();
+        assert!((1..=JS_SAFE_INT_MASK).contains(&epoch));
+        assert_eq!(store.purged_before_seq().unwrap(), 0);
+        assert_eq!(store.latest_event_seq().unwrap(), 0);
+        assert_eq!(store.earliest_event_seq().unwrap(), None);
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test constructs a legacy v2 SQLite database fixture before opening via SpoolStore"
+    )]
+    fn migrates_v2_schema_transactionally_to_v3() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v2.sqlite");
+        let job_id = JobId::new();
+        let media_id = MediaId::new();
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_version (version INTEGER PRIMARY KEY NOT NULL);
+                 INSERT INTO schema_version (version) VALUES (2);
+                 CREATE TABLE jobs (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    preset TEXT NOT NULL,
+                    quality TEXT,
+                    output_format TEXT,
+                    cookies TEXT,
+                    state TEXT NOT NULL,
+                    source_agent TEXT,
+                    media_id TEXT,
+                    output_path TEXT,
+                    error TEXT,
+                    title TEXT,
+                    uploader TEXT,
+                    duration_seconds INTEGER,
+                    thumbnail_path TEXT,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE media_items (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    uploader TEXT,
+                    duration_seconds INTEGER,
+                    file_path TEXT NOT NULL,
+                    codec TEXT,
+                    size_bytes INTEGER NOT NULL,
+                    thumbnail_path TEXT,
+                    created_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE settings (
+                    key TEXT PRIMARY KEY NOT NULL,
+                    value TEXT NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                PRAGMA user_version = 2;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO media_items (
+                    id, url, title, uploader, duration_seconds, file_path, codec, size_bytes, thumbnail_path, created_at_ms
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    media_id.to_string(),
+                    "https://example.com/v2-media",
+                    "V2 Video",
+                    Some("Channel"),
+                    Some(60_i64),
+                    "/tmp/v2.mp4",
+                    Some("h264"),
+                    1024_i64,
+                    Option::<String>::None,
+                    2_000_i64,
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO jobs (
+                    id, url, preset, quality, output_format, cookies, state, source_agent,
+                    media_id, output_path, error, title, uploader, duration_seconds, thumbnail_path,
+                    created_at_ms, updated_at_ms
+                ) VALUES (?1, ?2, ?3, NULL, NULL, 'none', 'completed', 'codex', ?4, '/tmp/v2.mp4', NULL, NULL, NULL, NULL, NULL, 2000, 2100)",
+                params![
+                    job_id.to_string(),
+                    "https://example.com/v2-job",
+                    "best",
+                    media_id.to_string(),
+                ],
+            )
+            .unwrap();
+        }
+
+        let store = SpoolStore::open(&db_path).unwrap();
+        let user_version: i32 = store
+            .conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, 3);
+        assert_eq!(store.schema_version().unwrap(), 3);
+        assert_eq!(
+            store.get_media(media_id).unwrap().unwrap().title,
+            "V2 Video"
+        );
+        assert_eq!(
+            store.get_job(job_id).unwrap().unwrap().url,
+            "https://example.com/v2-job"
+        );
+        let epoch = store.event_boot_epoch().unwrap();
+        assert!((1..=JS_SAFE_INT_MASK).contains(&epoch));
+
+        // Reopening preserves the exact same boot epoch.
+        let reopened = SpoolStore::open(&db_path).unwrap();
+        assert_eq!(reopened.event_boot_epoch().unwrap(), epoch);
+    }
+
+    #[test]
+    fn mutations_emit_durable_events_atomically() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let job = sample_job(JobState::Queued, 100);
+        store.insert_job(&job).unwrap();
+
+        let media = sample_media("EventMedia", 200);
+        store.insert_media(&media).unwrap();
+
+        let _: JobRecord = store
+            .transition_job(job.id, JobState::Probing, None, Some(media.id), None, 210)
+            .unwrap();
+
+        let transcript = TranscriptRecord {
+            media_id: media.id,
+            language: "en".to_owned(),
+            plain_text: "hello events".to_owned(),
+            segments: vec![TranscriptSegment {
+                start_ms: 0,
+                end_ms: 1_000,
+                text: "hello events".to_owned(),
+            }],
+            created_at_ms: 220,
+        };
+        store.upsert_transcript(&transcript).unwrap();
+
+        let clip = ClipRecord {
+            id: ClipId::new(),
+            media_id: media.id,
+            start_seconds: 1,
+            end_seconds: 5,
+            file_path: "/tmp/ev-clip.mp4".to_owned(),
+            created_at_ms: 230,
+        };
+        store.insert_clip(&clip).unwrap();
+
+        assert!(store.delete_media(media.id).unwrap());
+
+        let events = store.events_after(0, &EventFilter::default(), 20).unwrap();
+        assert_eq!(events.len(), 6);
+        assert_eq!(events[0].kind, EventKind::JobQueued);
+        assert_eq!(events[0].job_id, Some(job.id));
+        assert_eq!(events[0].actor_name.as_deref(), Some("claude"));
+        assert_eq!(events[0].detail.as_deref(), Some(job.url.as_str()));
+        assert_eq!(events[0].event_id, format!("ev-{}", events[0].seq));
+
+        assert_eq!(events[1].kind, EventKind::MediaAdded);
+        assert_eq!(events[1].media_id, Some(media.id));
+        assert_eq!(events[1].detail.as_deref(), Some(media.file_path.as_str()));
+
+        assert_eq!(events[2].kind, EventKind::JobStateChanged);
+        assert_eq!(events[2].job_id, Some(job.id));
+        assert_eq!(events[2].media_id, Some(media.id));
+        assert_eq!(events[2].detail.as_deref(), Some("probing"));
+
+        assert_eq!(events[3].kind, EventKind::TranscriptSaved);
+        assert_eq!(events[3].media_id, Some(media.id));
+        assert_eq!(events[3].detail.as_deref(), Some("en"));
+
+        assert_eq!(events[4].kind, EventKind::ClipCreated);
+        assert_eq!(events[4].media_id, Some(media.id));
+        assert_eq!(events[4].clip_id, Some(clip.id));
+        assert_eq!(events[4].detail.as_deref(), Some("/tmp/ev-clip.mp4"));
+
+        assert_eq!(events[5].kind, EventKind::MediaDeleted);
+        assert_eq!(events[5].media_id, Some(media.id));
+        assert!(events[5].at_ms > 0);
+    }
+
+    #[test]
+    fn event_queries_filtering_and_clear_events_work() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let media_id = MediaId::new();
+
+        let e1 = store
+            .record_event(
+                EventKind::Trigger,
+                None,
+                None,
+                None,
+                Some("cli"),
+                Some("micheal"),
+                Some("wake"),
+                100,
+            )
+            .unwrap();
+        let e2 = store
+            .record_event(
+                EventKind::TranscriptMissing,
+                None,
+                Some(media_id),
+                None,
+                Some("engine"),
+                None,
+                Some("no subs"),
+                200,
+            )
+            .unwrap();
+        let e3 = store
+            .record_event(
+                EventKind::SubFound,
+                None,
+                Some(media_id),
+                None,
+                Some("watcher"),
+                None,
+                Some("https://example.com/new"),
+                300,
+            )
+            .unwrap();
+
+        assert_eq!(store.earliest_event_seq().unwrap(), Some(e1.seq));
+        assert_eq!(store.latest_event_seq().unwrap(), e3.seq);
+        assert!(
+            store
+                .events_after(0, &EventFilter::default(), 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .recent_events(&EventFilter::default(), 0)
+                .unwrap()
+                .is_empty()
+        );
+
+        let after_e1 = store
+            .events_after(e1.seq, &EventFilter::default(), 10)
+            .unwrap();
+        assert_eq!(after_e1, vec![e2.clone(), e3.clone()]);
+
+        let filtered = store
+            .events_after(
+                0,
+                &EventFilter {
+                    kind: Some(EventKind::SubFound),
+                    source: Some("watcher".to_owned()),
+                    job_id: None,
+                    media_id: Some(media_id),
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(filtered, vec![e3.clone()]);
+
+        let recent = store.recent_events(&EventFilter::default(), 2).unwrap();
+        assert_eq!(recent, vec![e3.clone(), e2]);
+
+        let cleared = store.clear_events().unwrap();
+        assert_eq!(cleared, 3);
+        assert_eq!(store.earliest_event_seq().unwrap(), None);
+        assert_eq!(store.latest_event_seq().unwrap(), 0);
+        assert_eq!(store.purged_before_seq().unwrap(), e3.seq);
+
+        // Clearing an empty log keeps purged_before_seq at the high-water mark.
+        assert_eq!(store.clear_events().unwrap(), 0);
+        assert_eq!(store.purged_before_seq().unwrap(), e3.seq);
+    }
+
+    #[test]
+    fn data_version_advances_across_wal_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("data_version.sqlite");
+        let writer = SpoolStore::open(&db_path).unwrap();
+        let observer = SpoolStore::open(&db_path).unwrap();
+
+        let v0 = observer.data_version().unwrap();
+        let _: SpoolEvent = writer
+            .record_event(
+                EventKind::Trigger,
+                None,
+                None,
+                None,
+                Some("test"),
+                None,
+                Some("ping"),
+                1_000,
+            )
+            .unwrap();
+        let v1 = observer.data_version().unwrap();
+        assert!(v1 > v0, "expected data_version to advance ({v0} -> {v1})");
     }
 
     #[test]
