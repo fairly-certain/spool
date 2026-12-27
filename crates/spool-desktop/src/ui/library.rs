@@ -28,7 +28,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             .placeholder("Search title or transcript...")
             .width(Some(METRICS.search_w))
             .on_edit(|s: &mut AppState| &mut s.search_query)
-            .on_change(|s: &mut AppState, _tx: &mut Tx| s.ensure_selection())
+            .on_change(|s: &mut AppState, _tx: &mut Tx| s.on_search_query_changed())
             .build(p.k)
             .key("library-search-input"),
     );
@@ -39,7 +39,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .variant(ButtonVariant::Ghost)
                 .on_press(|s: &mut AppState| {
                     s.search_query = TextEdit::default();
-                    s.ensure_selection();
+                    s.on_search_query_changed();
                 })
                 .build(p.k)
                 .key("library-search-clear"),
@@ -223,9 +223,6 @@ fn media_row(
         .child(middle)
         .child(right);
 
-    let path_for_dbl = item.file_path.clone();
-    let path_for_menu = item.file_path.clone();
-
     let mut card = col()
         .key(format!("media-row-{media_id}"))
         .w_full()
@@ -253,9 +250,13 @@ fn media_row(
         })
         .on_double_press(move |s: &mut AppState| {
             s.select_media(media_id);
-            s.open_path(path_for_dbl.clone());
+            s.open_media(media_id);
         })
         .on_secondary_press(move |s: &mut AppState, at, tx: &mut Tx| {
+            let has_tr = s
+                .media_meta
+                .get(&media_id)
+                .is_some_and(|m| m.has_transcript);
             s.select_media(media_id);
             let mut menu = PopupMenu::new()
                 .item(PopupItem::new("open", "Open"))
@@ -263,24 +264,20 @@ fn media_row(
                 .item(PopupItem::new("copy-path", "Copy Path"))
                 .item(PopupItem::new("inspector", "Open Transcript / Inspector"))
                 .item(PopupItem::new("fetch-transcript", "Fetch Transcript"));
-            if has_transcript {
+            if has_tr {
                 menu = menu.item(PopupItem::new("copy-transcript", "Copy Transcript"));
             }
             menu = menu
                 .separator()
                 .item(PopupItem::new("delete", "Delete from Library"));
 
-            let path_pick = path_for_menu.clone();
             tx.popup_menu(
                 menu,
                 at,
                 move |st: &mut AppState, picked, tx: &mut Tx| match picked {
-                    Some("open") => st.open_path(path_pick.clone()),
-                    Some("reveal") => st.reveal_path(path_pick.clone()),
-                    Some("copy-path") => {
-                        tx.copy(&path_pick);
-                        st.notice = Some("Path copied to clipboard.".to_owned());
-                    }
+                    Some("open") => st.open_media(media_id),
+                    Some("reveal") => st.reveal_media(media_id),
+                    Some("copy-path") => st.copy_media_path(media_id, tx),
                     Some("inspector") => st.open_inspector_for_media(media_id),
                     Some("fetch-transcript") => st.fetch_transcript_for(media_id),
                     Some("copy-transcript") => st.copy_transcript(media_id, tx),
@@ -308,9 +305,6 @@ fn media_row(
 
 fn media_action_buttons(item: &MediaRecord, expanded: bool, p: Paint) -> El {
     let media_id = item.id;
-    let open_path = item.file_path.clone();
-    let reveal_path = item.file_path.clone();
-    let copy_path = item.file_path.clone();
     let chevron = if expanded {
         &icons::CHEVRON_UP
     } else {
@@ -330,7 +324,7 @@ fn media_action_buttons(item: &MediaRecord, expanded: bool, p: Paint) -> El {
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .help("Open")
-                .on_press(move |s: &mut AppState| s.open_path(open_path.clone()))
+                .on_press(move |s: &mut AppState| s.open_media(media_id))
                 .build(p.k)
                 .key(format!("media-open-{media_id}")),
         )
@@ -339,7 +333,7 @@ fn media_action_buttons(item: &MediaRecord, expanded: bool, p: Paint) -> El {
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .help(REVEAL_LABEL)
-                .on_press(move |s: &mut AppState| s.reveal_path(reveal_path.clone()))
+                .on_press(move |s: &mut AppState| s.reveal_media(media_id))
                 .build(p.k)
                 .key(format!("media-reveal-{media_id}")),
         )
@@ -349,8 +343,7 @@ fn media_action_buttons(item: &MediaRecord, expanded: bool, p: Paint) -> El {
                 .control_size(ControlSize::Small)
                 .help("Copy Path")
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    tx.copy(&copy_path);
-                    s.notice = Some("Path copied to clipboard.".to_owned());
+                    s.copy_media_path(media_id, tx);
                 })
                 .build(p.k)
                 .key(format!("media-copy-{media_id}")),

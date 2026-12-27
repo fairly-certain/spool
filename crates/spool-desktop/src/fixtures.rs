@@ -2,6 +2,7 @@
 //!
 //! Fixture constructors perform zero disk, network, or thread I/O.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use rune::{Image, ImageCache};
@@ -109,7 +110,8 @@ pub(crate) fn scene_queue_active() -> AppState {
     let cache = ImageCache::new(Arc::new(|| {}));
     let thumb_downloading = "fixture://thumb/downloading.img";
     let thumb_completed = "fixture://thumb/completed.img";
-    state.thumbnails.insert(
+    let mut thumbs = HashMap::new();
+    thumbs.insert(
         thumb_downloading.to_owned(),
         synthetic_thumb(
             &cache,
@@ -118,7 +120,7 @@ pub(crate) fn scene_queue_active() -> AppState {
             [232.0, 165.0, 64.0],
         ),
     );
-    state.thumbnails.insert(
+    thumbs.insert(
         thumb_completed.to_owned(),
         synthetic_thumb(
             &cache,
@@ -127,6 +129,7 @@ pub(crate) fn scene_queue_active() -> AppState {
             [122.0, 206.0, 164.0],
         ),
     );
+    state.thumbnails = Arc::new(thumbs);
 
     state.jobs = vec![
         JobRecord {
@@ -223,7 +226,8 @@ pub(crate) fn scene_library_transcript() -> AppState {
     let thumb_1 = "fixture://thumb/media-1.img";
     let thumb_2 = "fixture://thumb/media-2.img";
     let thumb_3 = "fixture://thumb/media-3.img";
-    state.thumbnails.insert(
+    let mut thumbs = HashMap::new();
+    thumbs.insert(
         thumb_1.to_owned(),
         synthetic_thumb(
             &cache,
@@ -232,7 +236,7 @@ pub(crate) fn scene_library_transcript() -> AppState {
             [238.0, 174.0, 68.0],
         ),
     );
-    state.thumbnails.insert(
+    thumbs.insert(
         thumb_2.to_owned(),
         synthetic_thumb(
             &cache,
@@ -241,7 +245,7 @@ pub(crate) fn scene_library_transcript() -> AppState {
             [116.0, 198.0, 184.0],
         ),
     );
-    state.thumbnails.insert(
+    thumbs.insert(
         thumb_3.to_owned(),
         synthetic_thumb(
             &cache,
@@ -250,6 +254,7 @@ pub(crate) fn scene_library_transcript() -> AppState {
             [220.0, 148.0, 112.0],
         ),
     );
+    state.thumbnails = Arc::new(thumbs);
 
     state.media = vec![
         MediaRecord {
@@ -351,6 +356,7 @@ pub(crate) fn scene_library_transcript() -> AppState {
             media_id: first_id,
             has_transcript: true,
             clip_count: first_clips.len(),
+            transcript_updated_at_ms: Some(1_766_690_050_000),
         },
     );
     state.media_meta.insert(
@@ -359,6 +365,7 @@ pub(crate) fn scene_library_transcript() -> AppState {
             media_id: second_id,
             has_transcript: true,
             clip_count: 0,
+            transcript_updated_at_ms: Some(1_766_680_050_000),
         },
     );
     state.media_meta.insert(
@@ -367,6 +374,7 @@ pub(crate) fn scene_library_transcript() -> AppState {
             media_id: third_id,
             has_transcript: false,
             clip_count: 0,
+            transcript_updated_at_ms: None,
         },
     );
 
@@ -381,6 +389,7 @@ pub(crate) fn scene_library_transcript() -> AppState {
 
     state.selected_media_id = Some(first_id);
     state.inspector_open = true;
+    state.rebuild_media_filter();
     state
 }
 

@@ -74,7 +74,8 @@ pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
 
     if let Some(err) = &state.error {
         content = content.child(status_banner(err, true, p));
-    } else if let Some(notice) = &state.notice {
+    }
+    if let Some(notice) = &state.notice {
         content = content.child(status_banner(notice, false, p));
     }
 
@@ -114,37 +115,44 @@ fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> b
         ) && !state.search_query.text.is_empty()
         {
             state.search_query = TextEdit::default();
-            state.ensure_selection();
+            state.on_search_query_changed();
             return true;
         }
         return false;
     }
 
     if ev.is_command('1') {
+        tx.blur();
         state.set_section(Section::QueueActive);
         return true;
     }
     if ev.is_command('2') {
+        tx.blur();
         state.set_section(Section::QueueCompleted);
         return true;
     }
     if ev.is_command('3') {
+        tx.blur();
         state.set_section(Section::QueueFailed);
         return true;
     }
     if ev.is_command('4') {
+        tx.blur();
         state.set_section(Section::LibraryAll);
         return true;
     }
     if ev.is_command('5') {
+        tx.blur();
         state.set_section(Section::LibraryTranscripts);
         return true;
     }
     if ev.is_command('6') {
+        tx.blur();
         state.set_section(Section::Subscriptions);
         return true;
     }
     if ev.is_command('7') {
+        tx.blur();
         state.set_section(Section::Tools);
         return true;
     }
@@ -153,7 +161,9 @@ fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> b
         return true;
     }
     if ev.is_command('f') {
-        state.set_section(Section::LibraryAll);
+        if state.section != Section::LibraryTranscripts {
+            state.set_section(Section::LibraryAll);
+        }
         tx.focus("library-search-input", true);
         return true;
     }
@@ -253,26 +263,19 @@ pub(crate) fn selection_bar(active: bool, p: Paint) -> El {
 /// Rounded 16:9 thumbnail preview box, falling back to a subtle film icon placeholder.
 #[must_use]
 pub(crate) fn thumbnail_box(image: Option<&Image>, p: Paint) -> El {
-    let frame = el()
+    let base = row()
         .w(METRICS.thumb_w)
         .h(METRICS.thumb_h)
         .shrink_by(0.0)
         .radius(p.k.radius.sm)
-        .clip_rounded(p.k.radius.sm)
         .fill(p.bg_base())
         .border(METRICS.border_w, p.border());
 
     if let Some(img) = image {
-        frame.pixels_fit(img.pixels(), SurfaceFit::Fill)
+        base.clip_rounded(p.k.radius.sm)
+            .pixels_fit(img.pixels(), SurfaceFit::Fill)
     } else {
-        row()
-            .w(METRICS.thumb_w)
-            .h(METRICS.thumb_h)
-            .shrink_by(0.0)
-            .radius(p.k.radius.sm)
-            .fill(p.bg_base())
-            .border(METRICS.border_w, p.border())
-            .items_center()
+        base.items_center()
             .justify_center()
             .child(icon(&icons::FILM, METRICS.icon_sm).color(p.muted()))
     }

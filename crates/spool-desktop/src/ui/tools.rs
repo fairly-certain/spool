@@ -25,24 +25,39 @@ pub(crate) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
                 .grow(1.0),
         )
         .child(
-            Button::new("Refresh")
-                .variant(ButtonVariant::Neutral)
-                .icon(&icons::REFRESH)
-                .on_press(AppState::refresh_tools)
-                .build(p.k)
-                .key("tools-refresh-button"),
+            Button::new(if state.tools_refreshing {
+                "Refreshing..."
+            } else {
+                "Refresh"
+            })
+            .variant(ButtonVariant::Neutral)
+            .icon(&icons::REFRESH)
+            .disabled(state.tools_refreshing)
+            .on_press(AppState::refresh_tools)
+            .build(p.k)
+            .key("tools-refresh-button"),
         )
         .child(
-            Button::new("Update yt-dlp")
-                .variant(ButtonVariant::Contrast)
-                .on_press(AppState::update_yt_dlp)
-                .build(p.k)
-                .key("tools-update-ytdlp-button"),
+            Button::new(if state.yt_dlp_updating {
+                "Updating..."
+            } else {
+                "Update yt-dlp"
+            })
+            .variant(ButtonVariant::Contrast)
+            .disabled(state.yt_dlp_updating)
+            .on_press(AppState::update_yt_dlp)
+            .build(p.k)
+            .key("tools-update-ytdlp-button"),
         );
 
     let mut rows = col().w_full().px(METRICS.pad_outer).gap(METRICS.gap_sm);
 
     if state.tools.is_empty() {
+        let empty_msg = if state.tools_refreshing {
+            "Probing installed tools..."
+        } else {
+            "No tool checks recorded yet. Click Refresh to probe installed binaries."
+        };
         rows = rows.child(
             col()
                 .w_full()
@@ -50,12 +65,7 @@ pub(crate) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
                 .radius(p.k.radius.md)
                 .fill(p.bg_subtle())
                 .border(METRICS.border_w, p.border())
-                .child(
-                    text("No tool checks recorded yet. Click Refresh to probe installed binaries.")
-                        .font(p.k.ty.small)
-                        .color(p.muted())
-                        .wrap(),
-                ),
+                .child(text(empty_msg).font(p.k.ty.small).color(p.muted()).wrap()),
         );
     } else {
         for tool in &state.tools {

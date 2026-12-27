@@ -12,6 +12,8 @@ use crate::ui::{
     format_bytes, format_duration, format_speed, format_timestamp_ms, icons, pill, scroll_pane,
 };
 
+const TRANSCRIPT_INITIAL_SEGMENTS: usize = 80;
+
 const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
     "Reveal in Finder"
 } else {
@@ -396,7 +398,15 @@ fn media_inspector(
 
     let mut tr_box = col().w_full().gap(METRICS.gap_xs).child(tr_header);
     if let Some(tr) = transcript {
-        for seg in &tr.segments {
+        let total_segments = tr.segments.len();
+        let show_windowed =
+            total_segments > TRANSCRIPT_INITIAL_SEGMENTS && !state.transcript_show_all;
+        let visible_segments = if show_windowed {
+            &tr.segments[..TRANSCRIPT_INITIAL_SEGMENTS]
+        } else {
+            &tr.segments[..]
+        };
+        for seg in visible_segments {
             tr_box = tr_box.child(
                 row()
                     .w_full()
@@ -416,6 +426,15 @@ fn media_inspector(
                             .grow(1.0)
                             .min_w(0.0),
                     ),
+            );
+        }
+        if show_windowed {
+            tr_box = tr_box.child(
+                Button::new(format!("Show all {total_segments} segments"))
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(|s: &mut AppState| s.transcript_show_all = true)
+                    .build(p.k)
+                    .key("inspector-show-all-segments"),
             );
         }
     } else if has_transcript {

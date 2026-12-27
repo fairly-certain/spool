@@ -4,23 +4,24 @@
 //! All `std::thread::spawn` and `std::time::SystemTime::now` calls in `spool-desktop` are
 //! isolated in this module so headless fixture scenes never touch disk, network, or threads.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rune::{ColorScheme, Image, ImageCache, Waker};
+use rune::{ColorScheme, Image, ImageCache, ImageLimits, SurfaceFit, Waker};
 use spool_core::{
     clean_subtitles, parse_timestamp_seconds, validate_clip_range, validate_media_url,
 };
 use spool_engine::{
-    EngineError, ToolDoctor, clip_media, fetch_subtitles_with_cookies, fetch_thumbnail,
-    grab_url_with_cookies, list_playlist_entries, probe_url_with_options,
+    EngineError, InlineMediaMeta, ToolDoctor, clip_media, fetch_subtitles_with_cookies,
+    fetch_thumbnail, grab_url_single_pass, list_playlist_entries,
 };
 use spool_protocol::{
     BrowserCookies, ClipId, ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord,
@@ -29,14 +30,19 @@ use spool_protocol::{
 };
 use spool_store::{SpoolStore, StoreError};
 
+use crate::theme::METRICS;
+
 const DEFAULT_GRAB_TIMEOUT: Duration = Duration::from_secs(60 * 30);
-const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_CLIP_TIMEOUT: Duration = Duration::from_secs(60 * 10);
 const DEFAULT_SUBSCRIPTION_POLL_LIMIT: usize = 25;
 const MAX_LIST_ROWS: usize = 200;
 const MAX_CONCURRENT_DOWNLOADS: usize = 3;
+const MAX_SUBSCRIPTION_POLL_WORKERS: usize = 4;
+const PROGRESS_THROTTLE_INTERVAL: Duration = Duration::from_millis(90);
+const TRANSCRIPT_SEARCH_LIMIT: usize = 200;
 const SOCKET_READ_TIMEOUT: Duration = Duration::from_millis(500);
 const SOCKET_MAX_READ_BYTES: usize = 256;
+const THUMB_SCALE: f32 = if cfg!(target_os = "macos") { 2.0 } else { 1.0 };
 
 const STOP_NONE: u8 = 0;
 const STOP_PAUSE: u8 = 1;
@@ -51,6 +57,119 @@ type CancelMap = Arc<std::sync::Mutex<HashMap<JobId, Arc<AtomicBool>>>>;
 type StopModeMap = Arc<std::sync::Mutex<HashMap<JobId, Arc<AtomicU8>>>>;
 type SharedWaker = Arc<std::sync::Mutex<Option<Waker>>>;
 type SharedFfmpegPath = Arc<std::sync::Mutex<Option<PathBuf>>>;
+type SharedJsRuntime = Arc<RwLock<Option<(ToolKind, PathBuf)>>>;
+
+struct ThumbEntry {
+    mtime: Option<SystemTime>,
+    len: u64,
+    image: Option<Image>,
+}
+
+struct ThumbCache {
+    entries: HashMap<String, ThumbEntry>,
+    snapshot: Arc<HashMap<String, Image>>,
+}
+
+impl ThumbCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            snapshot: Arc::new(HashMap::new()),
+        }
+    }
+
+    fn sync(
+        &mut self,
+        jobs: &[JobRecord],
+        media: &[MediaRecord],
+        image_cache: &ImageCache,
+    ) -> Arc<HashMap<String, Image>> {
+        let mut active_paths: HashSet<String> = HashSet::new();
+        let mut dirty = false;
+
+        for path in jobs
+            .iter()
+            .filter_map(|j| j.thumbnail_path.as_deref())
+            .chain(media.iter().filter_map(|m| m.thumbnail_path.as_deref()))
+        {
+            if !active_paths.insert(path.to_owned()) {
+                continue;
+            }
+            let stamp = std::fs::metadata(path)
+                .ok()
+                .map(|m| (m.modified().ok(), m.len()));
+            let (mtime, len) = stamp.unwrap_or((None, 0));
+
+            if let Some(existing) = self.entries.get(path)
+                && existing.mtime == mtime
+                && existing.len == len
+            {
+                continue;
+            }
+
+            // Invalidate previous GPU handle when file metadata changed or vanished.
+            if let Some(prev) = self.entries.remove(path)
+                && let Some(old_img) = prev.image
+            {
+                image_cache.evict(old_img.id());
+                dirty = true;
+            }
+
+            let image = if len > 0 {
+                Some(image_cache.file_resized(
+                    path,
+                    [METRICS.thumb_w, METRICS.thumb_h],
+                    THUMB_SCALE,
+                    SurfaceFit::Fill,
+                ))
+            } else {
+                None
+            };
+            if image.is_some() {
+                dirty = true;
+            }
+            self.entries
+                .insert(path.to_owned(), ThumbEntry { mtime, len, image });
+        }
+
+        let before_len = self.entries.len();
+        self.entries.retain(|path, entry| {
+            let keep = active_paths.contains(path);
+            if !keep && entry.image.is_some() {
+                dirty = true;
+            }
+            keep
+        });
+        if self.entries.len() != before_len {
+            dirty = true;
+        }
+
+        if dirty {
+            let next: HashMap<String, Image> = self
+                .entries
+                .iter()
+                .filter_map(|(k, v)| v.image.as_ref().map(|img| (k.clone(), img.clone())))
+                .collect();
+            self.snapshot = Arc::new(next);
+        }
+        Arc::clone(&self.snapshot)
+    }
+}
+
+/// RAII guard resetting an `AtomicBool` busy flag and emitting a completion event on exit.
+struct BusyFlagGuard<'a> {
+    flag: &'a AtomicBool,
+    evt_tx: &'a Sender<BackendEvent>,
+    waker: &'a SharedWaker,
+    finished_event: fn() -> BackendEvent,
+}
+
+impl Drop for BusyFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+        emit(self.evt_tx, self.waker, (self.finished_event)());
+    }
+}
 
 fn emit(evt_tx: &Sender<BackendEvent>, waker: &SharedWaker, event: BackendEvent) {
     if evt_tx.send(event).is_err() {
@@ -148,9 +267,11 @@ pub(crate) struct StoreSnapshot {
     pub(crate) jobs: Vec<JobRecord>,
     pub(crate) media: Vec<MediaRecord>,
     pub(crate) media_meta: HashMap<MediaId, MediaSummaryMeta>,
+    pub(crate) total_media_count: usize,
+    pub(crate) total_transcript_count: usize,
     pub(crate) subscriptions: Vec<SubscriptionRecord>,
     pub(crate) tools: Vec<ToolStatus>,
-    pub(crate) thumbnails: HashMap<String, Image>,
+    pub(crate) thumbnails: Arc<HashMap<String, Image>>,
 }
 
 /// Commands dispatched from the UI thread (or internal workers) to the coordinator.
@@ -160,6 +281,10 @@ pub(crate) enum BackendCommand {
     LoadMediaDetails(MediaId),
     MediaUpdated(MediaId),
     CopyTranscript(MediaId),
+    SearchTranscripts {
+        seq: u64,
+        query: String,
+    },
     SaveSetting {
         key: String,
         value: String,
@@ -208,15 +333,26 @@ pub(crate) enum BackendCommand {
 pub(crate) enum BackendEvent {
     SettingsLoaded(PersistedSettings),
     Loaded(StoreSnapshot),
+    JobUpdated(JobRecord),
     MediaDetailsLoaded {
         media_id: MediaId,
         transcript: Option<TranscriptRecord>,
         clips: Vec<ClipRecord>,
     },
+    TranscriptSearchHits {
+        seq: u64,
+        media_ids: HashSet<MediaId>,
+    },
     ClipboardCopy {
         text: String,
         notice: String,
     },
+    ToolsRefreshStarted,
+    ToolsRefreshFinished,
+    YtDlpUpdateStarted,
+    YtDlpUpdateFinished,
+    SubsPollStarted,
+    SubsPollFinished,
     ToolsUpdated(Vec<ToolStatus>),
     Progress(ProgressEvent),
     Notice(String),
@@ -236,10 +372,6 @@ enum WorkerWork {
         media_id: MediaId,
         from: String,
         to: String,
-    },
-    PollSubscriptions {
-        grab: bool,
-        cookies: BrowserCookies,
     },
 }
 
@@ -312,19 +444,20 @@ impl BackendHandle {
         let stop_modes: StopModeMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let waker: SharedWaker = Arc::new(std::sync::Mutex::new(None));
         let ffmpeg_cache: SharedFfmpegPath = Arc::new(std::sync::Mutex::new(None));
+        let js_runtime_cache: SharedJsRuntime = Arc::new(RwLock::new(None));
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let mut dl_workers = Vec::with_capacity(MAX_CONCURRENT_DOWNLOADS);
         for idx in 0..MAX_CONCURRENT_DOWNLOADS {
             let dl_paths = paths.clone();
             let dl_rx = Arc::clone(&dl_rx);
-            let dl_tx_worker = dl_tx.clone();
             let dl_coord_tx = cmd_tx.clone();
             let dl_evt = evt_tx.clone();
             let dl_cancels = Arc::clone(&cancel_flags);
             let dl_stop_modes = Arc::clone(&stop_modes);
             let dl_waker = Arc::clone(&waker);
             let dl_ffmpeg = Arc::clone(&ffmpeg_cache);
+            let dl_js = Arc::clone(&js_runtime_cache);
             let dl_shutdown = Arc::clone(&shutdown);
             match std::thread::Builder::new()
                 .name(format!("spool-dl-{idx}"))
@@ -332,13 +465,13 @@ impl BackendHandle {
                     run_download_worker(
                         dl_paths,
                         dl_rx,
-                        dl_tx_worker,
                         dl_coord_tx,
                         dl_evt,
                         dl_cancels,
                         dl_stop_modes,
                         dl_waker,
                         dl_ffmpeg,
+                        dl_js,
                         dl_shutdown,
                     );
                 }) {
@@ -350,16 +483,19 @@ impl BackendHandle {
         }
 
         let worker_paths = paths.clone();
+        let worker_cmd_tx = cmd_tx.clone();
         let worker_evt = evt_tx;
         let worker_cancels = Arc::clone(&cancel_flags);
         let worker_stop_modes = Arc::clone(&stop_modes);
         let worker_waker = Arc::clone(&waker);
         let worker_ffmpeg = Arc::clone(&ffmpeg_cache);
+        let worker_js = Arc::clone(&js_runtime_cache);
         let worker_shutdown = Arc::clone(&shutdown);
         let worker = std::thread::spawn(move || {
             run_worker(
                 worker_paths,
                 cmd_rx,
+                worker_cmd_tx,
                 dl_tx,
                 dl_workers,
                 worker_evt,
@@ -367,6 +503,7 @@ impl BackendHandle {
                 worker_stop_modes,
                 worker_waker,
                 worker_ffmpeg,
+                worker_js,
                 worker_shutdown,
             );
         });
@@ -508,7 +645,12 @@ fn check_queued_work_stopped(
     }
 }
 
-fn update_ffmpeg_cache(ffmpeg_cache: &SharedFfmpegPath, tools: &[ToolStatus]) {
+fn update_tool_caches(
+    ffmpeg_cache: &SharedFfmpegPath,
+    js_runtime_cache: &SharedJsRuntime,
+    doctor: &ToolDoctor,
+    tools: &[ToolStatus],
+) {
     let path = tools
         .iter()
         .find(|t| t.tool == ToolKind::Ffmpeg && t.available)
@@ -517,22 +659,78 @@ fn update_ffmpeg_cache(ffmpeg_cache: &SharedFfmpegPath, tools: &[ToolStatus]) {
     if let Ok(mut guard) = ffmpeg_cache.lock() {
         *guard = path;
     }
+    let js_runtime = [ToolKind::Deno, ToolKind::Bun, ToolKind::Node]
+        .into_iter()
+        .find_map(|kind| {
+            tools
+                .iter()
+                .find(|t| t.tool == kind && t.available)
+                .and_then(|t| t.path.as_deref())
+                .map(|p| (kind, PathBuf::from(p)))
+        })
+        .or_else(|| doctor.resolve_js_runtime());
+    if let Ok(mut guard) = js_runtime_cache.write() {
+        *guard = js_runtime;
+    }
+}
+
+fn get_or_resolve_js_runtime(
+    js_runtime_cache: &SharedJsRuntime,
+    doctor: &ToolDoctor,
+) -> Option<(ToolKind, PathBuf)> {
+    if let Ok(guard) = js_runtime_cache.read()
+        && let Some(cached) = guard.as_ref()
+    {
+        return Some(cached.clone());
+    }
+    let resolved = doctor.resolve_js_runtime();
+    if let Some(ref pair) = resolved
+        && let Ok(mut guard) = js_runtime_cache.write()
+    {
+        *guard = Some(pair.clone());
+    }
+    resolved
+}
+
+fn reap_finished_threads(handles: &mut Vec<JoinHandle<()>>) {
+    let mut i = 0;
+    while i < handles.len() {
+        if handles[i].is_finished() {
+            let h = handles.swap_remove(i);
+            if h.join().is_err() {
+                eprintln!("spool-desktop: background task thread panicked");
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(desktop-bg-threads): spawned handles are pushed to coordinator bg_threads and joined on reap/shutdown"
+)]
+fn spawn_bg_thread(
+    name: &'static str,
+    f: impl FnOnce() + Send + 'static,
+) -> std::io::Result<JoinHandle<()>> {
+    std::thread::Builder::new().name(name.to_owned()).spawn(f)
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "download worker receives store paths, shared queues, cancel maps, waker, cached ffmpeg path, and shutdown flag"
+    reason = "download worker receives store paths, shared queue, cancel maps, waker, cached tool paths, and shutdown flag"
 )]
 fn run_download_worker(
     paths: SpoolPaths,
     dl_rx: Arc<std::sync::Mutex<Receiver<WorkerWork>>>,
-    dl_tx: Sender<WorkerWork>,
     coord_tx: Sender<BackendCommand>,
     evt_tx: Sender<BackendEvent>,
     cancel_flags: CancelMap,
     stop_modes: StopModeMap,
     waker: SharedWaker,
     ffmpeg_cache: SharedFfmpegPath,
+    js_runtime_cache: SharedJsRuntime,
     shutdown: Arc<AtomicBool>,
 ) {
     let store = match SpoolStore::open(&paths.db_path) {
@@ -567,8 +765,17 @@ fn run_download_worker(
                 cookies,
             } => {
                 handle_fetch_transcript(
-                    &store, &doctor, &paths, media_id, &language, cookies, &coord_tx, &evt_tx,
-                    &waker, &shutdown,
+                    &store,
+                    &doctor,
+                    &paths,
+                    media_id,
+                    &language,
+                    cookies,
+                    &coord_tx,
+                    &evt_tx,
+                    &waker,
+                    &js_runtime_cache,
+                    &shutdown,
                 );
                 continue;
             }
@@ -588,22 +795,6 @@ fn run_download_worker(
                 );
                 continue;
             }
-            WorkerWork::PollSubscriptions { grab, cookies } => {
-                handle_poll_subscriptions(
-                    &store,
-                    &doctor,
-                    &dl_tx,
-                    &coord_tx,
-                    grab,
-                    cookies,
-                    &cancel_flags,
-                    &stop_modes,
-                    &evt_tx,
-                    &waker,
-                    &shutdown,
-                );
-                continue;
-            }
         };
 
         if let Some(mode) =
@@ -611,20 +802,22 @@ fn run_download_worker(
         {
             cleanup_cancel_state(&cancel_flags, &stop_modes, work.job_id);
             if mode == STOP_PAUSE {
-                if let Err(err) =
-                    transition_job_logged(&store, work.job_id, JobState::Paused, None, None, None)
+                match transition_job_logged(&store, work.job_id, JobState::Paused, None, None, None)
                 {
-                    report_store_err(&evt_tx, &waker, "Failed to pause queued job", &err);
-                } else {
-                    emit(
-                        &evt_tx,
-                        &waker,
-                        BackendEvent::Notice(
-                            "Download paused. Click Resume to continue.".to_owned(),
-                        ),
-                    );
+                    Ok(job) => {
+                        emit(&evt_tx, &waker, BackendEvent::JobUpdated(job));
+                        emit(
+                            &evt_tx,
+                            &waker,
+                            BackendEvent::Notice(
+                                "Download paused. Click Resume to continue.".to_owned(),
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        report_store_err(&evt_tx, &waker, "Failed to pause queued job", &err);
+                    }
                 }
-                send_coord(&coord_tx, &shutdown, BackendCommand::ReloadAll);
             }
             continue;
         }
@@ -647,6 +840,7 @@ fn run_download_worker(
             &cancel_flags,
             &stop_modes,
             &ffmpeg_cache,
+            &js_runtime_cache,
             &shutdown,
         );
     }
@@ -679,28 +873,24 @@ fn load_persisted_settings(store: &SpoolStore) -> PersistedSettings {
 
 fn record_tool_statuses(
     store: &SpoolStore,
+    doctor: &ToolDoctor,
     tools: &[ToolStatus],
     ffmpeg_cache: &SharedFfmpegPath,
+    js_runtime_cache: &SharedJsRuntime,
     evt_tx: &Sender<BackendEvent>,
     waker: &SharedWaker,
 ) {
-    let now = now_ms();
-    for status in tools {
-        if let Err(err) = store.record_tool_status(status, now) {
-            eprintln!(
-                "spool-desktop: failed to persist tool status for {}: {err}",
-                status.tool.binary_name()
-            );
-        }
+    if let Err(err) = store.record_tool_statuses(tools) {
+        eprintln!("spool-desktop: failed to persist tool statuses: {err}");
     }
-    update_ffmpeg_cache(ffmpeg_cache, tools);
+    update_tool_caches(ffmpeg_cache, js_runtime_cache, doctor, tools);
     emit(evt_tx, waker, BackendEvent::ToolsUpdated(tools.to_vec()));
 }
 
 fn emit_snapshot(
     store: &SpoolStore,
     image_cache: &ImageCache,
-    thumb_cache: &mut HashMap<String, Image>,
+    thumb_cache: &mut ThumbCache,
     next_seq: &mut u64,
     evt_tx: &Sender<BackendEvent>,
     waker: &SharedWaker,
@@ -735,11 +925,12 @@ fn emit_media_details(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "coordinator owns store, channels, worker handles, cancellation maps, cached ffmpeg path, UI waker, and shutdown flag"
+    reason = "coordinator owns store, channels, worker handles, cancellation maps, cached tool paths, UI waker, and shutdown flag"
 )]
 fn run_worker(
     paths: SpoolPaths,
     cmd_rx: Receiver<BackendCommand>,
+    coord_tx: Sender<BackendCommand>,
     dl_tx: Sender<WorkerWork>,
     dl_workers: Vec<JoinHandle<()>>,
     evt_tx: Sender<BackendEvent>,
@@ -747,6 +938,7 @@ fn run_worker(
     stop_modes: StopModeMap,
     waker: SharedWaker,
     ffmpeg_cache: SharedFfmpegPath,
+    js_runtime_cache: SharedJsRuntime,
     shutdown: Arc<AtomicBool>,
 ) {
     if let Err(err) = ensure_private_dir(&paths.data_dir) {
@@ -797,11 +989,24 @@ fn run_worker(
     let settings = load_persisted_settings(&store);
     emit(&evt_tx, &waker, BackendEvent::SettingsLoaded(settings));
 
-    let doctor = ToolDoctor::standard();
-    let image_cache = ImageCache::new(Arc::new(|| {}));
-    let mut thumb_cache: HashMap<String, Image> = HashMap::new();
+    let img_waker = Arc::clone(&waker);
+    let thumb_limits = ImageLimits::new()
+        .with_gpu_only(true)
+        .with_first_frame_only(true);
+    let image_cache = ImageCache::new(Arc::new(move || {
+        let maybe_waker = img_waker.lock().ok().and_then(|guard| guard.clone());
+        if let Some(w) = maybe_waker {
+            w();
+        }
+    }))
+    .with_default_limits(thumb_limits);
+    let mut thumb_cache = ThumbCache::new();
     let mut next_seq: u64 = 1;
     let mut pending: VecDeque<BackendCommand> = VecDeque::new();
+    let mut bg_threads: Vec<JoinHandle<()>> = Vec::new();
+    let tools_refreshing = Arc::new(AtomicBool::new(false));
+    let yt_dlp_updating = Arc::new(AtomicBool::new(false));
+    let subs_polling = Arc::new(AtomicBool::new(false));
 
     loop {
         let cmd = match pending.pop_front() {
@@ -875,6 +1080,52 @@ fn run_worker(
                     }
                 }
             }
+            BackendCommand::SearchTranscripts { seq, query } => {
+                // Coalesce consecutive queued search requests so only the latest hits FTS5.
+                let mut latest_seq = seq;
+                let mut latest_query = query;
+                while let Ok(next) = cmd_rx.try_recv() {
+                    match next {
+                        BackendCommand::SearchTranscripts {
+                            seq: nseq,
+                            query: nq,
+                        } => {
+                            if nseq >= latest_seq {
+                                latest_seq = nseq;
+                                latest_query = nq;
+                            }
+                        }
+                        BackendCommand::Shutdown => {
+                            pending.push_front(BackendCommand::Shutdown);
+                            break;
+                        }
+                        other => {
+                            pending.push_back(other);
+                            break;
+                        }
+                    }
+                }
+                let trimmed = latest_query.trim();
+                let media_ids = if trimmed.is_empty() {
+                    HashSet::new()
+                } else {
+                    match store.search_transcripts(trimmed, TRANSCRIPT_SEARCH_LIMIT) {
+                        Ok(hits) => hits.into_iter().map(|h| h.media_id).collect(),
+                        Err(err) => {
+                            eprintln!("spool-desktop: transcript search failed: {err}");
+                            HashSet::new()
+                        }
+                    }
+                };
+                emit(
+                    &evt_tx,
+                    &waker,
+                    BackendEvent::TranscriptSearchHits {
+                        seq: latest_seq,
+                        media_ids,
+                    },
+                );
+            }
             BackendCommand::SaveSetting { key, value } => {
                 if let Err(err) = store.set_setting(&key, &value, now_ms()) {
                     report_store_err(
@@ -886,23 +1137,150 @@ fn run_worker(
                 }
             }
             BackendCommand::RefreshTools => {
-                let report = doctor.probe_all();
-                record_tool_statuses(&store, &report.tools, &ffmpeg_cache, &evt_tx, &waker);
-            }
-            BackendCommand::UpdateYtDlp => match doctor.update_yt_dlp() {
-                Ok(msg) => {
-                    emit(&evt_tx, &waker, BackendEvent::Notice(msg));
-                    let report = doctor.probe_all();
-                    record_tool_statuses(&store, &report.tools, &ffmpeg_cache, &evt_tx, &waker);
+                reap_finished_threads(&mut bg_threads);
+                if tools_refreshing
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    continue;
                 }
-                Err(err) => {
+                let db_path = paths.db_path.clone();
+                let flag = Arc::clone(&tools_refreshing);
+                let ffmpeg = Arc::clone(&ffmpeg_cache);
+                let js_rt = Arc::clone(&js_runtime_cache);
+                let tx = evt_tx.clone();
+                let wk = Arc::clone(&waker);
+                match spawn_bg_thread("spool-tools-refresh", move || {
+                    let _guard = BusyFlagGuard {
+                        flag: &flag,
+                        evt_tx: &tx,
+                        waker: &wk,
+                        finished_event: || BackendEvent::ToolsRefreshFinished,
+                    };
+                    emit(&tx, &wk, BackendEvent::ToolsRefreshStarted);
+                    let doctor = ToolDoctor::standard();
+                    let report = doctor.probe_all();
+                    match SpoolStore::open(&db_path) {
+                        Ok(bg_store) => {
+                            record_tool_statuses(
+                                &bg_store,
+                                &doctor,
+                                &report.tools,
+                                &ffmpeg,
+                                &js_rt,
+                                &tx,
+                                &wk,
+                            );
+                        }
+                        Err(err) => {
+                            update_tool_caches(&ffmpeg, &js_rt, &doctor, &report.tools);
+                            emit(&tx, &wk, BackendEvent::ToolsUpdated(report.tools));
+                            report_store_err(&tx, &wk, "Failed to persist tool statuses", &err);
+                        }
+                    }
+                }) {
+                    Ok(handle) => bg_threads.push(handle),
+                    Err(err) => {
+                        tools_refreshing.store(false, Ordering::Release);
+                        emit(&evt_tx, &waker, BackendEvent::ToolsRefreshFinished);
+                        emit(
+                            &evt_tx,
+                            &waker,
+                            BackendEvent::Error(format!("Failed to start tool check: {err}")),
+                        );
+                    }
+                }
+            }
+            BackendCommand::UpdateYtDlp => {
+                reap_finished_threads(&mut bg_threads);
+                if yt_dlp_updating
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
                     emit(
                         &evt_tx,
                         &waker,
-                        BackendEvent::Error(format!("yt-dlp update failed: {err}")),
+                        BackendEvent::Notice("yt-dlp update is already running.".to_owned()),
                     );
+                    continue;
                 }
-            },
+                let db_path = paths.db_path.clone();
+                let flag = Arc::clone(&yt_dlp_updating);
+                let refresh_flag = Arc::clone(&tools_refreshing);
+                let ffmpeg = Arc::clone(&ffmpeg_cache);
+                let js_rt = Arc::clone(&js_runtime_cache);
+                let tx = evt_tx.clone();
+                let wk = Arc::clone(&waker);
+                match spawn_bg_thread("spool-ytdlp-update", move || {
+                    let _guard = BusyFlagGuard {
+                        flag: &flag,
+                        evt_tx: &tx,
+                        waker: &wk,
+                        finished_event: || BackendEvent::YtDlpUpdateFinished,
+                    };
+                    emit(&tx, &wk, BackendEvent::YtDlpUpdateStarted);
+                    let doctor = ToolDoctor::standard();
+                    match doctor.update_yt_dlp() {
+                        Ok(msg) => {
+                            emit(&tx, &wk, BackendEvent::Notice(msg));
+                            let acquired_refresh = refresh_flag
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok();
+                            let _refresh_guard = acquired_refresh.then(|| {
+                                emit(&tx, &wk, BackendEvent::ToolsRefreshStarted);
+                                BusyFlagGuard {
+                                    flag: &refresh_flag,
+                                    evt_tx: &tx,
+                                    waker: &wk,
+                                    finished_event: || BackendEvent::ToolsRefreshFinished,
+                                }
+                            });
+                            let report = doctor.probe_all();
+                            match SpoolStore::open(&db_path) {
+                                Ok(bg_store) => {
+                                    record_tool_statuses(
+                                        &bg_store,
+                                        &doctor,
+                                        &report.tools,
+                                        &ffmpeg,
+                                        &js_rt,
+                                        &tx,
+                                        &wk,
+                                    );
+                                }
+                                Err(err) => {
+                                    update_tool_caches(&ffmpeg, &js_rt, &doctor, &report.tools);
+                                    emit(&tx, &wk, BackendEvent::ToolsUpdated(report.tools));
+                                    report_store_err(
+                                        &tx,
+                                        &wk,
+                                        "Failed to persist tool statuses",
+                                        &err,
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            emit(
+                                &tx,
+                                &wk,
+                                BackendEvent::Error(format!("yt-dlp update failed: {err}")),
+                            );
+                        }
+                    }
+                }) {
+                    Ok(handle) => bg_threads.push(handle),
+                    Err(err) => {
+                        yt_dlp_updating.store(false, Ordering::Release);
+                        emit(&evt_tx, &waker, BackendEvent::YtDlpUpdateFinished);
+                        emit(
+                            &evt_tx,
+                            &waker,
+                            BackendEvent::Error(format!("Failed to start yt-dlp update: {err}")),
+                        );
+                    }
+                }
+            }
             BackendCommand::Grab {
                 url,
                 preset,
@@ -1254,18 +1632,80 @@ fn run_worker(
                 }
             },
             BackendCommand::PollSubscriptions { grab, cookies } => {
-                let msg = if grab {
-                    "Polling subscriptions and queueing new items..."
-                } else {
-                    "Polling subscriptions..."
-                };
-                emit(&evt_tx, &waker, BackendEvent::Notice(msg.to_owned()));
-                if let Err(err) = dl_tx.send(WorkerWork::PollSubscriptions { grab, cookies }) {
+                reap_finished_threads(&mut bg_threads);
+                if subs_polling
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
                     emit(
                         &evt_tx,
                         &waker,
-                        BackendEvent::Error(format!("Worker pool unavailable: {err}")),
+                        BackendEvent::Notice("Subscription poll is already running.".to_owned()),
                     );
+                    continue;
+                }
+                let db_path = paths.db_path.clone();
+                let flag = Arc::clone(&subs_polling);
+                let poll_dl_tx = dl_tx.clone();
+                let poll_coord_tx = coord_tx.clone();
+                let poll_cancels = Arc::clone(&cancel_flags);
+                let poll_stop_modes = Arc::clone(&stop_modes);
+                let tx = evt_tx.clone();
+                let wk = Arc::clone(&waker);
+                let poll_shutdown = Arc::clone(&shutdown);
+                match spawn_bg_thread("spool-subs-poll", move || {
+                    let _guard = BusyFlagGuard {
+                        flag: &flag,
+                        evt_tx: &tx,
+                        waker: &wk,
+                        finished_event: || BackendEvent::SubsPollFinished,
+                    };
+                    emit(&tx, &wk, BackendEvent::SubsPollStarted);
+                    let msg = if grab {
+                        "Polling subscriptions and queueing new items..."
+                    } else {
+                        "Polling subscriptions..."
+                    };
+                    emit(&tx, &wk, BackendEvent::Notice(msg.to_owned()));
+                    let bg_store = match SpoolStore::open(&db_path) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            report_store_err(
+                                &tx,
+                                &wk,
+                                "Failed to open database for subscription poll",
+                                &err,
+                            );
+                            return;
+                        }
+                    };
+                    let doctor = ToolDoctor::standard();
+                    handle_poll_subscriptions(
+                        &bg_store,
+                        &doctor,
+                        &poll_dl_tx,
+                        &poll_coord_tx,
+                        grab,
+                        cookies,
+                        &poll_cancels,
+                        &poll_stop_modes,
+                        &tx,
+                        &wk,
+                        &poll_shutdown,
+                    );
+                }) {
+                    Ok(handle) => bg_threads.push(handle),
+                    Err(err) => {
+                        subs_polling.store(false, Ordering::Release);
+                        emit(&evt_tx, &waker, BackendEvent::SubsPollFinished);
+                        emit(
+                            &evt_tx,
+                            &waker,
+                            BackendEvent::Error(format!(
+                                "Failed to start subscription poll: {err}"
+                            )),
+                        );
+                    }
                 }
             }
             BackendCommand::OpenPath(path) => {
@@ -1285,6 +1725,11 @@ fn run_worker(
     for handle in dl_workers {
         if handle.join().is_err() {
             eprintln!("spool-desktop: download worker thread panicked on shutdown");
+        }
+    }
+    for handle in bg_threads {
+        if handle.join().is_err() {
+            eprintln!("spool-desktop: background task thread panicked on shutdown");
         }
     }
 }
@@ -1338,7 +1783,7 @@ fn fail_existing_job(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "worker grab handler passes shared store, tool doctor, paths, channels, cancel maps, cached ffmpeg path, and shutdown flag"
+    reason = "worker grab handler passes shared store, tool doctor, paths, channels, cancel maps, cached tool paths, and shutdown flag"
 )]
 fn handle_grab(
     store: &SpoolStore,
@@ -1351,6 +1796,7 @@ fn handle_grab(
     cancel_flags: &CancelMap,
     stop_modes: &StopModeMap,
     ffmpeg_cache: &SharedFfmpegPath,
+    js_runtime_cache: &SharedJsRuntime,
     shutdown: &AtomicBool,
 ) {
     let GrabRequest {
@@ -1397,7 +1843,7 @@ fn handle_grab(
         );
         return;
     };
-    let js_runtime = doctor.resolve_js_runtime();
+    let js_runtime = get_or_resolve_js_runtime(js_runtime_cache, doctor);
     let ffmpeg_path = ffmpeg_cache
         .lock()
         .ok()
@@ -1441,7 +1887,7 @@ fn handle_grab(
         }
         register_cancel_state(cancel_flags, stop_modes, id);
         guard.set(id);
-        (id, None)
+        (id, Some(job))
     };
 
     let cancel_flag = cancel_flags
@@ -1469,28 +1915,35 @@ fn handle_grab(
 
     if cancel_flag.load(Ordering::Acquire) {
         if stop_mode.load(Ordering::Acquire) == STOP_PAUSE {
-            if let Err(err) =
-                transition_job_logged(store, job_id, JobState::Paused, None, None, None)
-            {
-                report_store_err(evt_tx, waker, "Failed to pause job", &err);
-            } else {
-                emit(
-                    evt_tx,
-                    waker,
-                    BackendEvent::Notice("Download paused. Click Resume to continue.".to_owned()),
-                );
+            match transition_job_logged(store, job_id, JobState::Paused, None, None, None) {
+                Ok(job) => {
+                    emit(evt_tx, waker, BackendEvent::JobUpdated(job));
+                    emit(
+                        evt_tx,
+                        waker,
+                        BackendEvent::Notice(
+                            "Download paused. Click Resume to continue.".to_owned(),
+                        ),
+                    );
+                }
+                Err(err) => {
+                    report_store_err(evt_tx, waker, "Failed to pause job", &err);
+                }
             }
-            send_coord(coord_tx, shutdown, BackendCommand::ReloadAll);
         }
         return;
     }
 
-    if let Err(err) = transition_job_logged(store, job_id, JobState::Probing, None, None, None) {
-        report_store_err(evt_tx, waker, "Failed to start probing job", &err);
-        send_coord(coord_tx, shutdown, BackendCommand::ReloadAll);
-        return;
-    }
-    send_coord(coord_tx, shutdown, BackendCommand::ReloadAll);
+    let probing_job =
+        match transition_job_logged(store, job_id, JobState::Probing, None, None, None) {
+            Ok(job) => job,
+            Err(err) => {
+                report_store_err(evt_tx, waker, "Failed to start probing job", &err);
+                send_coord(coord_tx, shutdown, BackendCommand::ReloadAll);
+                return;
+            }
+        };
+    emit(evt_tx, waker, BackendEvent::JobUpdated(probing_job.clone()));
     emit(
         evt_tx,
         waker,
@@ -1506,106 +1959,20 @@ fn handle_grab(
         }),
     );
 
-    let has_existing_meta = existing_job
-        .as_ref()
-        .is_some_and(|j| j.title.as_deref().is_some_and(|t| !t.trim().is_empty()));
-    let probe = if has_existing_meta {
-        None
-    } else {
-        match probe_url_with_options(
-            &yt_dlp,
-            &url,
-            None,
-            cookies,
-            DEFAULT_PROBE_TIMEOUT,
-            Some(&cancel_flag),
-        ) {
-            Ok(p) => Some(p),
-            Err(EngineError::Cancelled { .. }) => None,
-            Err(err) => {
-                eprintln!("spool-desktop: metadata probe failed for job {job_id}: {err}");
-                None
-            }
-        }
-    };
-
-    let mut thumbnail_path: Option<String> =
-        existing_job.as_ref().and_then(|j| j.thumbnail_path.clone());
-    if let Some(ref p) = probe {
-        if let Some(ref thumb_url) = p.thumbnail_url {
-            let thumb_dest = paths.data_dir.join("thumbs").join(format!("{job_id}.img"));
-            match fetch_thumbnail(thumb_url, &thumb_dest) {
-                Ok(saved) => thumbnail_path = Some(saved.display().to_string()),
-                Err(err) => {
-                    eprintln!("spool-desktop: thumbnail fetch failed for job {job_id}: {err}");
-                }
-            }
-        }
-        let title = Some(p.title.trim()).filter(|t| !t.is_empty());
-        if let Err(err) = store.update_job_metadata(
-            job_id,
-            title,
-            p.uploader.as_deref(),
-            p.duration_seconds,
-            thumbnail_path.as_deref(),
-            now_ms(),
-        ) {
-            eprintln!("spool-desktop: failed to update metadata for job {job_id}: {err}");
-        }
-    }
-
-    if cancel_flag.load(Ordering::Acquire) {
-        if stop_mode.load(Ordering::Acquire) == STOP_PAUSE {
-            if let Err(err) =
-                transition_job_logged(store, job_id, JobState::Paused, None, None, None)
-            {
-                report_store_err(evt_tx, waker, "Failed to pause job", &err);
-            } else {
-                emit(
-                    evt_tx,
-                    waker,
-                    BackendEvent::Notice("Download paused. Click Resume to continue.".to_owned()),
-                );
-            }
-        } else if let Err(err) = transition_job_logged(
-            store,
-            job_id,
-            JobState::Cancelled,
-            None,
-            None,
-            Some("Cancelled while probing"),
-        ) {
-            eprintln!("spool-desktop: failed to mark job {job_id} cancelled while probing: {err}");
-        }
-        send_coord(coord_tx, shutdown, BackendCommand::ReloadAll);
-        return;
-    }
-
-    if let Err(err) = transition_job_logged(store, job_id, JobState::Downloading, None, None, None)
-    {
-        report_store_err(evt_tx, waker, "Failed to start downloading job", &err);
-        send_coord(coord_tx, shutdown, BackendCommand::ReloadAll);
-        return;
-    }
-    send_coord(coord_tx, shutdown, BackendCommand::ReloadAll);
-    emit(
-        evt_tx,
-        waker,
-        BackendEvent::Progress(ProgressEvent {
-            job_id,
-            state: JobState::Downloading,
-            percent: None,
-            bytes_downloaded: 0,
-            total_bytes: None,
-            speed_bytes_per_sec: None,
-            eta_seconds: None,
-            message: Some("Starting download...".to_owned()),
-        }),
-    );
+    let initial_thumb_path = existing_job.as_ref().and_then(|j| j.thumbnail_path.clone());
+    let current_job = RefCell::new(probing_job);
+    let inline_meta: RefCell<Option<InlineMediaMeta>> = RefCell::new(None);
+    let thumb_handle: RefCell<Option<JoinHandle<Option<String>>>> = RefCell::new(None);
+    let mut last_progress_emit: Option<Instant> = None;
+    let mut last_progress_state: Option<JobState> = Some(JobState::Probing);
 
     let progress_tx = evt_tx.clone();
     let progress_waker = Arc::clone(waker);
-    let result = grab_url_with_cookies(
+    let meta_tx = evt_tx.clone();
+    let meta_waker = Arc::clone(waker);
+    let thumb_dest = paths.data_dir.join("thumbs").join(format!("{job_id}.img"));
+
+    let result = grab_url_single_pass(
         &yt_dlp,
         job_id,
         &url,
@@ -1620,20 +1987,133 @@ fn handle_grab(
         ffmpeg_path.as_deref(),
         None,
         cookies,
+        None,
         DEFAULT_GRAB_TIMEOUT,
         Some(&cancel_flag),
         |event| {
-            emit(&progress_tx, &progress_waker, BackendEvent::Progress(event));
+            let state_changed = last_progress_state != Some(event.state);
+            if state_changed {
+                let current_state = current_job.borrow().state;
+                let should_transition = matches!(
+                    (current_state, event.state),
+                    (JobState::Probing, JobState::Downloading)
+                        | (JobState::Downloading, JobState::PostProcessing)
+                        | (JobState::PostProcessing, JobState::Downloading)
+                );
+                if should_transition
+                    && let Ok(updated) =
+                        transition_job_logged(store, job_id, event.state, None, None, None)
+                {
+                    *current_job.borrow_mut() = updated.clone();
+                    emit(
+                        &progress_tx,
+                        &progress_waker,
+                        BackendEvent::JobUpdated(updated),
+                    );
+                }
+            }
+
+            let is_complete = event.percent == Some(100);
+            let throttle_elapsed =
+                last_progress_emit.is_none_or(|prev| prev.elapsed() >= PROGRESS_THROTTLE_INTERVAL);
+            if state_changed || is_complete || throttle_elapsed {
+                last_progress_emit = Some(now_instant());
+                last_progress_state = Some(event.state);
+                emit(&progress_tx, &progress_waker, BackendEvent::Progress(event));
+            }
+        },
+        |meta| {
+            let mut job_ref = current_job.borrow_mut();
+            let title_owned = meta
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+                .or_else(|| job_ref.title.clone());
+            let uploader_owned = meta.uploader.clone().or_else(|| job_ref.uploader.clone());
+            let duration_seconds = meta.duration_seconds.or(job_ref.duration_seconds);
+
+            if let Err(err) = store.update_job_metadata(
+                job_id,
+                title_owned.as_deref(),
+                uploader_owned.as_deref(),
+                duration_seconds,
+                job_ref.thumbnail_path.as_deref(),
+                now_ms(),
+            ) {
+                eprintln!("spool-desktop: failed to update metadata for job {job_id}: {err}");
+            } else {
+                job_ref.title = title_owned;
+                job_ref.uploader = uploader_owned;
+                job_ref.duration_seconds = duration_seconds;
+                emit(
+                    &meta_tx,
+                    &meta_waker,
+                    BackendEvent::JobUpdated(job_ref.clone()),
+                );
+            }
+
+            if initial_thumb_path.is_none()
+                && job_ref.thumbnail_path.is_none()
+                && thumb_handle.borrow().is_none()
+                && let Some(ref thumb_url) = meta.thumbnail_url
+            {
+                let url_owned = thumb_url.clone();
+                let dest = thumb_dest.clone();
+                match spawn_thumb_thread(job_id, url_owned, dest) {
+                    Ok(handle) => {
+                        *thumb_handle.borrow_mut() = Some(handle);
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "spool-desktop: failed to spawn thumbnail fetch for job {job_id}: {err}"
+                        );
+                    }
+                }
+            }
+
+            *inline_meta.borrow_mut() = Some(meta);
         },
     );
 
     let mode = stop_mode.load(Ordering::Acquire);
+    let mut thumbnail_path = initial_thumb_path;
+    if let Some(handle) = thumb_handle.into_inner() {
+        match handle.join() {
+            Ok(Some(saved)) => {
+                thumbnail_path = Some(saved);
+            }
+            Ok(None) => {}
+            Err(_) => {
+                eprintln!("spool-desktop: thumbnail fetch thread panicked for job {job_id}");
+            }
+        }
+    }
+
+    let final_meta = inline_meta.into_inner();
+    let job_snapshot = current_job.into_inner();
+
+    if let Some(ref thumb) = thumbnail_path
+        && job_snapshot.thumbnail_path.as_deref() != Some(thumb.as_str())
+        && let Err(err) = store.update_job_metadata(
+            job_id,
+            job_snapshot.title.as_deref(),
+            job_snapshot.uploader.as_deref(),
+            job_snapshot.duration_seconds,
+            Some(thumb.as_str()),
+            now_ms(),
+        )
+    {
+        eprintln!("spool-desktop: failed to update thumbnail for job {job_id}: {err}");
+    }
 
     match result {
-        Ok(grab) => {
+        Ok(outcome) => {
+            let grab = outcome.grab;
             // Guard PostProcessing -> Completed race against late pause/cancel.
             if cancel_flag.load(Ordering::Acquire) {
-                if mode == STOP_PAUSE {
+                if mode == STOP_PAUSE && job_snapshot.state != JobState::PostProcessing {
                     if let Err(err) =
                         transition_job_logged(store, job_id, JobState::Paused, None, None, None)
                     {
@@ -1676,15 +2156,16 @@ fn handle_grab(
             } else if let Some(ref file_path) = grab.file_path {
                 let path_str = file_path.display().to_string();
                 let size_bytes = std::fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
-                let title = probe
+                let title = final_meta
                     .as_ref()
-                    .map(|p| p.title.trim())
+                    .and_then(|m| m.title.as_deref())
+                    .map(str::trim)
                     .filter(|t| !t.is_empty())
                     .map(str::to_owned)
                     .or_else(|| {
-                        existing_job
-                            .as_ref()
-                            .and_then(|j| j.title.as_deref())
+                        job_snapshot
+                            .title
+                            .as_deref()
                             .map(str::trim)
                             .filter(|t| !t.is_empty())
                             .map(str::to_owned)
@@ -1696,14 +2177,14 @@ fn handle_grab(
                             .map(str::to_owned)
                     })
                     .unwrap_or_else(|| "Untitled".to_owned());
-                let uploader = probe
+                let uploader = final_meta
                     .as_ref()
-                    .and_then(|p| p.uploader.clone())
-                    .or_else(|| existing_job.as_ref().and_then(|j| j.uploader.clone()));
-                let duration_seconds = probe
+                    .and_then(|m| m.uploader.clone())
+                    .or_else(|| job_snapshot.uploader.clone());
+                let duration_seconds = final_meta
                     .as_ref()
-                    .and_then(|p| p.duration_seconds)
-                    .or_else(|| existing_job.as_ref().and_then(|j| j.duration_seconds));
+                    .and_then(|m| m.duration_seconds)
+                    .or(job_snapshot.duration_seconds);
                 let media_record = MediaRecord {
                     id: MediaId::new(),
                     url: url.as_str().to_owned(),
@@ -1772,7 +2253,7 @@ fn handle_grab(
         Err(err) => {
             let cancelled =
                 matches!(err, EngineError::Cancelled { .. }) || cancel_flag.load(Ordering::Acquire);
-            if cancelled && mode == STOP_PAUSE {
+            if cancelled && mode == STOP_PAUSE && job_snapshot.state != JobState::PostProcessing {
                 if let Err(store_err) =
                     transition_job_logged(store, job_id, JobState::Paused, None, None, None)
                 {
@@ -1824,7 +2305,7 @@ fn handle_grab(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "worker transcript handler passes shared store, tool doctor, paths, coordinator sender, channels, and shutdown flag"
+    reason = "worker transcript handler passes shared store, tool doctor, paths, coordinator sender, channels, cached JS runtime, and shutdown flag"
 )]
 fn handle_fetch_transcript(
     store: &SpoolStore,
@@ -1836,6 +2317,7 @@ fn handle_fetch_transcript(
     coord_tx: &Sender<BackendCommand>,
     evt_tx: &Sender<BackendEvent>,
     waker: &SharedWaker,
+    js_runtime_cache: &SharedJsRuntime,
     shutdown: &AtomicBool,
 ) {
     let media = match store.get_media(media_id) {
@@ -1876,7 +2358,7 @@ fn handle_fetch_transcript(
         );
         return;
     };
-    let js_runtime = doctor.resolve_js_runtime();
+    let js_runtime = get_or_resolve_js_runtime(js_runtime_cache, doctor);
 
     let work_dir = paths
         .data_dir
@@ -2208,30 +2690,62 @@ fn handle_poll_subscriptions(
         return;
     };
 
-    let mut new_count = 0usize;
-    let mut queued_count = 0usize;
+    let mut valid_subs = Vec::with_capacity(subs.len());
     let mut failed_subs = 0usize;
     let mut last_error: Option<String> = None;
 
     for sub in subs {
-        if shutdown.load(Ordering::Acquire) {
-            return;
-        }
-        let url = match validate_media_url(&sub.url) {
-            Ok(url) => url,
+        match validate_media_url(&sub.url) {
+            Ok(url) => valid_subs.push((sub, url)),
             Err(err) => {
                 failed_subs += 1;
                 last_error = Some(format!("Invalid subscription URL '{}': {err}", sub.url));
-                continue;
             }
-        };
-        let entries = match list_playlist_entries(
-            &yt_dlp,
-            &url,
-            DEFAULT_SUBSCRIPTION_POLL_LIMIT,
-            None,
-            Some(shutdown),
-        ) {
+        }
+    }
+
+    let worker_count = valid_subs.len().min(MAX_SUBSCRIPTION_POLL_WORKERS);
+    let next_idx = AtomicUsize::new(0);
+    let fetched_results = std::sync::Mutex::new(Vec::with_capacity(valid_subs.len()));
+
+    if worker_count > 0 {
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    while !shutdown.load(Ordering::Acquire) {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some((sub, url)) = valid_subs.get(idx) else {
+                            break;
+                        };
+                        let res = list_playlist_entries(
+                            &yt_dlp,
+                            url,
+                            DEFAULT_SUBSCRIPTION_POLL_LIMIT,
+                            None,
+                            Some(shutdown),
+                        );
+                        if let Ok(mut guard) = fetched_results.lock() {
+                            guard.push((sub, res));
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    if shutdown.load(Ordering::Acquire) {
+        return;
+    }
+
+    let mut new_count = 0usize;
+    let mut queued_count = 0usize;
+
+    let results = fetched_results
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    for (sub, res) in results {
+        let entries = match res {
             Ok(entries) => entries,
             Err(EngineError::Cancelled { .. }) if shutdown.load(Ordering::Acquire) => return,
             Err(err) => {
@@ -2339,38 +2853,20 @@ fn load_snapshot(
     store: &SpoolStore,
     seq: u64,
     image_cache: &ImageCache,
-    thumb_cache: &mut HashMap<String, Image>,
+    thumb_cache: &mut ThumbCache,
 ) -> Result<StoreSnapshot, StoreError> {
     let jobs = store.list_jobs(None, MAX_LIST_ROWS)?;
     let media = store.list_media(MAX_LIST_ROWS)?;
+    let media_ids: Vec<MediaId> = media.iter().map(|m| m.id).collect();
     let media_meta: HashMap<MediaId, MediaSummaryMeta> = store
-        .list_media_meta()?
+        .list_media_meta_for_ids(&media_ids)?
         .into_iter()
         .map(|meta| (meta.media_id, meta))
         .collect();
+    let (total_media_count, total_transcript_count) = store.library_counts()?;
     let subscriptions = store.list_subscriptions()?;
     let tools = store.list_tool_statuses()?;
-
-    let mut active_paths: HashSet<String> = HashSet::new();
-    for path in jobs
-        .iter()
-        .filter_map(|j| j.thumbnail_path.as_deref())
-        .chain(media.iter().filter_map(|m| m.thumbnail_path.as_deref()))
-    {
-        if !active_paths.insert(path.to_owned()) {
-            continue;
-        }
-        if thumb_cache.contains_key(path) {
-            continue;
-        }
-        if let Ok(bytes) = std::fs::read(path)
-            && !bytes.is_empty()
-        {
-            let img = image_cache.load(Arc::<[u8]>::from(bytes));
-            thumb_cache.insert(path.to_owned(), img);
-        }
-    }
-    thumb_cache.retain(|path, _| active_paths.contains(path));
+    let thumbnails = thumb_cache.sync(&jobs, &media, image_cache);
 
     Ok(StoreSnapshot {
         seq,
@@ -2378,9 +2874,11 @@ fn load_snapshot(
         jobs,
         media,
         media_meta,
+        total_media_count,
+        total_transcript_count,
         subscriptions,
         tools,
-        thumbnails: thumb_cache.clone(),
+        thumbnails,
     })
 }
 
@@ -2516,6 +3014,34 @@ fn run_notify_socket(
     _cmd_tx: &Sender<BackendCommand>,
     _shutdown: &AtomicBool,
 ) {
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(desktop-thumb): thumbnail fetch thread handle is always joined in handle_grab before exit"
+)]
+fn spawn_thumb_thread(
+    job_id: JobId,
+    url: String,
+    dest: PathBuf,
+) -> std::io::Result<JoinHandle<Option<String>>> {
+    std::thread::Builder::new()
+        .name("spool-thumb".to_owned())
+        .spawn(move || match fetch_thumbnail(&url, &dest) {
+            Ok(saved) => Some(saved.display().to_string()),
+            Err(err) => {
+                eprintln!("spool-desktop: thumbnail fetch failed for job {job_id}: {err}");
+                None
+            }
+        })
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(backend-clock): monotonic instant used only for live progress event throttling"
+)]
+fn now_instant() -> Instant {
+    Instant::now()
 }
 
 #[expect(

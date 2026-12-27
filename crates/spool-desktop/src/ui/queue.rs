@@ -186,9 +186,16 @@ fn job_row(
 
     if let Some(ev) = progress {
         let ratio = Paint::progress_ratio(ev.percent);
-        let pct_label = ev
-            .percent
-            .map_or_else(|| "—".to_owned(), |pct| format!("{pct}%"));
+        let pct_label = ev.percent.map_or_else(
+            || match job.state {
+                JobState::Probing => "Probing...".to_owned(),
+                JobState::PostProcessing => "Finalising...".to_owned(),
+                JobState::Paused => "Paused".to_owned(),
+                JobState::Downloading | JobState::Queued => "Connecting...".to_owned(),
+                _ => "—".to_owned(),
+            },
+            |pct| format!("{pct}%"),
+        );
         let mut stats = vec![pct_label];
         if ev.bytes_downloaded > 0 {
             if let Some(total) = ev.total_bytes {
@@ -265,11 +272,6 @@ fn job_row(
         .child(middle)
         .child(right);
 
-    let url_for_menu = job.url.clone();
-    let output_for_menu = job.output_path.clone();
-    let output_for_dbl = job.output_path.clone();
-    let job_state = job.state;
-
     let mut card = col()
         .key(format!("job-row-{job_id}"))
         .w_full()
@@ -297,20 +299,26 @@ fn job_row(
         })
         .on_double_press(move |s: &mut AppState| {
             s.selected_job_id = Some(job_id);
-            if let Some(path) = &output_for_dbl {
-                s.open_path(path.clone());
-            }
+            s.open_job(job_id);
         })
         .on_secondary_press(move |s: &mut AppState, at, tx: &mut Tx| {
+            let Some((job_state, has_output)) = s
+                .jobs
+                .iter()
+                .find(|j| j.id == job_id)
+                .map(|j| (j.state, j.output_path.is_some()))
+            else {
+                return;
+            };
             s.selected_job_id = Some(job_id);
             let mut menu = PopupMenu::new();
-            if output_for_menu.is_some() {
+            if has_output {
                 menu = menu
                     .item(PopupItem::new("open", "Open"))
                     .item(PopupItem::new("reveal", REVEAL_LABEL));
             }
             menu = menu.item(PopupItem::new("copy-url", "Copy URL"));
-            if output_for_menu.is_some() {
+            if has_output {
                 menu = menu.item(PopupItem::new("copy-path", "Copy Path"));
             }
             menu = menu.item(PopupItem::new("inspect", "Open Inspector"));
@@ -330,32 +338,14 @@ fn job_row(
                 menu = menu.item(PopupItem::new("remove", "Remove from Queue"));
             }
 
-            let url_pick = url_for_menu.clone();
-            let path_pick = output_for_menu.clone();
             tx.popup_menu(
                 menu,
                 at,
                 move |st: &mut AppState, picked, tx: &mut Tx| match picked {
-                    Some("open") => {
-                        if let Some(path) = &path_pick {
-                            st.open_path(path.clone());
-                        }
-                    }
-                    Some("reveal") => {
-                        if let Some(path) = &path_pick {
-                            st.reveal_path(path.clone());
-                        }
-                    }
-                    Some("copy-url") => {
-                        tx.copy(&url_pick);
-                        st.notice = Some("URL copied to clipboard.".to_owned());
-                    }
-                    Some("copy-path") => {
-                        if let Some(path) = &path_pick {
-                            tx.copy(path);
-                            st.notice = Some("Path copied to clipboard.".to_owned());
-                        }
-                    }
+                    Some("open") => st.open_job(job_id),
+                    Some("reveal") => st.reveal_job(job_id),
+                    Some("copy-url") => st.copy_job_url(job_id, tx),
+                    Some("copy-path") => st.copy_job_path(job_id, tx),
                     Some("inspect") => {
                         st.selected_job_id = Some(job_id);
                         st.inspector_open = true;
@@ -396,17 +386,14 @@ fn job_action_buttons(job: &JobRecord, expanded: bool, p: Paint) -> El {
     let mut bar = row().items_center().gap(METRICS.gap_xs);
 
     if job.state == JobState::Completed {
-        if let Some(output) = job.output_path.clone() {
-            let open_path = output.clone();
-            let reveal_path = output.clone();
-            let copy_path = output;
+        if job.output_path.is_some() {
             bar = bar
                 .child(
                     IconButton::new(&icons::PLAY)
                         .variant(IconButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .help("Open")
-                        .on_press(move |s: &mut AppState| s.open_path(open_path.clone()))
+                        .on_press(move |s: &mut AppState| s.open_job(job_id))
                         .build(p.k)
                         .key(format!("job-open-{job_id}")),
                 )
@@ -415,7 +402,7 @@ fn job_action_buttons(job: &JobRecord, expanded: bool, p: Paint) -> El {
                         .variant(IconButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .help(REVEAL_LABEL)
-                        .on_press(move |s: &mut AppState| s.reveal_path(reveal_path.clone()))
+                        .on_press(move |s: &mut AppState| s.reveal_job(job_id))
                         .build(p.k)
                         .key(format!("job-reveal-{job_id}")),
                 )
@@ -425,8 +412,7 @@ fn job_action_buttons(job: &JobRecord, expanded: bool, p: Paint) -> El {
                         .control_size(ControlSize::Small)
                         .help("Copy Path")
                         .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                            tx.copy(&copy_path);
-                            s.notice = Some("Path copied to clipboard.".to_owned());
+                            s.copy_job_path(job_id, tx);
                         })
                         .build(p.k)
                         .key(format!("job-copy-{job_id}")),

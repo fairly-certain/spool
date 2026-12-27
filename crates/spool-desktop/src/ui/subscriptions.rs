@@ -23,16 +23,22 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .grow(1.0),
         )
         .child(
-            Button::new("Poll")
-                .variant(ButtonVariant::Neutral)
-                .icon(&icons::REFRESH)
-                .on_press(|s: &mut AppState| s.poll_subscriptions(false))
-                .build(p.k)
-                .key("subscriptions-poll-button"),
+            Button::new(if state.subs_polling {
+                "Polling..."
+            } else {
+                "Poll"
+            })
+            .variant(ButtonVariant::Neutral)
+            .icon(&icons::REFRESH)
+            .disabled(state.subs_polling)
+            .on_press(|s: &mut AppState| s.poll_subscriptions(false))
+            .build(p.k)
+            .key("subscriptions-poll-button"),
         )
         .child(
             Button::new("Poll & Grab")
                 .variant(ButtonVariant::Contrast)
+                .disabled(state.subs_polling)
                 .on_press(|s: &mut AppState| s.poll_subscriptions(true))
                 .build(p.k)
                 .key("subscriptions-poll-grab-button"),

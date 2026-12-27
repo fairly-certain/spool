@@ -119,14 +119,23 @@ pub(crate) const METRICS: Metrics = Metrics {
 pub(crate) struct Paint {
     pub(crate) k: &'static Kit,
     pub(crate) dark: bool,
+    success: StateColors,
+    warning: StateColors,
+    danger: StateColors,
+    info: StateColors,
 }
 
 impl Paint {
     #[must_use]
     pub(crate) fn new(dark: bool) -> Self {
+        let palette = themed_palette(dark);
         Self {
-            k: themed_kit(dark),
+            k: &palette.kit,
             dark,
+            success: palette.success,
+            warning: palette.warning,
+            danger: palette.danger,
+            info: palette.info,
         }
     }
 
@@ -170,32 +179,24 @@ impl Paint {
         rune_theme_opencode::scale("amber", self.dark, 9)
     }
 
-    fn status(self, mut colors: StateColors) -> StateColors {
-        let luminance = colors.fg.luminance();
-        if !self.dark && luminance > 0.13 {
-            colors.fg = colors.fg.mix(Color::BLACK, 1.0 - 0.13 / luminance);
-        }
-        colors
-    }
-
     #[must_use]
     pub(crate) fn success_colors(self) -> StateColors {
-        self.status(self.k.c.success)
+        self.success
     }
 
     #[must_use]
     pub(crate) fn warning_colors(self) -> StateColors {
-        self.status(self.k.c.warning)
+        self.warning
     }
 
     #[must_use]
     pub(crate) fn danger_colors(self) -> StateColors {
-        self.status(self.k.c.danger)
+        self.danger
     }
 
     #[must_use]
     pub(crate) fn info_colors(self) -> StateColors {
-        self.status(self.k.c.info)
+        self.info
     }
 
     #[must_use]
@@ -235,13 +236,29 @@ impl Paint {
     }
 }
 
-fn themed_kit(dark: bool) -> &'static Kit {
-    static DARK: LazyLock<Kit> = LazyLock::new(|| build_kit(true));
-    static LIGHT: LazyLock<Kit> = LazyLock::new(|| build_kit(false));
+struct ResolvedPalette {
+    kit: Kit,
+    success: StateColors,
+    warning: StateColors,
+    danger: StateColors,
+    info: StateColors,
+}
+
+fn themed_palette(dark: bool) -> &'static ResolvedPalette {
+    static DARK: LazyLock<ResolvedPalette> = LazyLock::new(|| build_palette(true));
+    static LIGHT: LazyLock<ResolvedPalette> = LazyLock::new(|| build_palette(false));
     if dark { &DARK } else { &LIGHT }
 }
 
-fn build_kit(dark: bool) -> Kit {
+fn normalize_status(dark: bool, mut colors: StateColors) -> StateColors {
+    let luminance = colors.fg.luminance();
+    if !dark && luminance > 0.13 {
+        colors.fg = colors.fg.mix(Color::BLACK, 1.0 - 0.13 / luminance);
+    }
+    colors
+}
+
+fn build_palette(dark: bool) -> ResolvedPalette {
     use rune::theme::hex;
     let mut k = rune_theme_opencode::kit(dark).clone();
     if dark {
@@ -253,5 +270,15 @@ fn build_kit(dark: bool) -> Kit {
         k.c.bg_button_neutral = hex("#2c2c32").unwrap_or(k.c.bg_button_neutral);
         k.c.danger.fg = hex("#ff8a86").unwrap_or(k.c.danger.fg);
     }
-    k
+    let success = normalize_status(dark, k.c.success);
+    let warning = normalize_status(dark, k.c.warning);
+    let danger = normalize_status(dark, k.c.danger);
+    let info = normalize_status(dark, k.c.info);
+    ResolvedPalette {
+        kit: k,
+        success,
+        warning,
+        danger,
+        info,
+    }
 }

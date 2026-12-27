@@ -177,7 +177,7 @@ fn nav_row(section: Section, selected: bool, badge: Option<El>, p: Paint) -> El 
     };
 
     let mut content = row()
-        .key(format!("nav-{}", section.label().to_ascii_lowercase()))
+        .key(section.nav_key())
         .w_full()
         .h(METRICS.nav_row_h)
         .px(METRICS.pad_sm)
@@ -187,7 +187,8 @@ fn nav_row(section: Section, selected: bool, badge: Option<El>, p: Paint) -> El 
         .fill(fill)
         .hover_fill(p.bg_base())
         .border(METRICS.border_w, border)
-        .on_press(move |s: &mut AppState, _tx: &mut rune::Tx| {
+        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+            tx.blur();
             s.set_section(section);
         })
         .child(selection_bar(selected, p))
@@ -237,7 +238,8 @@ fn tools_nav_row(selected: bool, healthy: bool, has_data: bool, p: Paint) -> El 
         .fill(fill)
         .hover_fill(p.bg_base())
         .border(METRICS.border_w, border)
-        .on_press(|s: &mut AppState, _tx: &mut rune::Tx| {
+        .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+            tx.blur();
             s.set_section(Section::Tools);
         })
         .child(selection_bar(selected, p))

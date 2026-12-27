@@ -1,6 +1,7 @@
 //! Unit tests for `spool-desktop` fixture scenes, filtering, selection, and preset pairing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use spool_protocol::{
     BrowserCookies, JobState, OutputFormat, Preset, ProgressEvent, SubscriptionId,
@@ -290,9 +291,11 @@ fn snapshot_seq_drops_stale_events_and_prunes_stale_state() {
         jobs: vec![state.jobs[2].clone()],
         media: Vec::new(),
         media_meta: HashMap::new(),
+        total_media_count: 0,
+        total_transcript_count: 0,
         subscriptions: Vec::new(),
         tools: Vec::new(),
-        thumbnails: HashMap::new(),
+        thumbnails: Arc::new(HashMap::new()),
     };
     state.apply_backend_event(BackendEvent::Loaded(fresh), None);
     assert_eq!(state.last_snapshot_seq, 5);
@@ -309,9 +312,11 @@ fn snapshot_seq_drops_stale_events_and_prunes_stale_state() {
         jobs: Vec::new(),
         media: Vec::new(),
         media_meta: HashMap::new(),
+        total_media_count: 0,
+        total_transcript_count: 0,
         subscriptions: Vec::new(),
         tools: Vec::new(),
-        thumbnails: HashMap::new(),
+        thumbnails: Arc::new(HashMap::new()),
     };
     state.apply_backend_event(BackendEvent::Loaded(stale), None);
     assert_eq!(state.last_snapshot_seq, 5);
@@ -393,4 +398,120 @@ fn formatting_helpers_and_single_pass_sidebar_counts() {
     let counts = lib.sidebar_counts();
     assert_eq!(counts.media_count, 3);
     assert_eq!(counts.transcript_count, 2);
+}
+
+#[test]
+fn store_counts_dirty_flags_busy_state_and_notice_preserves_error() {
+    let mut state = scene_queue_active();
+    let active_id = state.jobs[0].id;
+    let active_job = state.jobs[0].clone();
+
+    // Identical JobUpdated returns false (not dirty).
+    assert!(!state.apply_backend_event(BackendEvent::JobUpdated(active_job.clone()), None));
+    let mut renamed = active_job;
+    renamed.title = Some("Updated Title".to_owned());
+    assert!(state.apply_backend_event(BackendEvent::JobUpdated(renamed), None));
+    assert_eq!(state.jobs[0].title.as_deref(), Some("Updated Title"));
+
+    // Identical progress event returns false (not dirty); changed returns true.
+    let prog = state.progress.get(&active_id).unwrap().clone();
+    assert!(!state.apply_backend_event(BackendEvent::Progress(prog.clone()), None));
+    let mut prog2 = prog;
+    prog2.percent = Some(75);
+    assert!(state.apply_backend_event(BackendEvent::Progress(prog2), None));
+
+    // Busy flag events toggle state and report dirty accurately.
+    assert!(state.apply_backend_event(BackendEvent::ToolsRefreshStarted, None));
+    assert!(state.tools_refreshing);
+    assert!(!state.apply_backend_event(BackendEvent::ToolsRefreshStarted, None));
+    assert!(state.apply_backend_event(BackendEvent::ToolsRefreshFinished, None));
+    assert!(!state.tools_refreshing);
+
+    assert!(state.apply_backend_event(BackendEvent::YtDlpUpdateStarted, None));
+    assert!(state.yt_dlp_updating);
+    assert!(state.apply_backend_event(BackendEvent::YtDlpUpdateFinished, None));
+    assert!(!state.yt_dlp_updating);
+
+    assert!(state.apply_backend_event(BackendEvent::SubsPollStarted, None));
+    assert!(state.subs_polling);
+    assert!(state.apply_backend_event(BackendEvent::SubsPollFinished, None));
+    assert!(!state.subs_polling);
+
+    // Routine notice must NOT clear an active error banner.
+    assert!(state.apply_backend_event(BackendEvent::Error("Disk full".to_owned()), None));
+    assert!(state.apply_backend_event(BackendEvent::Notice("Queued grab.".to_owned()), None));
+    assert_eq!(state.error.as_deref(), Some("Disk full"));
+    assert_eq!(state.notice.as_deref(), Some("Queued grab."));
+
+    // StoreSnapshot library counts override bounded page length in sidebar_counts().
+    let snap = StoreSnapshot {
+        seq: 10,
+        loaded_at_ms: 200_000,
+        jobs: Vec::new(),
+        media: Vec::new(),
+        media_meta: HashMap::new(),
+        total_media_count: 500,
+        total_transcript_count: 320,
+        subscriptions: Vec::new(),
+        tools: Vec::new(),
+        thumbnails: Arc::new(HashMap::new()),
+    };
+    assert!(state.apply_backend_event(BackendEvent::Loaded(snap), None));
+    let counts = state.sidebar_counts();
+    assert_eq!(counts.media_count, 500);
+    assert_eq!(counts.transcript_count, 320);
+
+    // TranscriptSearchHits drops stale seq and updates filter when current.
+    let mut lib = scene_library_transcript();
+    let target_id = lib.media[2].id;
+    lib.search_query = rune::TextEdit::new("fts-only-token");
+    lib.on_search_query_changed();
+    assert!(lib.filtered_media().is_empty());
+
+    let mut hits = HashSet::new();
+    hits.insert(target_id);
+    assert!(!lib.apply_backend_event(
+        BackendEvent::TranscriptSearchHits {
+            seq: 0,
+            media_ids: hits.clone(),
+        },
+        None,
+    ));
+    assert!(lib.apply_backend_event(
+        BackendEvent::TranscriptSearchHits {
+            seq: 1,
+            media_ids: hits,
+        },
+        None,
+    ));
+    assert_eq!(lib.filtered_media().len(), 1);
+    assert_eq!(lib.filtered_media()[0].id, target_id);
+}
+
+#[test]
+fn transcript_updated_at_ms_change_invalidates_cached_details() {
+    let mut lib = scene_library_transcript();
+    let first_id = lib.media[0].id;
+    assert!(lib.media_details.contains_key(&first_id));
+
+    let mut next_meta = lib.media_meta.clone();
+    next_meta
+        .get_mut(&first_id)
+        .unwrap()
+        .transcript_updated_at_ms = Some(1_999_999_999_999);
+
+    let snap = StoreSnapshot {
+        seq: 2,
+        loaded_at_ms: 2_000_000_000_000,
+        jobs: Vec::new(),
+        media: lib.media.clone(),
+        media_meta: next_meta,
+        total_media_count: lib.media.len(),
+        total_transcript_count: 2,
+        subscriptions: Vec::new(),
+        tools: Vec::new(),
+        thumbnails: Arc::clone(&lib.thumbnails),
+    };
+    assert!(lib.apply_backend_event(BackendEvent::Loaded(snap), None));
+    assert!(!lib.media_details.contains_key(&first_id));
 }
