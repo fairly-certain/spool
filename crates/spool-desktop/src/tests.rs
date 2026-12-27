@@ -4,13 +4,15 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use spool_protocol::{
-    BrowserCookies, JobState, OutputFormat, Preset, ProgressEvent, SubscriptionId,
-    SubscriptionRecord, ToolKind, TranscriptRecord, VideoQuality,
+    BrowserCookies, EventKind, HookId, HookRecord, JobState, OutputFormat, Preset, ProgressEvent,
+    SubscriptionId, SubscriptionRecord, ToolKind, TranscriptRecord, VideoQuality,
 };
 
-use crate::backend::{BackendCommand, BackendEvent, BackendHandle, StoreSnapshot};
+use crate::backend::{
+    BackendCommand, BackendEvent, BackendHandle, PersistedSettings, StoreSnapshot,
+};
 use crate::fixtures::{scene_doctor_degraded, scene_library_transcript, scene_queue_active};
-use crate::state::{MediaDetails, Section, TRANSCRIPT_SNIPPET_CHARS};
+use crate::state::{LocalTranscriber, MediaDetails, Section, TRANSCRIPT_SNIPPET_CHARS};
 use crate::ui::{format_bytes, format_duration, format_relative_time};
 
 #[test]
@@ -291,9 +293,13 @@ fn snapshot_seq_drops_stale_events_and_prunes_stale_state() {
         jobs: vec![state.jobs[2].clone()],
         media: Vec::new(),
         media_meta: HashMap::new(),
+        missing_media: HashSet::new(),
+        missing_job_outputs: HashSet::new(),
         total_media_count: 0,
         total_transcript_count: 0,
         subscriptions: Vec::new(),
+        hooks: Vec::new(),
+        recent_events: Vec::new(),
         tools: Vec::new(),
         thumbnails: Arc::new(HashMap::new()),
     };
@@ -312,9 +318,13 @@ fn snapshot_seq_drops_stale_events_and_prunes_stale_state() {
         jobs: Vec::new(),
         media: Vec::new(),
         media_meta: HashMap::new(),
+        missing_media: HashSet::new(),
+        missing_job_outputs: HashSet::new(),
         total_media_count: 0,
         total_transcript_count: 0,
         subscriptions: Vec::new(),
+        hooks: Vec::new(),
+        recent_events: Vec::new(),
         tools: Vec::new(),
         thumbnails: Arc::new(HashMap::new()),
     };
@@ -450,9 +460,13 @@ fn store_counts_dirty_flags_busy_state_and_notice_preserves_error() {
         jobs: Vec::new(),
         media: Vec::new(),
         media_meta: HashMap::new(),
+        missing_media: HashSet::new(),
+        missing_job_outputs: HashSet::new(),
         total_media_count: 500,
         total_transcript_count: 320,
         subscriptions: Vec::new(),
+        hooks: Vec::new(),
+        recent_events: Vec::new(),
         tools: Vec::new(),
         thumbnails: Arc::new(HashMap::new()),
     };
@@ -506,9 +520,13 @@ fn transcript_updated_at_ms_change_invalidates_cached_details() {
         jobs: Vec::new(),
         media: lib.media.clone(),
         media_meta: next_meta,
+        missing_media: HashSet::new(),
+        missing_job_outputs: HashSet::new(),
         total_media_count: lib.media.len(),
         total_transcript_count: 2,
         subscriptions: Vec::new(),
+        hooks: Vec::new(),
+        recent_events: Vec::new(),
         tools: Vec::new(),
         thumbnails: Arc::clone(&lib.thumbnails),
     };
@@ -620,4 +638,146 @@ fn targeted_jobs_and_subscriptions_events_update_caches_without_loaded() {
     assert_eq!(state.sidebar_counts().subscriptions_count, 1);
     assert!(state.hovered_subscription_id.is_none());
     assert!(!state.apply_backend_event(BackendEvent::SubscriptionsUpdated(subs), None));
+}
+
+#[test]
+fn file_status_changed_updates_missing_media_and_job_outputs() {
+    let mut state = scene_library_transcript();
+    let media_id = state.media[0].id;
+    let media_path = state.media[0].file_path.clone();
+    assert!(!state.is_media_missing(media_id));
+
+    assert!(state.apply_backend_event(
+        BackendEvent::FileStatusChanged {
+            path: media_path.clone(),
+            exists: false,
+        },
+        None,
+    ));
+    assert!(state.is_media_missing(media_id));
+    assert!(!state.apply_backend_event(
+        BackendEvent::FileStatusChanged {
+            path: media_path.clone(),
+            exists: false,
+        },
+        None,
+    ));
+    assert!(state.apply_backend_event(
+        BackendEvent::FileStatusChanged {
+            path: media_path,
+            exists: true,
+        },
+        None,
+    ));
+    assert!(!state.is_media_missing(media_id));
+
+    let mut queue = scene_queue_active();
+    let completed = queue
+        .jobs
+        .iter()
+        .find(|j| j.state == JobState::Completed)
+        .unwrap();
+    let job_id = completed.id;
+    let job_path = completed.output_path.clone().unwrap();
+    assert!(!queue.is_job_output_missing(job_id));
+
+    assert!(queue.apply_backend_event(
+        BackendEvent::FileStatusChanged {
+            path: job_path,
+            exists: false,
+        },
+        None,
+    ));
+    assert!(queue.is_job_output_missing(job_id));
+}
+
+#[test]
+fn local_transcriber_round_trips_and_loads_from_settings() {
+    assert_eq!(
+        LocalTranscriber::from_str_lossy("hex"),
+        LocalTranscriber::Hex
+    );
+    assert_eq!(
+        LocalTranscriber::from_str_lossy("WhisperKit"),
+        LocalTranscriber::WhisperKit
+    );
+    assert_eq!(
+        LocalTranscriber::from_str_lossy("whisperkit-cli"),
+        LocalTranscriber::WhisperKit
+    );
+    assert_eq!(
+        LocalTranscriber::from_str_lossy("off"),
+        LocalTranscriber::Off
+    );
+    assert_eq!(
+        LocalTranscriber::from_str_lossy("unknown"),
+        LocalTranscriber::Off
+    );
+
+    let mut state = scene_queue_active();
+    assert_eq!(state.selected_transcriber, LocalTranscriber::Off);
+    assert_eq!(state.transcriber_label(), "Captions only");
+
+    state.set_transcriber_by_label("Hex (local)");
+    assert_eq!(state.selected_transcriber, LocalTranscriber::Hex);
+    assert_eq!(state.selected_transcriber.as_str(), "hex");
+
+    state.set_transcriber_by_label("WhisperKit (local)");
+    assert_eq!(state.selected_transcriber, LocalTranscriber::WhisperKit);
+    assert_eq!(state.selected_transcriber.as_str(), "whisperkit");
+
+    state.transcriber_select_open = true;
+    state.close_selects();
+    assert!(!state.transcriber_select_open);
+
+    state.apply_backend_event(
+        BackendEvent::SettingsLoaded(PersistedSettings {
+            transcriber: Some(LocalTranscriber::Hex),
+            ..PersistedSettings::default()
+        }),
+        None,
+    );
+    assert_eq!(state.selected_transcriber, LocalTranscriber::Hex);
+}
+
+#[test]
+fn hook_validation_preserves_invalid_input_and_updates_sidebar_count() {
+    let mut state = scene_queue_active();
+    assert_eq!(Section::Events.label(), "Events");
+    assert_eq!(Section::Events.nav_key(), "nav-events");
+    state.set_section(Section::Events);
+    assert_eq!(state.section, Section::Events);
+    assert_eq!(state.sidebar_counts().enabled_hooks_count, 0);
+
+    state.hook_command_input = rune::TextEdit::new("echo ok; rm -rf /");
+    state.submit_add_hook();
+    assert!(state.error.is_some());
+    assert_eq!(state.hook_command_input.text, "echo ok; rm -rf /");
+    assert!(state.hooks.is_empty());
+
+    state.hook_command_input = rune::TextEdit::new("spool transcript {media_id} --from-audio");
+    state.submit_add_hook();
+    assert!(state.error.is_none());
+    assert!(state.hook_command_input.text.is_empty());
+    assert_eq!(state.hooks.len(), 1);
+    assert_eq!(state.sidebar_counts().enabled_hooks_count, 1);
+
+    let hook_id = state.hooks[0].id;
+    state.toggle_hook(hook_id);
+    assert!(!state.hooks[0].enabled);
+    assert_eq!(state.sidebar_counts().enabled_hooks_count, 0);
+
+    let updated = vec![HookRecord {
+        id: HookId::new(),
+        name: "enabled hook".to_owned(),
+        event_kind: EventKind::Trigger,
+        command: "notify-send hi".to_owned(),
+        enabled: true,
+        last_run_at_ms: None,
+        last_status: None,
+        last_error: None,
+        created_at_ms: 1_000,
+    }];
+    assert!(state.apply_backend_event(BackendEvent::HooksUpdated(updated), None));
+    assert_eq!(state.sidebar_counts().enabled_hooks_count, 1);
 }

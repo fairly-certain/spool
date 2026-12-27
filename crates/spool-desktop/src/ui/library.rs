@@ -100,6 +100,7 @@ pub(super) fn view(state: &AppState, p: Paint) -> El {
             let selected = state.selected_media_id == Some(item.id);
             let hovered = state.hovered_media_id == Some(item.id);
             let expanded = state.expanded_media_id == Some(item.id);
+            let missing = state.is_media_missing(item.id);
             let meta = state.media_meta.get(&item.id);
             let has_transcript = meta.is_some_and(|m| m.has_transcript);
             let clip_count = meta.map_or(0, |m| m.clip_count);
@@ -114,6 +115,7 @@ pub(super) fn view(state: &AppState, p: Paint) -> El {
                 selected,
                 hovered,
                 expanded,
+                missing,
                 has_transcript,
                 transcript_snippet,
                 clip_count,
@@ -139,7 +141,7 @@ pub(super) fn view(state: &AppState, p: Paint) -> El {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "media card builder receives item record, thumbnail, interaction flags, transcript summary, clip count, and theme"
+    reason = "media card builder receives item record, thumbnail, interaction flags, missing state, transcript summary, clip count, and theme"
 )]
 fn media_row(
     item: &MediaRecord,
@@ -147,6 +149,7 @@ fn media_row(
     selected: bool,
     hovered: bool,
     expanded: bool,
+    missing: bool,
     has_transcript: bool,
     transcript_snippet: Option<&str>,
     clip_count: usize,
@@ -197,6 +200,9 @@ fn media_row(
         );
 
     let mut badges = row().shrink_by(0.0).items_center().gap(METRICS.gap_xs);
+    if missing {
+        badges = badges.child(status_pill("missing", p.warning_colors(), p));
+    }
     if has_transcript {
         badges = badges.child(status_pill("transcript", p.info_colors(), p));
     }
@@ -217,7 +223,7 @@ fn media_row(
         .gap(METRICS.gap_xs)
         .child(badges);
     if show_actions {
-        right = right.child(media_action_buttons(item, expanded, p));
+        right = right.child(media_action_buttons(item, expanded, missing, p));
     }
 
     let main_row = row()
@@ -255,17 +261,29 @@ fn media_row(
         })
         .on_double_press(move |s: &mut AppState| {
             s.select_media(media_id);
-            s.open_media(media_id);
+            if s.is_media_missing(media_id) {
+                s.redownload_media(media_id);
+            } else {
+                s.open_media(media_id);
+            }
         })
         .on_secondary_press(move |s: &mut AppState, at, tx: &mut Tx| {
             let has_tr = s
                 .media_meta
                 .get(&media_id)
                 .is_some_and(|m| m.has_transcript);
+            let is_missing = s.is_media_missing(media_id);
             s.select_media(media_id);
-            let mut menu = PopupMenu::new()
-                .item(PopupItem::new("open", "Open"))
-                .item(PopupItem::new("reveal", REVEAL_LABEL))
+            let mut menu = if is_missing {
+                PopupMenu::new()
+                    .item(PopupItem::new("redownload", "Re-download"))
+                    .item(PopupItem::new("reveal", "Open Folder"))
+            } else {
+                PopupMenu::new()
+                    .item(PopupItem::new("open", "Open"))
+                    .item(PopupItem::new("reveal", REVEAL_LABEL))
+            };
+            menu = menu
                 .item(PopupItem::new("copy-path", "Copy Path"))
                 .item(PopupItem::new("inspector", "Open Transcript / Inspector"))
                 .item(PopupItem::new("fetch-transcript", "Fetch Transcript"));
@@ -281,6 +299,7 @@ fn media_row(
                 at,
                 move |st: &mut AppState, picked, tx: &mut Tx| match picked {
                     Some("open") => st.open_media(media_id),
+                    Some("redownload") => st.redownload_media(media_id),
                     Some("reveal") => st.reveal_media(media_id),
                     Some("copy-path") => st.copy_media_path(media_id, tx),
                     Some("inspector") => st.open_inspector_for_media(media_id),
@@ -308,7 +327,7 @@ fn media_row(
     card
 }
 
-fn media_action_buttons(item: &MediaRecord, expanded: bool, p: Paint) -> El {
+fn media_action_buttons(item: &MediaRecord, expanded: bool, missing: bool, p: Paint) -> El {
     let media_id = item.id;
     let chevron = if expanded {
         &icons::CHEVRON_UP
@@ -320,24 +339,34 @@ fn media_action_buttons(item: &MediaRecord, expanded: bool, p: Paint) -> El {
     } else {
         "Expand details"
     };
+    let primary_btn = if missing {
+        IconButton::new(&icons::REFRESH)
+            .variant(IconButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .help("Re-download")
+            .on_press(move |s: &mut AppState| s.redownload_media(media_id))
+            .build(p.k)
+            .key(format!("media-redownload-{media_id}"))
+    } else {
+        IconButton::new(&icons::PLAY)
+            .variant(IconButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .help("Open")
+            .on_press(move |s: &mut AppState| s.open_media(media_id))
+            .build(p.k)
+            .key(format!("media-open-{media_id}"))
+    };
+    let reveal_help = if missing { "Open Folder" } else { REVEAL_LABEL };
 
     row()
         .items_center()
         .gap(METRICS.gap_xs)
-        .child(
-            IconButton::new(&icons::PLAY)
-                .variant(IconButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .help("Open")
-                .on_press(move |s: &mut AppState| s.open_media(media_id))
-                .build(p.k)
-                .key(format!("media-open-{media_id}")),
-        )
+        .child(primary_btn)
         .child(
             IconButton::new(&icons::FOLDER)
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .help(REVEAL_LABEL)
+                .help(reveal_help)
                 .on_press(move |s: &mut AppState| s.reveal_media(media_id))
                 .build(p.k)
                 .key(format!("media-reveal-{media_id}")),

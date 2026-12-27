@@ -19,11 +19,8 @@ pub(super) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
         .open(state.quality_select_open)
         .on_toggle(|s: &mut AppState| {
             let next = !s.quality_select_open;
+            s.close_selects();
             s.quality_select_open = next;
-            if next {
-                s.format_select_open = false;
-                s.cookies_select_open = false;
-            }
         })
         .on_close(|s: &mut AppState| s.quality_select_open = false)
         .on_choose(|s: &mut AppState, picked: &str, _tx: &mut Tx| {
@@ -40,11 +37,8 @@ pub(super) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
         .open(state.format_select_open)
         .on_toggle(|s: &mut AppState| {
             let next = !s.format_select_open;
+            s.close_selects();
             s.format_select_open = next;
-            if next {
-                s.quality_select_open = false;
-                s.cookies_select_open = false;
-            }
         })
         .on_close(|s: &mut AppState| s.format_select_open = false)
         .on_choose(|s: &mut AppState, picked: &str, _tx: &mut Tx| {

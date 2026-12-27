@@ -65,6 +65,7 @@ pub(super) fn view(state: &AppState, p: Paint) -> El {
             | Section::LibraryAll
             | Section::LibraryTranscripts
             | Section::Subscriptions
+            | Section::Events
             | Section::Tools => {}
         }
     }
@@ -88,6 +89,7 @@ pub(super) fn view(state: &AppState, p: Paint) -> El {
             Section::LibraryAll
             | Section::LibraryTranscripts
             | Section::Subscriptions
+            | Section::Events
             | Section::Tools => (
                 "No jobs in this view",
                 "Paste a URL in the top bar and click Grab to start a download.",
@@ -112,10 +114,19 @@ pub(super) fn view(state: &AppState, p: Paint) -> El {
             let selected = state.selected_job_id == Some(job.id);
             let hovered = state.hovered_job_id == Some(job.id);
             let expanded = state.expanded_job_id == Some(job.id);
+            let missing_output =
+                job.state == JobState::Completed && state.is_job_output_missing(job.id);
             let progress = state.progress.get(&job.id);
             let thumb = state.thumbnail(job.thumbnail_path.as_deref());
             rows = rows.child(job_row(
-                job, progress, thumb, selected, hovered, expanded, p,
+                job,
+                progress,
+                thumb,
+                selected,
+                hovered,
+                expanded,
+                missing_output,
+                p,
             ));
         }
     }
@@ -130,6 +141,10 @@ pub(super) fn view(state: &AppState, p: Paint) -> El {
         .child(scroll_pane("queue-scroll-area", "queue-scroll", rows, p))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "queue card builder receives job record, progress, thumbnail, interaction flags, missing output flag, and theme"
+)]
 fn job_row(
     job: &JobRecord,
     progress: Option<&ProgressEvent>,
@@ -137,6 +152,7 @@ fn job_row(
     selected: bool,
     hovered: bool,
     expanded: bool,
+    missing_output: bool,
     p: Paint,
 ) -> El {
     let job_id = job.id;
@@ -277,6 +293,9 @@ fn job_row(
     let mut right = row().shrink_by(0.0).items_center().gap(METRICS.gap_xs);
     if show_actions {
         right = right.child(job_action_buttons(job, expanded, p));
+    }
+    if missing_output {
+        right = right.child(status_pill("missing", p.warning_colors(), p));
     }
     right = right.child(status_pill(job.state.as_str(), state_colors, p));
 

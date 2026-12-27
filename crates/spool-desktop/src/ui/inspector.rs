@@ -6,10 +6,11 @@ use rune_kit::{
 };
 use spool_protocol::{ClipRecord, JobRecord, JobState, MediaRecord, TranscriptRecord};
 
-use crate::state::{AppState, Section, is_active_job};
+use crate::state::{AppState, LocalTranscriber, Section, is_active_job};
 use crate::theme::{METRICS, Paint};
 use crate::ui::{
     format_bytes, format_duration, format_speed, format_timestamp_ms, icons, pill, scroll_pane,
+    status_pill,
 };
 
 const TRANSCRIPT_INITIAL_SEGMENTS: usize = 80;
@@ -39,7 +40,7 @@ pub(super) fn view(state: &AppState, p: Paint) -> El {
                 media_inspector(state, media, has_transcript, transcript, clips, p)
             },
         ),
-        Section::Subscriptions | Section::Tools => el(),
+        Section::Subscriptions | Section::Events | Section::Tools => el(),
     };
 
     let content = col().w_full().padding(METRICS.pad_outer).child(body);
@@ -212,6 +213,43 @@ fn media_inspector(
     clips: &[ClipRecord],
     p: Paint,
 ) -> El {
+    let media_id = media.id;
+    let missing = state.is_media_missing(media_id);
+    let can_transcribe = state.selected_transcriber != LocalTranscriber::Off && !missing;
+
+    let mut meta_row = row()
+        .w_full()
+        .items_center()
+        .gap(METRICS.gap_sm)
+        .child(
+            text(media.uploader.as_deref().unwrap_or("Unknown"))
+                .font(p.k.ty.small)
+                .color(p.muted()),
+        )
+        .child(
+            text(format_bytes(media.size_bytes))
+                .font(p.k.ty.small)
+                .color(p.muted()),
+        );
+    if missing {
+        meta_row = meta_row.child(status_pill("Missing on disk", p.warning_colors(), p));
+    }
+
+    let primary_action = if missing {
+        Button::new("Re-download")
+            .variant(ButtonVariant::Neutral)
+            .on_press(move |s: &mut AppState| s.redownload_media(media_id))
+            .build(p.k)
+            .key("inspector-redownload-media")
+    } else {
+        Button::new("Open")
+            .variant(ButtonVariant::Neutral)
+            .on_press(AppState::open_selected_media)
+            .build(p.k)
+            .key("inspector-open-media")
+    };
+    let reveal_label = if missing { "Open Folder" } else { REVEAL_LABEL };
+
     let mut content = col()
         .w_full()
         .gap(METRICS.gap_sm)
@@ -222,22 +260,7 @@ fn media_inspector(
                 .wrap()
                 .w_full(),
         )
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(METRICS.gap_sm)
-                .child(
-                    text(media.uploader.as_deref().unwrap_or("Unknown"))
-                        .font(p.k.ty.small)
-                        .color(p.muted()),
-                )
-                .child(
-                    text(format_bytes(media.size_bytes))
-                        .font(p.k.ty.small)
-                        .color(p.muted()),
-                ),
-        )
+        .child(meta_row)
         .child(Divider::horizontal().build(p.k))
         .child(kv_row("Saved to", &media.file_path, true, p))
         .child(
@@ -245,15 +268,9 @@ fn media_inspector(
                 .w_full()
                 .flex_wrap()
                 .gap(METRICS.gap_sm)
+                .child(primary_action)
                 .child(
-                    Button::new("Open")
-                        .variant(ButtonVariant::Neutral)
-                        .on_press(AppState::open_selected_media)
-                        .build(p.k)
-                        .key("inspector-open-media"),
-                )
-                .child(
-                    Button::new(REVEAL_LABEL)
+                    Button::new(reveal_label)
                         .variant(ButtonVariant::Neutral)
                         .on_press(AppState::reveal_selected_media)
                         .build(p.k)
@@ -372,11 +389,11 @@ fn media_inspector(
             .grow(1.0),
     );
     if has_transcript || transcript.is_some() {
-        let media_id = media.id;
         tr_header = tr_header
             .child(
                 Button::new("Copy")
                     .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
                     .on_press(move |s: &mut AppState, tx: &mut Tx| {
                         s.copy_transcript(media_id, tx);
                     })
@@ -392,6 +409,16 @@ fn media_inspector(
                     .build(p.k)
                     .key("inspector-refresh-transcript"),
             );
+    }
+    if can_transcribe && (has_transcript || transcript.is_some()) {
+        tr_header = tr_header.child(
+            Button::new("Transcribe")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(AppState::transcribe_selected_audio)
+                .build(p.k)
+                .key("inspector-transcribe-header"),
+        );
     }
 
     let mut tr_box = col().w_full().gap(METRICS.gap_xs).child(tr_header);
@@ -442,19 +469,29 @@ fn media_inspector(
                 .color(p.muted()),
         );
     } else {
+        let mut actions = row().w_full().flex_wrap().gap(METRICS.gap_sm).child(
+            Button::new("Fetch Transcript")
+                .variant(ButtonVariant::Neutral)
+                .on_press(AppState::fetch_selected_transcript)
+                .build(p.k)
+                .key("inspector-fetch-transcript"),
+        );
+        if can_transcribe {
+            actions = actions.child(
+                Button::new("Transcribe")
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(AppState::transcribe_selected_audio)
+                    .build(p.k)
+                    .key("inspector-transcribe-audio"),
+            );
+        }
         tr_box = tr_box
             .child(
                 text("No transcript cached for this item.")
                     .font(p.k.ty.small)
                     .color(p.muted()),
             )
-            .child(
-                Button::new("Fetch Transcript")
-                    .variant(ButtonVariant::Neutral)
-                    .on_press(AppState::fetch_selected_transcript)
-                    .build(p.k)
-                    .key("inspector-fetch-transcript"),
-            );
+            .child(actions);
     }
 
     content.child(tr_box)

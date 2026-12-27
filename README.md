@@ -46,8 +46,8 @@ Spool owns the download queue, SQLite WAL + FTS5 library, cleaned transcripts, t
 
 - **Concurrent download queue**: 3-worker download pool with live byte, speed, and ETA progress, pause/resume, and queue clear/remove controls.
 - **Format & quality controls**: pick quality ceilings (`Best`, `4K`, `1080p`, `720p`, `480p`, `Audio`) and target containers or audio formats (`Auto`, `MP4`, `MKV`, `WebM`, `MP3`, `M4A`, `WAV`, `FLAC`).
-- **Library, transcripts, and clips**: GPU-resized video thumbnails, off-thread SQLite FTS5 search across titles and transcripts, in-app transcript copy/refresh, and direct clip creation.
-- **Subscriptions & sessions**: Subscriptions tab with 4-worker parallel polling, plus optional Browser Session Cookies for Chrome, Brave, Firefox, Safari, and Edge (no credentials are stored in Spool).
+- **Library, transcripts, and clips**: GPU-resized video thumbnails, off-thread SQLite FTS5 search across titles and transcripts, in-app transcript copy/refresh and local audio transcription (`Hex` / `WhisperKit`), zero-watcher missing-file detection with graceful folder reveal and one-click re-download, and direct clip creation.
+- **Subscriptions, Events & sessions**: Subscriptions tab with 4-worker parallel polling, an **Events** tab to configure shell-free event hooks, emit triggers, and inspect recent events, plus optional Browser Session Cookies for Chrome, Brave, Firefox, Safari, and Edge (no credentials are stored in Spool).
 - **Light and dark themes**: built with `rune-kit` and `rune-theme-opencode`, receiving live CLI updates over a local `0600` Unix socket (`spool.sock`).
 
 ### Media & transcript engine (`spool-engine`)
@@ -63,6 +63,8 @@ Spool writes a durable, monotonic event log (`events` table with a persistent 53
 ```sh
 spool wait --after-seq 0 --kind media_added,transcript_missing --timeout-sec 45 --json
 spool events --follow --kind media_added --forever     # live NDJSON event stream
+spool hooks add --on media_added --cmd "spool transcript {media_id} --from-audio --transcriber hex"
+spool hooks list && spool hooks test <hook-id>
 spool audio <media-id-or-path> --mono-16k              # 16 kHz mono WAV for STT models
 spool transcript <media-id> --from-audio --transcriber hex
 spool transcript <media-id> --ingest notes.vtt --source whisper
@@ -87,7 +89,7 @@ spool events --limit 20 --json
 spool wait --kind transcript_missing --timeout-sec 45 --json
 ```
 
-`spool mcp serve` runs a newline-delimited JSON-RPC 2.0 stdio MCP server (with bounded non-blocking worker threads for `spool_wait` so `ping` and read calls stay responsive) exposing 14 tools: `spool_probe`, `spool_grab`, `spool_transcript`, `spool_transcript_ingest`, `spool_audio`, `spool_clip`, `spool_frames`, `spool_queue`, `spool_library`, `spool_subs`, `spool_events`, `spool_wait`, `spool_trigger`, and `spool_doctor`.
+`spool mcp serve` runs a newline-delimited JSON-RPC 2.0 stdio MCP server (with bounded non-blocking worker threads for `spool_wait` so `ping` and read calls stay responsive) exposing 15 tools: `spool_probe`, `spool_grab`, `spool_transcript`, `spool_transcript_ingest`, `spool_audio`, `spool_clip`, `spool_frames`, `spool_queue`, `spool_library`, `spool_subs`, `spool_events`, `spool_wait`, `spool_trigger`, `spool_hooks`, and `spool_doctor`.
 
 Register it in any MCP-compatible client:
 

@@ -115,7 +115,7 @@ snap:
 
 snap-all:
 	mkdir -p /tmp/spool-snaps
-	for scene in queue-active library-transcript doctor-degraded; do \
+	for scene in queue-active library-transcript doctor-degraded events-hooks; do \
 		for theme in dark light; do \
 			$(CARGO) run -p spool-desktop -- --snap "/tmp/spool-snaps/spool-$$scene-$$theme.png" --scene "$$scene" --theme "$$theme" || exit 1; \
 		done; \

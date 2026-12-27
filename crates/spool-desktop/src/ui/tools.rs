@@ -9,6 +9,7 @@ use crate::theme::{METRICS, Paint};
 use crate::ui::{icons, scroll_pane, status_pill};
 
 const COOKIES_LABELS: &[&str] = &["No cookies", "Brave", "Chrome", "Firefox", "Safari", "Edge"];
+const TRANSCRIBER_LABELS: &[&str] = &["Captions only", "Hex (local)", "WhisperKit (local)"];
 
 pub(super) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
     let header = row()
@@ -73,7 +74,9 @@ pub(super) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
         }
     }
 
-    rows = rows.child(cookies_card(state, p, layer));
+    rows = rows
+        .child(cookies_card(state, p, layer))
+        .child(transcriber_card(state, p, layer));
 
     col()
         .key("tools-pane")
@@ -178,11 +181,8 @@ fn cookies_card(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
         .open(state.cookies_select_open)
         .on_toggle(|s: &mut AppState| {
             let next = !s.cookies_select_open;
+            s.close_selects();
             s.cookies_select_open = next;
-            if next {
-                s.quality_select_open = false;
-                s.format_select_open = false;
-            }
         })
         .on_close(|s: &mut AppState| s.cookies_select_open = false)
         .on_choose(|s: &mut AppState, picked: &str, _tx: &mut Tx| {
@@ -220,4 +220,55 @@ fn cookies_card(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
                 ),
         )
         .child(cookies_select)
+}
+
+fn transcriber_card(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
+    let transcriber_select = Select::new("tools-transcriber-select", TRANSCRIBER_LABELS)
+        .appearance(SelectAppearance::Field)
+        .placement(Placement::BottomEnd)
+        .width(METRICS.transcriber_select_w)
+        .label("Local audio transcriber")
+        .current(Some(state.transcriber_label()))
+        .open(state.transcriber_select_open)
+        .on_toggle(|s: &mut AppState| {
+            let next = !s.transcriber_select_open;
+            s.close_selects();
+            s.transcriber_select_open = next;
+        })
+        .on_close(|s: &mut AppState| s.transcriber_select_open = false)
+        .on_choose(|s: &mut AppState, picked: &str, _tx: &mut Tx| {
+            s.set_transcriber_by_label(picked);
+        })
+        .build(p.k, layer);
+
+    row()
+        .key("tools-transcriber-card")
+        .w_full()
+        .padding(METRICS.pad_card)
+        .gap(METRICS.gap_md)
+        .items_center()
+        .radius(p.k.radius.md)
+        .fill(p.bg_subtle())
+        .border(METRICS.border_w, p.border())
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(METRICS.gap_xs)
+                .child(
+                    text("Local Audio Transcriber")
+                        .font(p.card_title())
+                        .color(p.text()),
+                )
+                .child(
+                    text(
+                        "Transcribe local audio when captions are unavailable or when triggered manually.",
+                    )
+                    .font(p.k.ty.small)
+                    .color(p.muted())
+                    .wrap()
+                    .w_full(),
+                ),
+        )
+        .child(transcriber_select)
 }

@@ -15,6 +15,7 @@ fn section_icon(section: Section) -> &'static Icon {
         Section::LibraryAll => &icons::LIBRARY,
         Section::LibraryTranscripts => &icons::TRANSCRIPT,
         Section::Subscriptions => &icons::RSS,
+        Section::Events => &icons::BOLT,
         Section::Tools => &icons::TOOLS,
     }
 }
@@ -75,6 +76,13 @@ pub(super) fn view(state: &AppState, dark: bool, p: Paint) -> El {
             p,
         ))
         .child(group_label("System", p))
+        .child(nav_row(
+            Section::Events,
+            state.section == Section::Events,
+            (counts.enabled_hooks_count > 0)
+                .then(|| count_pill(&counts.enabled_hooks_count.to_string(), None, p)),
+            p,
+        ))
         .child(tools_nav_row(
             state.section == Section::Tools,
             tools_healthy,

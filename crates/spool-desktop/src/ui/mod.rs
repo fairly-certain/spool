@@ -1,5 +1,6 @@
 //! Desktop UI shell and shared visual helpers for `spool-desktop`.
 
+mod events;
 mod icons;
 mod inspector;
 mod library;
@@ -40,11 +41,14 @@ pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         }
         Section::LibraryAll | Section::LibraryTranscripts => library::view(state, p),
         Section::Subscriptions => subscriptions::view(state, p),
+        Section::Events => events::view(state, p, &mut layer),
         Section::Tools => tools::view(state, p, &mut layer),
     };
 
-    let body = if matches!(state.section, Section::Tools | Section::Subscriptions)
-        || !state.inspector_open
+    let body = if matches!(
+        state.section,
+        Section::Tools | Section::Subscriptions | Section::Events
+    ) || !state.inspector_open
     {
         row()
             .w_full()
@@ -97,7 +101,12 @@ pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
 
 fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == Key::Escape {
-        if state.quality_select_open || state.format_select_open || state.cookies_select_open {
+        if state.quality_select_open
+            || state.format_select_open
+            || state.cookies_select_open
+            || state.transcriber_select_open
+            || state.hook_event_select_open
+        {
             state.close_selects();
             return true;
         }
@@ -148,7 +157,7 @@ fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> b
     }
     if ev.is_command('6') {
         tx.blur();
-        state.set_section(Section::Subscriptions);
+        state.set_section(Section::Events);
         return true;
     }
     if ev.is_command('7') {
@@ -180,6 +189,8 @@ fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> b
         && !state.quality_select_open
         && !state.format_select_open
         && !state.cookies_select_open
+        && !state.transcriber_select_open
+        && !state.hook_event_select_open
     {
         if ev.key == Key::Down {
             state.move_selection(true);

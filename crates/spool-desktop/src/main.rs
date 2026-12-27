@@ -51,6 +51,9 @@ fn main() {
         ("doctor-degraded", |s| {
             *s = fixtures::scene_doctor_degraded();
         }),
+        ("events-hooks", |s| {
+            *s = fixtures::scene_events_hooks();
+        }),
     ];
 
     if rune::is_headless() {

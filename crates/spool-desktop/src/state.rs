@@ -2,21 +2,83 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rune::{ColorScheme, Image, TextEdit};
 use spool_core::{parse_timestamp_seconds, validate_clip_range, validate_media_url};
+use spool_engine::validate_hook_command;
 use spool_protocol::{
-    BrowserCookies, ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord, MediaSummaryMeta,
-    OutputFormat, Preset, ProgressEvent, SubscriptionId, SubscriptionRecord, ToolStatus,
-    TranscriptRecord, VideoQuality,
+    BrowserCookies, ClipRecord, EventKind, HookId, HookRecord, JobId, JobRecord, JobState, MediaId,
+    MediaRecord, MediaSummaryMeta, OutputFormat, Preset, ProgressEvent, SpoolEvent, SubscriptionId,
+    SubscriptionRecord, ToolStatus, TranscriptRecord, VideoQuality,
 };
 
 use crate::backend::{
     BackendCommand, BackendEvent, BackendHandle, SETTING_APPEARANCE, SETTING_COOKIES,
-    SETTING_FORMAT, SETTING_QUALITY,
+    SETTING_FORMAT, SETTING_QUALITY, SETTING_TRANSCRIBER,
 };
 
 pub(crate) const TRANSCRIPT_SNIPPET_CHARS: usize = 240;
+const FILE_CHECK_DEBOUNCE: Duration = Duration::from_secs(10);
+
+/// Local audio transcription fallback engine configured in Tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum LocalTranscriber {
+    #[default]
+    Off,
+    Hex,
+    WhisperKit,
+}
+
+impl LocalTranscriber {
+    pub(crate) const ALL: [Self; 3] = [Self::Off, Self::Hex, Self::WhisperKit];
+
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Hex => "hex",
+            Self::WhisperKit => "whisperkit",
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Captions only",
+            Self::Hex => "Hex (local)",
+            Self::WhisperKit => "WhisperKit (local)",
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn spec(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Hex => Some("hex"),
+            Self::WhisperKit => Some("whisperkit"),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "hex" => Self::Hex,
+            "whisperkit" | "whisperkit-cli" => Self::WhisperKit,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// Event kinds offered in the reactive hook creation dropdown.
+pub(crate) const HOOK_EVENT_OPTIONS: [(EventKind, &str); 6] = [
+    (EventKind::MediaAdded, "media_added"),
+    (EventKind::TranscriptMissing, "transcript_missing"),
+    (EventKind::TranscriptSaved, "transcript_saved"),
+    (EventKind::ClipCreated, "clip_created"),
+    (EventKind::SubFound, "sub_found"),
+    (EventKind::Trigger, "trigger"),
+];
 
 /// Top-level sidebar navigation section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,6 +89,7 @@ pub(crate) enum Section {
     LibraryAll,
     LibraryTranscripts,
     Subscriptions,
+    Events,
     Tools,
 }
 
@@ -40,6 +103,7 @@ impl Section {
             Self::LibraryAll => "All Media",
             Self::LibraryTranscripts => "Transcripts",
             Self::Subscriptions => "Subscriptions",
+            Self::Events => "Events",
             Self::Tools => "Tools",
         }
     }
@@ -53,6 +117,7 @@ impl Section {
             Self::LibraryAll => "Media Library",
             Self::LibraryTranscripts => "Transcripts",
             Self::Subscriptions => "Subscriptions",
+            Self::Events => "Events & Automations",
             Self::Tools => "Tool Health",
         }
     }
@@ -66,6 +131,7 @@ impl Section {
             Self::LibraryAll => "nav-all-media",
             Self::LibraryTranscripts => "nav-transcripts",
             Self::Subscriptions => "nav-subscriptions",
+            Self::Events => "nav-events",
             Self::Tools => "nav-tools",
         }
     }
@@ -139,6 +205,7 @@ pub(crate) struct SidebarCounts {
     pub(crate) media_count: usize,
     pub(crate) transcript_count: usize,
     pub(crate) subscriptions_count: usize,
+    pub(crate) enabled_hooks_count: usize,
 }
 
 /// Full desktop UI state.
@@ -151,19 +218,31 @@ pub(crate) struct AppState {
     pub(crate) selected_quality: VideoQuality,
     pub(crate) selected_format: OutputFormat,
     pub(crate) selected_cookies: BrowserCookies,
+    pub(crate) selected_transcriber: LocalTranscriber,
     pub(crate) quality_select_open: bool,
     pub(crate) format_select_open: bool,
     pub(crate) cookies_select_open: bool,
+    pub(crate) transcriber_select_open: bool,
+    pub(crate) hook_event_select_open: bool,
     pub(crate) inspector_open: bool,
     pub(crate) search_query: TextEdit,
     pub(crate) clip_from_input: TextEdit,
     pub(crate) clip_to_input: TextEdit,
+    pub(crate) hook_event_kind: EventKind,
+    pub(crate) hook_command_input: TextEdit,
+    pub(crate) trigger_source_input: TextEdit,
+    pub(crate) trigger_detail_input: TextEdit,
     pub(crate) jobs: Vec<JobRecord>,
     pub(crate) media: Vec<MediaRecord>,
     pub(crate) media_meta: HashMap<MediaId, MediaSummaryMeta>,
     pub(crate) media_details: HashMap<MediaId, MediaDetails>,
+    pub(crate) missing_media: HashSet<MediaId>,
+    pub(crate) missing_job_outputs: HashSet<JobId>,
+    last_file_check: Option<Instant>,
     pending_media_details: HashSet<MediaId>,
     pub(crate) subscriptions: Vec<SubscriptionRecord>,
+    pub(crate) hooks: Vec<HookRecord>,
+    pub(crate) recent_events: Vec<SpoolEvent>,
     pub(crate) tools: Vec<ToolStatus>,
     pub(crate) progress: HashMap<JobId, ProgressEvent>,
     pub(crate) thumbnails: Arc<HashMap<String, Image>>,
@@ -206,19 +285,31 @@ impl Default for AppState {
             selected_quality: VideoQuality::Best,
             selected_format: OutputFormat::Mp4,
             selected_cookies: BrowserCookies::None,
+            selected_transcriber: LocalTranscriber::Off,
             quality_select_open: false,
             format_select_open: false,
             cookies_select_open: false,
+            transcriber_select_open: false,
+            hook_event_select_open: false,
             inspector_open: false,
             search_query: TextEdit::default(),
             clip_from_input: TextEdit::default(),
             clip_to_input: TextEdit::default(),
+            hook_event_kind: EventKind::MediaAdded,
+            hook_command_input: TextEdit::default(),
+            trigger_source_input: TextEdit::new("ui"),
+            trigger_detail_input: TextEdit::default(),
             jobs: Vec::new(),
             media: Vec::new(),
             media_meta: HashMap::new(),
             media_details: HashMap::new(),
+            missing_media: HashSet::new(),
+            missing_job_outputs: HashSet::new(),
+            last_file_check: None,
             pending_media_details: HashSet::new(),
             subscriptions: Vec::new(),
+            hooks: Vec::new(),
+            recent_events: Vec::new(),
             tools: Vec::new(),
             progress: HashMap::new(),
             thumbnails: Arc::new(HashMap::new()),
@@ -296,6 +387,9 @@ impl AppState {
                 if let Some(appearance) = settings.appearance {
                     self.appearance = appearance;
                 }
+                if let Some(transcriber) = settings.transcriber {
+                    self.selected_transcriber = transcriber;
+                }
                 self.sync_preset();
                 true
             }
@@ -317,9 +411,16 @@ impl AppState {
                 self.jobs = snapshot.jobs;
                 self.media = snapshot.media;
                 self.media_meta = snapshot.media_meta;
+                self.missing_media = snapshot.missing_media;
+                self.missing_job_outputs = snapshot.missing_job_outputs;
+                if self.backend.is_some() {
+                    self.last_file_check = Some(crate::backend::now_instant());
+                }
                 self.store_counts =
                     Some((snapshot.total_media_count, snapshot.total_transcript_count));
                 self.subscriptions = snapshot.subscriptions;
+                self.hooks = snapshot.hooks;
+                self.recent_events = snapshot.recent_events;
                 self.thumbnails = snapshot.thumbnails;
                 if !snapshot.tools.is_empty() {
                     self.tools = snapshot.tools;
@@ -460,6 +561,53 @@ impl AppState {
                     self.ensure_selection();
                 }
                 true
+            }
+            BackendEvent::HooksUpdated(hooks) => {
+                if self.hooks == hooks {
+                    return false;
+                }
+                self.hooks = hooks;
+                self.rebuild_sidebar_counts();
+                true
+            }
+            BackendEvent::EventsUpdated(events) => {
+                if self.recent_events == events {
+                    return false;
+                }
+                self.recent_events = events;
+                true
+            }
+            BackendEvent::FileStatusChanged { path, exists } => {
+                let mut changed = false;
+                for item in &self.media {
+                    if item.file_path == path {
+                        if exists {
+                            changed |= self.missing_media.remove(&item.id);
+                        } else {
+                            changed |= self.missing_media.insert(item.id);
+                        }
+                    }
+                }
+                for job in &self.jobs {
+                    if job.output_path.as_deref() == Some(path.as_str()) {
+                        if exists {
+                            changed |= self.missing_job_outputs.remove(&job.id);
+                        } else {
+                            changed |= self.missing_job_outputs.insert(job.id);
+                        }
+                    }
+                }
+                changed
+            }
+            BackendEvent::FileExistenceChecked {
+                missing_media,
+                missing_job_outputs,
+            } => {
+                let changed = self.missing_media != missing_media
+                    || self.missing_job_outputs != missing_job_outputs;
+                self.missing_media = missing_media;
+                self.missing_job_outputs = missing_job_outputs;
+                changed
             }
             BackendEvent::MediaDetailsLoaded {
                 media_id,
@@ -645,6 +793,23 @@ impl AppState {
             self.snapshot_now_ms = Some(crate::backend::now_ms());
             self.last_sub_clock_s = None;
         }
+        if section == Section::Events && self.backend.is_some() {
+            self.snapshot_now_ms = Some(crate::backend::now_ms());
+        }
+        if matches!(
+            section,
+            Section::LibraryAll | Section::LibraryTranscripts | Section::QueueCompleted
+        ) && let Some(backend) = &self.backend
+        {
+            let now = crate::backend::now_instant();
+            let should_check = self
+                .last_file_check
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= FILE_CHECK_DEBOUNCE);
+            if should_check {
+                self.last_file_check = Some(now);
+                backend.send(BackendCommand::CheckFilesExist);
+            }
+        }
         self.close_selects();
         self.rebuild_job_filter();
         self.rebuild_sidebar_counts();
@@ -656,6 +821,51 @@ impl AppState {
         self.quality_select_open = false;
         self.format_select_open = false;
         self.cookies_select_open = false;
+        self.transcriber_select_open = false;
+        self.hook_event_select_open = false;
+    }
+
+    /// Returns `true` when the saved media file is known to be missing on disk.
+    #[must_use]
+    pub(crate) fn is_media_missing(&self, id: MediaId) -> bool {
+        self.missing_media.contains(&id)
+    }
+
+    /// Returns `true` when the completed job's output file is known to be missing on disk.
+    #[must_use]
+    pub(crate) fn is_job_output_missing(&self, id: JobId) -> bool {
+        self.missing_job_outputs.contains(&id)
+    }
+
+    /// Re-queues a download for a media item whose local file was moved or deleted.
+    pub(crate) fn redownload_media(&mut self, id: MediaId) {
+        let Some(url) = self
+            .media
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.url.clone())
+        else {
+            return;
+        };
+        if let Err(err) = validate_media_url(&url) {
+            self.error = Some(format!("Invalid URL: {err}"));
+            self.notice = None;
+            return;
+        }
+        self.error = None;
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::Grab {
+                url,
+                preset: self.selected_preset,
+                quality: self.selected_quality,
+                output_format: self.selected_format,
+                cookies: self.selected_cookies,
+            });
+            self.set_section(Section::QueueActive);
+            self.notice = Some("Re-downloading missing media item...".to_owned());
+        } else {
+            self.notice = Some("Preview mode: re-download not dispatched.".to_owned());
+        }
     }
 
     /// Toggles the right inspector pane visibility.
@@ -870,6 +1080,161 @@ impl AppState {
             .map_or("No cookies", |(_, label)| *label)
     }
 
+    /// Sets the selected local audio transcriber and persists it.
+    pub(crate) fn set_transcriber(&mut self, transcriber: LocalTranscriber) {
+        self.selected_transcriber = transcriber;
+        self.save_setting(SETTING_TRANSCRIBER, transcriber.as_str());
+    }
+
+    /// Sets the selected local audio transcriber from a dropdown display label.
+    pub(crate) fn set_transcriber_by_label(&mut self, label: &str) {
+        if let Some(choice) = LocalTranscriber::ALL
+            .into_iter()
+            .find(|t| t.label() == label)
+        {
+            self.set_transcriber(choice);
+        }
+    }
+
+    /// Returns the active display label for the local audio transcriber dropdown.
+    #[must_use]
+    pub(crate) const fn transcriber_label(&self) -> &'static str {
+        self.selected_transcriber.label()
+    }
+
+    /// Returns the active display label for the hook event kind dropdown.
+    #[must_use]
+    pub(crate) const fn hook_event_label(&self) -> &'static str {
+        self.hook_event_kind.as_str()
+    }
+
+    /// Sets the event kind for the new hook inline form from its dropdown label.
+    pub(crate) fn set_hook_event_by_label(&mut self, label: &str) {
+        if let Some((kind, _)) = HOOK_EVENT_OPTIONS.iter().find(|(_, l)| *l == label) {
+            self.hook_event_kind = *kind;
+        }
+    }
+
+    /// Validates and submits a new reactive hook command from `hook_command_input`.
+    pub(crate) fn submit_add_hook(&mut self) {
+        let trimmed = self.hook_command_input.text.trim().to_owned();
+        if let Err(err) = validate_hook_command(&trimmed) {
+            self.error = Some(format!("Invalid hook command: {err}"));
+            self.notice = None;
+            return;
+        }
+        self.error = None;
+        let name = format!("{} hook", self.hook_event_kind.as_str());
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::AddHook {
+                name,
+                event_kind: self.hook_event_kind,
+                command: trimmed,
+            });
+            self.hook_command_input = TextEdit::default();
+            self.notice = Some("Adding hook...".to_owned());
+        } else {
+            let hook = HookRecord {
+                id: HookId::new(),
+                name,
+                event_kind: self.hook_event_kind,
+                command: trimmed,
+                enabled: true,
+                last_run_at_ms: None,
+                last_status: None,
+                last_error: None,
+                created_at_ms: 0,
+            };
+            self.hooks.push(hook);
+            self.hook_command_input = TextEdit::default();
+            self.rebuild_sidebar_counts();
+            self.notice = Some("Preview mode: hook added locally.".to_owned());
+        }
+    }
+
+    /// Toggles a reactive hook enabled/disabled.
+    pub(crate) fn toggle_hook(&mut self, hook_id: HookId) {
+        let Some(next) = self
+            .hooks
+            .iter()
+            .find(|h| h.id == hook_id)
+            .map(|h| !h.enabled)
+        else {
+            return;
+        };
+        if let Some(hook) = self.hooks.iter_mut().find(|h| h.id == hook_id) {
+            hook.enabled = next;
+        }
+        self.rebuild_sidebar_counts();
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::ToggleHook {
+                hook_id,
+                enabled: next,
+            });
+        }
+    }
+
+    /// Deletes a reactive hook.
+    pub(crate) fn delete_hook(&mut self, hook_id: HookId) {
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::DeleteHook(hook_id));
+        } else {
+            self.hooks.retain(|h| h.id != hook_id);
+            self.rebuild_sidebar_counts();
+            self.notice = Some("Preview mode: removed hook.".to_owned());
+        }
+    }
+
+    /// Runs a single test execution for a reactive hook.
+    pub(crate) fn test_hook(&mut self, hook_id: HookId) {
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::TestHook(hook_id));
+            self.notice = Some("Running hook test...".to_owned());
+        } else {
+            self.notice = Some("Preview mode: hook test not dispatched.".to_owned());
+        }
+    }
+
+    /// Emits a manual `trigger` event into the durable log and reactive dispatchers.
+    pub(crate) fn submit_emit_trigger(&mut self) {
+        let source = {
+            let trimmed = self.trigger_source_input.text.trim();
+            if trimmed.is_empty() {
+                "ui".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        let detail = self.trigger_detail_input.text.trim().to_owned();
+        self.error = None;
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::EmitTrigger { source, detail });
+            self.trigger_detail_input = TextEdit::default();
+            self.notice = Some("Trigger event emitted.".to_owned());
+        } else {
+            self.notice = Some("Preview mode: trigger not dispatched.".to_owned());
+        }
+    }
+
+    /// Prunes expired/excess rows from the durable event log.
+    pub(crate) fn prune_events(&mut self) {
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::PruneEvents);
+        } else {
+            self.notice = Some("Preview mode: events not pruned.".to_owned());
+        }
+    }
+
+    /// Clears all rows from the durable event log.
+    pub(crate) fn clear_events(&mut self) {
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::ClearEvents);
+        } else {
+            self.recent_events.clear();
+            self.notice = Some("Preview mode: cleared events.".to_owned());
+        }
+    }
+
     fn sync_preset(&mut self) {
         self.selected_preset = if self.selected_format.is_audio()
             || self.selected_quality == VideoQuality::AudioOnly
@@ -1004,6 +1369,7 @@ impl AppState {
             | Section::LibraryAll
             | Section::LibraryTranscripts
             | Section::Subscriptions
+            | Section::Events
             | Section::Tools => return,
         };
         if let Some(backend) = &self.backend {
@@ -1053,10 +1419,39 @@ impl AppState {
                 media_id,
                 language: "en".to_owned(),
                 cookies: self.selected_cookies,
+                from_audio: false,
             });
             self.notice = Some("Fetching transcript...".to_owned());
         } else {
             self.notice = Some("Preview mode: transcript fetch not dispatched.".to_owned());
+        }
+    }
+
+    /// Requests local audio transcription for the specified media item using the configured engine.
+    pub(crate) fn transcribe_audio_for(&mut self, media_id: MediaId) {
+        if self.selected_transcriber == LocalTranscriber::Off {
+            self.error = Some("Enable a local transcriber in Tools first.".to_owned());
+            self.notice = None;
+            return;
+        }
+        self.error = None;
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::FetchTranscript {
+                media_id,
+                language: "en".to_owned(),
+                cookies: self.selected_cookies,
+                from_audio: true,
+            });
+            self.notice = Some("Transcribing local audio...".to_owned());
+        } else {
+            self.notice = Some("Preview mode: local transcription not dispatched.".to_owned());
+        }
+    }
+
+    /// Requests local audio transcription for the currently selected media item.
+    pub(crate) fn transcribe_selected_audio(&mut self) {
+        if let Some(media_id) = self.selected_media_id {
+            self.transcribe_audio_for(media_id);
         }
     }
 
@@ -1358,6 +1753,7 @@ impl AppState {
                 Section::LibraryAll
                 | Section::LibraryTranscripts
                 | Section::Subscriptions
+                | Section::Events
                 | Section::Tools => true,
             };
             if include {
@@ -1380,6 +1776,7 @@ impl AppState {
             media_count,
             transcript_count,
             subscriptions_count: self.subscriptions.len(),
+            enabled_hooks_count: self.hooks.iter().filter(|h| h.enabled).count(),
             ..SidebarCounts::default()
         };
         for job in &self.jobs {
@@ -1607,7 +2004,7 @@ impl AppState {
                 };
                 self.selected_subscription_id = Some(ids[next_idx]);
             }
-            Section::Tools => {}
+            Section::Events | Section::Tools => {}
         }
     }
 
@@ -1656,7 +2053,7 @@ impl AppState {
                     self.selected_subscription_id = visible_ids.first().copied();
                 }
             }
-            Section::Tools => {}
+            Section::Events | Section::Tools => {}
         }
     }
 }

@@ -122,6 +122,12 @@ pub(super) static RSS: Icon = Icon {
     body: r#"<circle cx="4" cy="12" r="1.25" fill="currentColor"/><path d="M3 7.5A5.5 5.5 0 0 1 8.5 13M3 3A10 10 0 0 1 13 13" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" fill="none"/>"#,
 };
 
+pub(super) static BOLT: Icon = Icon {
+    name: "sp-bolt",
+    view: 16.0,
+    body: r#"<path d="M9.1 1.75L3.25 9.25H7.75L6.9 14.25L12.75 6.75H8.25L9.1 1.75Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" fill="none"/>"#,
+};
+
 #[expect(
     dead_code,
     reason = "INFO icon is kept in the icon set for status callouts and inline help"

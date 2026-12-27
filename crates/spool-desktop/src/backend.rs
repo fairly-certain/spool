@@ -17,29 +17,37 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rune::{ColorScheme, Image, ImageCache, ImageLimits, SurfaceFit, Waker};
 use spool_core::{
-    clean_subtitles, parse_timestamp_seconds, validate_clip_range, validate_media_url,
+    clean_subtitles, parse_timestamp_seconds, parse_transcript_text, validate_clip_range,
+    validate_media_url,
 };
 use spool_engine::{
-    EngineError, InlineMediaMeta, ToolDoctor, clip_media, fetch_subtitles_with_cookies,
-    fetch_thumbnail, grab_url_single_pass, list_playlist_entries, probe_media_codec,
+    AudioExtractFormat, DEFAULT_HOOK_TIMEOUT, EngineError, HookContext, InlineMediaMeta,
+    ToolDoctor, clip_media, extract_audio, fetch_subtitles_with_cookies, fetch_thumbnail,
+    grab_url_single_pass, list_playlist_entries, probe_media_codec, run_external_transcriber,
+    run_hook_command, validate_hook_command,
 };
 use spool_protocol::{
-    BrowserCookies, ClipId, ClipRecord, EventKind, JobId, JobRecord, JobState, MediaId,
-    MediaRecord, MediaSummaryMeta, OutputFormat, Preset, ProgressEvent, PushFrame, SpoolEvent,
-    SubscriptionId, SubscriptionRecord, ToolKind, ToolStatus, TranscriptRecord, VideoQuality,
+    BrowserCookies, ClipId, ClipRecord, EventKind, HookId, HookRecord, JobId, JobRecord, JobState,
+    MediaId, MediaRecord, MediaSummaryMeta, OutputFormat, Preset, ProgressEvent, PushFrame,
+    SpoolEvent, SubscriptionId, SubscriptionRecord, ToolKind, ToolStatus, TranscriptRecord,
+    TranscriptSegment, VideoQuality,
 };
 use spool_store::{EventFilter, SpoolStore, StoreError};
 
+use crate::state::LocalTranscriber;
 use crate::theme::METRICS;
 
 const DEFAULT_GRAB_TIMEOUT: Duration = Duration::from_mins(30);
 const DEFAULT_CLIP_TIMEOUT: Duration = Duration::from_mins(10);
+const DEFAULT_TRANSCRIBE_TIMEOUT: Duration = Duration::from_mins(10);
 const DEFAULT_SUBSCRIPTION_POLL_LIMIT: usize = 25;
 const MAX_LIST_ROWS: usize = 200;
+const RECENT_EVENTS_LIMIT: usize = 50;
 const MAX_CONCURRENT_DOWNLOADS: usize = 3;
 const MAX_SUBSCRIPTION_POLL_WORKERS: usize = 4;
 const PROGRESS_THROTTLE_INTERVAL: Duration = Duration::from_millis(90);
 const TRANSCRIPT_SEARCH_LIMIT: usize = 200;
+const HOOK_CHANNEL_CAPACITY: usize = 64;
 const SOCKET_READ_TIMEOUT: Duration = Duration::from_millis(500);
 const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_millis(50);
 const SOCKET_SUB_RECV_TIMEOUT: Duration = Duration::from_millis(200);
@@ -57,6 +65,7 @@ pub(crate) const SETTING_COOKIES: &str = "ui.cookies";
 pub(crate) const SETTING_QUALITY: &str = "ui.quality";
 pub(crate) const SETTING_FORMAT: &str = "ui.format";
 pub(crate) const SETTING_APPEARANCE: &str = "ui.appearance";
+pub(crate) const SETTING_TRANSCRIBER: &str = "ui.transcriber";
 
 type CancelMap = Arc<std::sync::Mutex<HashMap<JobId, Arc<AtomicBool>>>>;
 type StopModeMap = Arc<std::sync::Mutex<HashMap<JobId, Arc<AtomicU8>>>>;
@@ -64,6 +73,9 @@ type SharedWaker = Arc<std::sync::Mutex<Option<Waker>>>;
 type SharedYtDlpPath = Arc<RwLock<Option<PathBuf>>>;
 type SharedFfmpegPath = Arc<std::sync::Mutex<Option<PathBuf>>>;
 type SharedJsRuntime = Arc<RwLock<Option<(ToolKind, PathBuf)>>>;
+type SharedTranscriber = Arc<RwLock<LocalTranscriber>>;
+type HookQueueItem = (HookRecord, HookContext);
+type HookQueueTx = SyncSender<HookQueueItem>;
 
 struct ThumbEntry {
     mtime: Option<SystemTime>,
@@ -267,6 +279,7 @@ pub(crate) struct PersistedSettings {
     pub(crate) quality: Option<VideoQuality>,
     pub(crate) format: Option<OutputFormat>,
     pub(crate) appearance: Option<ColorScheme>,
+    pub(crate) transcriber: Option<LocalTranscriber>,
 }
 
 /// Complete store snapshot sent to the UI after load or reload.
@@ -277,9 +290,13 @@ pub(crate) struct StoreSnapshot {
     pub(crate) jobs: Vec<JobRecord>,
     pub(crate) media: Vec<MediaRecord>,
     pub(crate) media_meta: HashMap<MediaId, MediaSummaryMeta>,
+    pub(crate) missing_media: HashSet<MediaId>,
+    pub(crate) missing_job_outputs: HashSet<JobId>,
     pub(crate) total_media_count: usize,
     pub(crate) total_transcript_count: usize,
     pub(crate) subscriptions: Vec<SubscriptionRecord>,
+    pub(crate) hooks: Vec<HookRecord>,
+    pub(crate) recent_events: Vec<SpoolEvent>,
     pub(crate) tools: Vec<ToolStatus>,
     pub(crate) thumbnails: Arc<HashMap<String, Image>>,
 }
@@ -289,6 +306,7 @@ pub(crate) struct StoreSnapshot {
 pub(crate) enum BackendCommand {
     ReloadAll,
     ReloadInternal,
+    CheckFilesExist,
     LoadMediaDetails(MediaId),
     MediaUpdated(MediaId),
     CopyTranscript(MediaId),
@@ -317,6 +335,7 @@ pub(crate) enum BackendCommand {
         media_id: MediaId,
         language: String,
         cookies: BrowserCookies,
+        from_audio: bool,
     },
     CreateClip {
         media_id: MediaId,
@@ -332,6 +351,23 @@ pub(crate) enum BackendCommand {
         grab: bool,
         cookies: BrowserCookies,
     },
+    AddHook {
+        name: String,
+        event_kind: EventKind,
+        command: String,
+    },
+    ToggleHook {
+        hook_id: HookId,
+        enabled: bool,
+    },
+    DeleteHook(HookId),
+    TestHook(HookId),
+    EmitTrigger {
+        source: String,
+        detail: String,
+    },
+    PruneEvents,
+    ClearEvents,
     OpenPath(String),
     RevealPath(String),
     RefreshTools,
@@ -347,6 +383,16 @@ pub(crate) enum BackendEvent {
     JobsUpdated(Vec<JobRecord>),
     JobUpdated(JobRecord),
     SubscriptionsUpdated(Vec<SubscriptionRecord>),
+    HooksUpdated(Vec<HookRecord>),
+    EventsUpdated(Vec<SpoolEvent>),
+    FileStatusChanged {
+        path: String,
+        exists: bool,
+    },
+    FileExistenceChecked {
+        missing_media: HashSet<MediaId>,
+        missing_job_outputs: HashSet<JobId>,
+    },
     MediaDetailsLoaded {
         media_id: MediaId,
         transcript: Option<TranscriptRecord>,
@@ -380,6 +426,7 @@ enum WorkerWork {
         media_id: MediaId,
         language: String,
         cookies: BrowserCookies,
+        from_audio: bool,
     },
     CreateClip {
         media_id: MediaId,
@@ -560,20 +607,13 @@ impl EventPushHub {
         });
     }
 
-    fn broadcast_new_from_store(&self, store: &SpoolStore) {
+    fn broadcast_new_from_store(&self, store: &SpoolStore) -> Vec<SpoolEvent> {
         let mut last_seq = self
             .last_broadcast_seq
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.subscriber_count() == 0 {
-            if let Ok(latest) = store.latest_event_seq()
-                && latest > *last_seq
-            {
-                *last_seq = latest;
-            }
-            return;
-        }
         let filter = EventFilter::default();
+        let mut emitted = Vec::new();
         loop {
             let batch = match store.events_after(*last_seq, &filter, PUSH_REPLAY_LIMIT) {
                 Ok(events) => events,
@@ -587,11 +627,108 @@ impl EventPushHub {
             };
             *last_seq = last.seq;
             let more = batch.len() == PUSH_REPLAY_LIMIT;
-            self.broadcast(&batch);
+            if self.subscriber_count() > 0 {
+                self.broadcast(&batch);
+            }
+            emitted.extend(batch);
             if !more {
                 break;
             }
         }
+        emitted
+    }
+}
+
+fn build_hook_context(store: &SpoolStore, event: &SpoolEvent) -> HookContext {
+    let mut file_path = String::new();
+    let mut url = String::new();
+    if let Some(media_id) = event.media_id
+        && let Ok(Some(media)) = store.get_media(media_id)
+    {
+        file_path = media.file_path;
+        url = media.url;
+    }
+    let mut event_json = String::with_capacity(192);
+    encode_spool_event(&mut event_json, event);
+    HookContext {
+        seq: event.seq,
+        kind: event.kind.as_str().to_owned(),
+        job_id: event.job_id.map_or_default(|id| id.to_string()),
+        media_id: event.media_id.map_or_default(|id| id.to_string()),
+        file_path,
+        url,
+        source: event.source.clone().unwrap_or_default(),
+        detail: event.detail.clone().unwrap_or_default(),
+        event_json,
+    }
+}
+
+fn dispatch_hooks_for_events(store: &SpoolStore, hook_tx: &HookQueueTx, events: &[SpoolEvent]) {
+    for event in events {
+        let hooks = match store.list_enabled_hooks_for_kind(event.kind) {
+            Ok(hooks) => hooks,
+            Err(err) => {
+                eprintln!(
+                    "spool-desktop: failed to query enabled hooks for {}: {err}",
+                    event.kind
+                );
+                continue;
+            }
+        };
+        if hooks.is_empty() {
+            continue;
+        }
+        let ctx = build_hook_context(store, event);
+        for hook in hooks {
+            if let Err(err) = hook_tx.try_send((hook, ctx.clone())) {
+                eprintln!("spool-desktop: failed to enqueue hook execution: {err}");
+            }
+        }
+    }
+}
+
+fn broadcast_and_dispatch(push_hub: &EventPushHub, hook_tx: &HookQueueTx, store: &SpoolStore) {
+    let new_events = push_hub.broadcast_new_from_store(store);
+    if !new_events.is_empty() {
+        dispatch_hooks_for_events(store, hook_tx, &new_events);
+    }
+}
+
+fn run_hook_worker(
+    paths: &SpoolPaths,
+    hook_rx: &Receiver<HookQueueItem>,
+    evt_tx: &Sender<BackendEvent>,
+    waker: &SharedWaker,
+    shutdown: &AtomicBool,
+) {
+    let store = match SpoolStore::open(&paths.db_path) {
+        Ok(store) => store,
+        Err(err) => {
+            emit(
+                evt_tx,
+                waker,
+                BackendEvent::Error(format!("Hook worker failed to open database: {err}")),
+            );
+            return;
+        }
+    };
+
+    while let Ok((hook, ctx)) = hook_rx.recv() {
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        let (status, err_msg) =
+            match run_hook_command(&hook.command, &ctx, DEFAULT_HOOK_TIMEOUT, Some(shutdown)) {
+                Ok(_) => ("ok", None),
+                Err(err) => ("error", Some(err.to_string())),
+            };
+        if let Err(err) = store.record_hook_run(hook.id, now_ms(), status, err_msg.as_deref()) {
+            eprintln!(
+                "spool-desktop: failed to record hook run for {}: {err}",
+                hook.id
+            );
+        }
+        emit_hooks(&store, evt_tx, waker);
     }
 }
 
@@ -618,6 +755,7 @@ pub(crate) struct BackendHandle {
     socket_path: PathBuf,
     worker: Option<JoinHandle<()>>,
     socket_worker: Option<JoinHandle<()>>,
+    hook_worker: Option<JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for BackendHandle {
@@ -646,13 +784,14 @@ impl BackendHandle {
             socket_path: PathBuf::new(),
             worker: None,
             socket_worker: None,
+            hook_worker: None,
         };
         (handle, cmd_rx, evt_tx)
     }
 
     #[expect(
         clippy::disallowed_methods,
-        reason = "home(desktop-backend): BackendHandle owns and joins coordinator, download pool, and socket threads on Drop"
+        reason = "home(desktop-backend): BackendHandle owns and joins coordinator, download pool, hook runner, and socket threads on Drop"
     )]
     pub(crate) fn spawn() -> Self {
         let paths = SpoolPaths::resolve();
@@ -660,6 +799,7 @@ impl BackendHandle {
         let (evt_tx, evt_rx) = mpsc::channel();
         let (dl_tx, dl_rx) = mpsc::channel::<WorkerWork>();
         let dl_rx = Arc::new(std::sync::Mutex::new(dl_rx));
+        let (hook_tx, hook_rx) = mpsc::sync_channel::<HookQueueItem>(HOOK_CHANNEL_CAPACITY);
         let cancel_flags: CancelMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let stop_modes: StopModeMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let push_hub = Arc::new(EventPushHub::new(0));
@@ -667,13 +807,33 @@ impl BackendHandle {
         let yt_dlp_cache: SharedYtDlpPath = Arc::new(RwLock::new(None));
         let ffmpeg_cache: SharedFfmpegPath = Arc::new(std::sync::Mutex::new(None));
         let js_runtime_cache: SharedJsRuntime = Arc::new(RwLock::new(None));
+        let transcriber_cache: SharedTranscriber = Arc::new(RwLock::new(LocalTranscriber::Off));
         let shutdown = Arc::new(AtomicBool::new(false));
+
+        let hook_paths = paths.clone();
+        let hook_evt = evt_tx.clone();
+        let hook_waker = Arc::clone(&waker);
+        let hook_shutdown = Arc::clone(&shutdown);
+        let hook_worker = std::thread::Builder::new()
+            .name("spool-hooks".to_owned())
+            .spawn(move || {
+                run_hook_worker(
+                    &hook_paths,
+                    &hook_rx,
+                    &hook_evt,
+                    &hook_waker,
+                    &hook_shutdown,
+                );
+            })
+            .map_err(|err| eprintln!("spool-desktop: failed to spawn hook worker: {err}"))
+            .ok();
 
         let mut dl_workers = Vec::with_capacity(MAX_CONCURRENT_DOWNLOADS);
         for idx in 0..MAX_CONCURRENT_DOWNLOADS {
             let dl_paths = paths.clone();
             let dl_rx = Arc::clone(&dl_rx);
             let dl_coord_tx = cmd_tx.clone();
+            let dl_hook_tx = hook_tx.clone();
             let dl_evt = evt_tx.clone();
             let dl_cancels = Arc::clone(&cancel_flags);
             let dl_stop_modes = Arc::clone(&stop_modes);
@@ -682,6 +842,7 @@ impl BackendHandle {
             let dl_yt_dlp = Arc::clone(&yt_dlp_cache);
             let dl_ffmpeg = Arc::clone(&ffmpeg_cache);
             let dl_js = Arc::clone(&js_runtime_cache);
+            let dl_transcriber = Arc::clone(&transcriber_cache);
             let dl_shutdown = Arc::clone(&shutdown);
             match std::thread::Builder::new()
                 .name(format!("spool-dl-{idx}"))
@@ -690,6 +851,7 @@ impl BackendHandle {
                         &dl_paths,
                         &dl_rx,
                         &dl_coord_tx,
+                        &dl_hook_tx,
                         &dl_evt,
                         &dl_cancels,
                         &dl_stop_modes,
@@ -698,6 +860,7 @@ impl BackendHandle {
                         &dl_yt_dlp,
                         &dl_ffmpeg,
                         &dl_js,
+                        &dl_transcriber,
                         &dl_shutdown,
                     );
                 }) {
@@ -710,6 +873,7 @@ impl BackendHandle {
 
         let worker_paths = paths.clone();
         let worker_cmd_tx = cmd_tx.clone();
+        let worker_hook_tx = hook_tx;
         let worker_evt = evt_tx;
         let worker_cancels = Arc::clone(&cancel_flags);
         let worker_stop_modes = Arc::clone(&stop_modes);
@@ -718,6 +882,7 @@ impl BackendHandle {
         let worker_yt_dlp = Arc::clone(&yt_dlp_cache);
         let worker_ffmpeg = Arc::clone(&ffmpeg_cache);
         let worker_js = Arc::clone(&js_runtime_cache);
+        let worker_transcriber = Arc::clone(&transcriber_cache);
         let worker_shutdown = Arc::clone(&shutdown);
         let worker = std::thread::spawn(move || {
             run_worker(
@@ -726,6 +891,7 @@ impl BackendHandle {
                 &worker_cmd_tx,
                 dl_tx,
                 dl_workers,
+                &worker_hook_tx,
                 &worker_evt,
                 &worker_cancels,
                 &worker_stop_modes,
@@ -734,6 +900,7 @@ impl BackendHandle {
                 &worker_yt_dlp,
                 &worker_ffmpeg,
                 &worker_js,
+                &worker_transcriber,
                 &worker_shutdown,
             );
         });
@@ -768,6 +935,7 @@ impl BackendHandle {
             socket_path: paths.socket_path,
             worker: Some(worker),
             socket_worker: Some(socket_worker),
+            hook_worker,
         }
     }
 
@@ -805,6 +973,11 @@ impl Drop for BackendHandle {
             && handle.join().is_err()
         {
             eprintln!("spool-desktop: coordinator thread panicked on shutdown");
+        }
+        if let Some(handle) = self.hook_worker.take()
+            && handle.join().is_err()
+        {
+            eprintln!("spool-desktop: hook worker thread panicked on shutdown");
         }
         if let Some(handle) = self.socket_worker.take()
             && handle.join().is_err()
@@ -991,6 +1164,7 @@ fn run_download_worker(
     paths: &SpoolPaths,
     dl_rx: &Arc<std::sync::Mutex<Receiver<WorkerWork>>>,
     coord_tx: &Sender<BackendCommand>,
+    hook_tx: &HookQueueTx,
     evt_tx: &Sender<BackendEvent>,
     cancel_flags: &CancelMap,
     stop_modes: &StopModeMap,
@@ -999,6 +1173,7 @@ fn run_download_worker(
     yt_dlp_cache: &SharedYtDlpPath,
     ffmpeg_cache: &SharedFfmpegPath,
     js_runtime_cache: &SharedJsRuntime,
+    transcriber_cache: &SharedTranscriber,
     shutdown: &Arc<AtomicBool>,
 ) {
     let store = match SpoolStore::open(&paths.db_path) {
@@ -1031,6 +1206,7 @@ fn run_download_worker(
                 media_id,
                 language,
                 cookies,
+                from_audio,
             } => {
                 handle_fetch_transcript(
                     &store,
@@ -1039,12 +1215,16 @@ fn run_download_worker(
                     media_id,
                     &language,
                     cookies,
+                    from_audio,
                     coord_tx,
+                    hook_tx,
                     evt_tx,
                     push_hub,
                     waker,
                     yt_dlp_cache,
+                    ffmpeg_cache,
                     js_runtime_cache,
+                    transcriber_cache,
                     shutdown,
                 );
                 continue;
@@ -1058,6 +1238,7 @@ fn run_download_worker(
                     &from,
                     &to,
                     coord_tx,
+                    hook_tx,
                     evt_tx,
                     push_hub,
                     waker,
@@ -1075,7 +1256,7 @@ fn run_download_worker(
                 match transition_job_logged(&store, work.job_id, JobState::Paused, None, None, None)
                 {
                     Ok(job) => {
-                        push_hub.broadcast_new_from_store(&store);
+                        broadcast_and_dispatch(push_hub, hook_tx, &store);
                         emit(evt_tx, waker, BackendEvent::JobUpdated(job));
                         emit(
                             evt_tx,
@@ -1106,6 +1287,7 @@ fn run_download_worker(
                 cookies: work.cookies,
             },
             coord_tx,
+            hook_tx,
             evt_tx,
             push_hub,
             waker,
@@ -1136,11 +1318,13 @@ fn load_persisted_settings(store: &SpoolStore) -> PersistedSettings {
         "system" => Some(ColorScheme::System),
         _ => None,
     });
+    let transcriber = read(SETTING_TRANSCRIBER).map(|v| LocalTranscriber::from_str_lossy(&v));
     PersistedSettings {
         cookies,
         quality,
         format,
         appearance,
+        transcriber,
     }
 }
 
@@ -1196,6 +1380,68 @@ fn emit_subscriptions(store: &SpoolStore, evt_tx: &Sender<BackendEvent>, waker: 
     }
 }
 
+fn emit_hooks(store: &SpoolStore, evt_tx: &Sender<BackendEvent>, waker: &SharedWaker) {
+    match store.list_hooks() {
+        Ok(hooks) => emit(evt_tx, waker, BackendEvent::HooksUpdated(hooks)),
+        Err(err) => report_store_err(evt_tx, waker, "Failed to load hooks", &err),
+    }
+}
+
+fn emit_events(store: &SpoolStore, evt_tx: &Sender<BackendEvent>, waker: &SharedWaker) {
+    match store.recent_events(&EventFilter::default(), RECENT_EVENTS_LIMIT) {
+        Ok(events) => emit(evt_tx, waker, BackendEvent::EventsUpdated(events)),
+        Err(err) => report_store_err(evt_tx, waker, "Failed to load recent events", &err),
+    }
+}
+
+fn compute_missing_files(
+    media: &[MediaRecord],
+    jobs: &[JobRecord],
+) -> (HashSet<MediaId>, HashSet<JobId>) {
+    let missing_media = media
+        .iter()
+        .filter(|m| !Path::new(&m.file_path).exists())
+        .map(|m| m.id)
+        .collect();
+    let missing_job_outputs = jobs
+        .iter()
+        .filter(|j| j.state == JobState::Completed)
+        .filter(|j| {
+            j.output_path
+                .as_deref()
+                .is_some_and(|p| !Path::new(p).exists())
+        })
+        .map(|j| j.id)
+        .collect();
+    (missing_media, missing_job_outputs)
+}
+
+fn emit_file_existence(store: &SpoolStore, evt_tx: &Sender<BackendEvent>, waker: &SharedWaker) {
+    let media = match store.list_media(MAX_LIST_ROWS) {
+        Ok(m) => m,
+        Err(err) => {
+            eprintln!("spool-desktop: failed to list media for file check: {err}");
+            return;
+        }
+    };
+    let jobs = match store.list_jobs(None, MAX_LIST_ROWS) {
+        Ok(j) => j,
+        Err(err) => {
+            eprintln!("spool-desktop: failed to list jobs for file check: {err}");
+            return;
+        }
+    };
+    let (missing_media, missing_job_outputs) = compute_missing_files(&media, &jobs);
+    emit(
+        evt_tx,
+        waker,
+        BackendEvent::FileExistenceChecked {
+            missing_media,
+            missing_job_outputs,
+        },
+    );
+}
+
 fn emit_media_details(
     store: &SpoolStore,
     media_id: MediaId,
@@ -1226,6 +1472,7 @@ fn run_worker(
     coord_tx: &Sender<BackendCommand>,
     dl_tx: Sender<WorkerWork>,
     dl_workers: Vec<JoinHandle<()>>,
+    hook_tx: &HookQueueTx,
     evt_tx: &Sender<BackendEvent>,
     cancel_flags: &CancelMap,
     stop_modes: &StopModeMap,
@@ -1234,6 +1481,7 @@ fn run_worker(
     yt_dlp_cache: &SharedYtDlpPath,
     ffmpeg_cache: &SharedFfmpegPath,
     js_runtime_cache: &SharedJsRuntime,
+    transcriber_cache: &SharedTranscriber,
     shutdown: &Arc<AtomicBool>,
 ) {
     if let Err(err) = ensure_private_dir(&paths.data_dir) {
@@ -1287,10 +1535,15 @@ fn run_worker(
     if let Ok(latest_seq) = store.latest_event_seq() {
         push_hub.sync_initial_seq(latest_seq);
     }
-    push_hub.broadcast_new_from_store(&store);
+    let _: Vec<SpoolEvent> = push_hub.broadcast_new_from_store(&store);
 
     // Load persisted UI settings once at startup so later reloads never overwrite active choices.
     let settings = load_persisted_settings(&store);
+    if let Some(transcriber) = settings.transcriber
+        && let Ok(mut guard) = transcriber_cache.write()
+    {
+        *guard = transcriber;
+    }
     emit(evt_tx, waker, BackendEvent::SettingsLoaded(settings));
 
     let img_waker = Arc::clone(waker);
@@ -1338,7 +1591,8 @@ fn run_worker(
                             should_reload = false;
                             break;
                         }
-                        BackendCommand::LoadMediaDetails(_)
+                        BackendCommand::CheckFilesExist
+                        | BackendCommand::LoadMediaDetails(_)
                         | BackendCommand::MediaUpdated(_)
                         | BackendCommand::CopyTranscript(_)
                         | BackendCommand::SearchTranscripts { .. }
@@ -1355,6 +1609,13 @@ fn run_worker(
                         | BackendCommand::AddSubscription { .. }
                         | BackendCommand::DeleteSubscription(_)
                         | BackendCommand::PollSubscriptions { .. }
+                        | BackendCommand::AddHook { .. }
+                        | BackendCommand::ToggleHook { .. }
+                        | BackendCommand::DeleteHook(_)
+                        | BackendCommand::TestHook(_)
+                        | BackendCommand::EmitTrigger { .. }
+                        | BackendCommand::PruneEvents
+                        | BackendCommand::ClearEvents
                         | BackendCommand::OpenPath(_)
                         | BackendCommand::RevealPath(_)
                         | BackendCommand::RefreshTools
@@ -1365,7 +1626,7 @@ fn run_worker(
                     }
                 }
                 if should_reload {
-                    push_hub.broadcast_new_from_store(&store);
+                    broadcast_and_dispatch(push_hub, hook_tx, &store);
                     emit_snapshot(
                         &store,
                         &image_cache,
@@ -1376,6 +1637,9 @@ fn run_worker(
                         waker,
                     );
                 }
+            }
+            BackendCommand::CheckFilesExist => {
+                emit_file_existence(&store, evt_tx, waker);
             }
             BackendCommand::LoadMediaDetails(media_id) => {
                 emit_media_details(&store, media_id, evt_tx, waker);
@@ -1433,6 +1697,7 @@ fn run_worker(
                         }
                         BackendCommand::ReloadAll
                         | BackendCommand::ReloadInternal
+                        | BackendCommand::CheckFilesExist
                         | BackendCommand::LoadMediaDetails(_)
                         | BackendCommand::MediaUpdated(_)
                         | BackendCommand::CopyTranscript(_)
@@ -1449,6 +1714,13 @@ fn run_worker(
                         | BackendCommand::AddSubscription { .. }
                         | BackendCommand::DeleteSubscription(_)
                         | BackendCommand::PollSubscriptions { .. }
+                        | BackendCommand::AddHook { .. }
+                        | BackendCommand::ToggleHook { .. }
+                        | BackendCommand::DeleteHook(_)
+                        | BackendCommand::TestHook(_)
+                        | BackendCommand::EmitTrigger { .. }
+                        | BackendCommand::PruneEvents
+                        | BackendCommand::ClearEvents
                         | BackendCommand::OpenPath(_)
                         | BackendCommand::RevealPath(_)
                         | BackendCommand::RefreshTools
@@ -1480,6 +1752,11 @@ fn run_worker(
                 );
             }
             BackendCommand::SaveSetting { key, value } => {
+                if key == SETTING_TRANSCRIBER
+                    && let Ok(mut guard) = transcriber_cache.write()
+                {
+                    *guard = LocalTranscriber::from_str_lossy(&value);
+                }
                 if let Err(err) = store.set_setting(&key, &value, now_ms()) {
                     report_store_err(
                         evt_tx,
@@ -1687,7 +1964,7 @@ fn run_worker(
                     report_store_err(evt_tx, waker, "Failed to queue job", &err);
                     continue;
                 }
-                push_hub.broadcast_new_from_store(&store);
+                broadcast_and_dispatch(push_hub, hook_tx, &store);
                 register_cancel_state(cancel_flags, stop_modes, job_id);
                 emit_snapshot(
                     &store,
@@ -1718,7 +1995,7 @@ fn run_worker(
                 set_stop_state(cancel_flags, stop_modes, job_id, STOP_CANCEL);
                 match transition_job_logged(&store, job_id, JobState::Cancelled, None, None, None) {
                     Ok(_) => {
-                        push_hub.broadcast_new_from_store(&store);
+                        broadcast_and_dispatch(push_hub, hook_tx, &store);
                         emit_jobs(&store, evt_tx, waker);
                         emit(
                             evt_tx,
@@ -1736,7 +2013,7 @@ fn run_worker(
                     match transition_job_logged(&store, job_id, JobState::Queued, None, None, None)
                     {
                         Ok(_) => {
-                            push_hub.broadcast_new_from_store(&store);
+                            broadcast_and_dispatch(push_hub, hook_tx, &store);
                             register_cancel_state(cancel_flags, stop_modes, job_id);
                             emit_snapshot(
                                 &store,
@@ -1791,7 +2068,7 @@ fn run_worker(
                     match transition_job_logged(&store, job_id, JobState::Queued, None, None, None)
                     {
                         Ok(_) => {
-                            push_hub.broadcast_new_from_store(&store);
+                            broadcast_and_dispatch(push_hub, hook_tx, &store);
                             register_cancel_state(cancel_flags, stop_modes, job_id);
                             emit_snapshot(
                                 &store,
@@ -1836,7 +2113,7 @@ fn run_worker(
             },
             BackendCommand::DeleteJob(job_id) => match store.delete_job(job_id) {
                 Ok(deleted) => {
-                    push_hub.broadcast_new_from_store(&store);
+                    broadcast_and_dispatch(push_hub, hook_tx, &store);
                     emit_jobs(&store, evt_tx, waker);
                     let msg = if deleted {
                         "Removed job from queue."
@@ -1858,7 +2135,7 @@ fn run_worker(
             },
             BackendCommand::ClearJobs(states) => match store.clear_jobs(&states) {
                 Ok(cleared) => {
-                    push_hub.broadcast_new_from_store(&store);
+                    broadcast_and_dispatch(push_hub, hook_tx, &store);
                     emit_jobs(&store, evt_tx, waker);
                     let msg = format_cleared_notice(cleared, &states);
                     emit(evt_tx, waker, BackendEvent::Notice(msg));
@@ -1868,7 +2145,7 @@ fn run_worker(
             BackendCommand::DeleteMedia(media_id) => match store.delete_media(media_id) {
                 Ok(deleted) => {
                     if deleted {
-                        push_hub.broadcast_new_from_store(&store);
+                        broadcast_and_dispatch(push_hub, hook_tx, &store);
                     }
                     emit_snapshot(
                         &store,
@@ -1892,16 +2169,19 @@ fn run_worker(
                 media_id,
                 language,
                 cookies,
+                from_audio,
             } => {
-                emit(
-                    evt_tx,
-                    waker,
-                    BackendEvent::Notice("Fetching transcript...".to_owned()),
-                );
+                let notice = if from_audio {
+                    "Transcribing local audio..."
+                } else {
+                    "Fetching transcript..."
+                };
+                emit(evt_tx, waker, BackendEvent::Notice(notice.to_owned()));
                 if let Err(err) = dl_tx.send(WorkerWork::FetchTranscript {
                     media_id,
                     language,
                     cookies,
+                    from_audio,
                 }) {
                     emit(
                         evt_tx,
@@ -1992,6 +2272,7 @@ fn run_worker(
                 let poll_cancels = Arc::clone(cancel_flags);
                 let poll_stop_modes = Arc::clone(stop_modes);
                 let poll_push_hub = Arc::clone(push_hub);
+                let poll_hook_tx = hook_tx.clone();
                 let poll_yt_dlp = Arc::clone(yt_dlp_cache);
                 let tx = evt_tx.clone();
                 let wk = Arc::clone(waker);
@@ -2028,6 +2309,7 @@ fn run_worker(
                         &doctor,
                         &poll_dl_tx,
                         &poll_coord_tx,
+                        &poll_hook_tx,
                         grab,
                         cookies,
                         &poll_cancels,
@@ -2053,11 +2335,178 @@ fn run_worker(
                     }
                 }
             }
+            BackendCommand::AddHook {
+                name,
+                event_kind,
+                command,
+            } => {
+                if let Err(err) = validate_hook_command(&command) {
+                    emit(
+                        evt_tx,
+                        waker,
+                        BackendEvent::Error(format!("Invalid hook command: {err}")),
+                    );
+                    continue;
+                }
+                let trimmed_cmd = command.trim().to_owned();
+                let trimmed_name = name.trim();
+                let hook_name = if trimmed_name.is_empty() {
+                    format!("{} hook", event_kind.as_str())
+                } else {
+                    trimmed_name.to_owned()
+                };
+                let hook = HookRecord {
+                    id: HookId::new(),
+                    name: hook_name,
+                    event_kind,
+                    command: trimmed_cmd,
+                    enabled: true,
+                    last_run_at_ms: None,
+                    last_status: None,
+                    last_error: None,
+                    created_at_ms: now_ms(),
+                };
+                match store.insert_hook(&hook) {
+                    Ok(()) => {
+                        emit_hooks(&store, evt_tx, waker);
+                        emit(
+                            evt_tx,
+                            waker,
+                            BackendEvent::Notice("Hook added.".to_owned()),
+                        );
+                    }
+                    Err(err) => report_store_err(evt_tx, waker, "Failed to add hook", &err),
+                }
+            }
+            BackendCommand::ToggleHook { hook_id, enabled } => {
+                match store.set_hook_enabled(hook_id, enabled) {
+                    Ok(_) => emit_hooks(&store, evt_tx, waker),
+                    Err(err) => report_store_err(evt_tx, waker, "Failed to update hook", &err),
+                }
+            }
+            BackendCommand::DeleteHook(hook_id) => match store.delete_hook(hook_id) {
+                Ok(deleted) => {
+                    emit_hooks(&store, evt_tx, waker);
+                    let msg = if deleted {
+                        "Hook removed."
+                    } else {
+                        "Hook was not found."
+                    };
+                    emit(evt_tx, waker, BackendEvent::Notice(msg.to_owned()));
+                }
+                Err(err) => report_store_err(evt_tx, waker, "Failed to delete hook", &err),
+            },
+            BackendCommand::TestHook(hook_id) => {
+                let hooks = match store.list_hooks() {
+                    Ok(h) => h,
+                    Err(err) => {
+                        report_store_err(evt_tx, waker, "Failed to load hooks", &err);
+                        continue;
+                    }
+                };
+                let Some(hook) = hooks.into_iter().find(|h| h.id == hook_id) else {
+                    emit(
+                        evt_tx,
+                        waker,
+                        BackendEvent::Error("Hook was not found.".to_owned()),
+                    );
+                    continue;
+                };
+                let sample_filter = EventFilter {
+                    kind: Some(hook.event_kind),
+                    ..EventFilter::default()
+                };
+                let sample_event = store
+                    .recent_events(&sample_filter, 1)
+                    .ok()
+                    .and_then(|mut list| list.pop())
+                    .unwrap_or_else(|| SpoolEvent {
+                        seq: 0,
+                        event_id: "test".to_owned(),
+                        at_ms: now_ms(),
+                        kind: hook.event_kind,
+                        job_id: None,
+                        media_id: None,
+                        clip_id: None,
+                        source: Some("test".to_owned()),
+                        actor_name: None,
+                        detail: Some("manual test".to_owned()),
+                    });
+                let ctx = build_hook_context(&store, &sample_event);
+                match hook_tx.try_send((hook, ctx)) {
+                    Ok(()) => emit(
+                        evt_tx,
+                        waker,
+                        BackendEvent::Notice("Running hook test...".to_owned()),
+                    ),
+                    Err(err) => emit(
+                        evt_tx,
+                        waker,
+                        BackendEvent::Error(format!("Hook queue full or unavailable: {err}")),
+                    ),
+                }
+            }
+            BackendCommand::EmitTrigger { source, detail } => {
+                let src = source.trim();
+                let src = if src.is_empty() { "ui" } else { src };
+                let det = detail.trim();
+                let det = (!det.is_empty()).then_some(det);
+                match store.record_event(
+                    EventKind::Trigger,
+                    None,
+                    None,
+                    None,
+                    Some(src),
+                    None,
+                    det,
+                    now_ms(),
+                ) {
+                    Ok(_) => {
+                        broadcast_and_dispatch(push_hub, hook_tx, &store);
+                        emit_events(&store, evt_tx, waker);
+                        emit(
+                            evt_tx,
+                            waker,
+                            BackendEvent::Notice("Trigger event emitted.".to_owned()),
+                        );
+                    }
+                    Err(err) => {
+                        report_store_err(evt_tx, waker, "Failed to emit trigger event", &err);
+                    }
+                }
+            }
+            BackendCommand::PruneEvents => match store.prune_events_default(now_ms()) {
+                Ok(outcome) => {
+                    emit_events(&store, evt_tx, waker);
+                    let deleted = outcome.deleted;
+                    let msg = if deleted == 0 {
+                        "No old events to prune.".to_owned()
+                    } else {
+                        let noun = if deleted == 1 { "event" } else { "events" };
+                        format!("Pruned {deleted} {noun}.")
+                    };
+                    emit(evt_tx, waker, BackendEvent::Notice(msg));
+                }
+                Err(err) => report_store_err(evt_tx, waker, "Failed to prune events", &err),
+            },
+            BackendCommand::ClearEvents => match store.clear_events() {
+                Ok(deleted) => {
+                    emit_events(&store, evt_tx, waker);
+                    let msg = if deleted == 0 {
+                        "Event log is already empty.".to_owned()
+                    } else {
+                        let noun = if deleted == 1 { "event" } else { "events" };
+                        format!("Cleared {deleted} {noun}.")
+                    };
+                    emit(evt_tx, waker, BackendEvent::Notice(msg));
+                }
+                Err(err) => report_store_err(evt_tx, waker, "Failed to clear events", &err),
+            },
             BackendCommand::OpenPath(path) => {
-                open_or_reveal_path(&path, false, evt_tx, waker);
+                open_or_reveal_path(&path, false, &paths.library_dir, evt_tx, waker);
             }
             BackendCommand::RevealPath(path) => {
-                open_or_reveal_path(&path, true, evt_tx, waker);
+                open_or_reveal_path(&path, true, &paths.library_dir, evt_tx, waker);
             }
             BackendCommand::Shutdown => break,
         }
@@ -2117,6 +2566,7 @@ fn fail_existing_job(
     message: &str,
     coord_tx: &Sender<BackendCommand>,
     push_hub: &EventPushHub,
+    hook_tx: &HookQueueTx,
     shutdown: &AtomicBool,
     evt_tx: &Sender<BackendEvent>,
     waker: &SharedWaker,
@@ -2127,7 +2577,7 @@ fn fail_existing_job(
         {
             eprintln!("spool-desktop: failed to mark job {id} failed: {err}");
         } else {
-            push_hub.broadcast_new_from_store(store);
+            broadcast_and_dispatch(push_hub, hook_tx, store);
         }
         send_coord(coord_tx, shutdown, BackendCommand::ReloadInternal);
     }
@@ -2136,7 +2586,7 @@ fn fail_existing_job(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "worker grab handler passes shared store, tool doctor, paths, channels, cancel maps, push hub, cached tool paths, and shutdown flag"
+    reason = "worker grab handler passes shared store, tool doctor, paths, channels, cancel maps, push hub, hook queue, cached tool paths, and shutdown flag"
 )]
 fn handle_grab(
     store: &SpoolStore,
@@ -2144,6 +2594,7 @@ fn handle_grab(
     paths: &SpoolPaths,
     req: &GrabRequest<'_>,
     coord_tx: &Sender<BackendCommand>,
+    hook_tx: &HookQueueTx,
     evt_tx: &Sender<BackendEvent>,
     push_hub: &EventPushHub,
     waker: &SharedWaker,
@@ -2179,6 +2630,7 @@ fn handle_grab(
                 &format!("Invalid URL: {err}"),
                 coord_tx,
                 push_hub,
+                hook_tx,
                 shutdown,
                 evt_tx,
                 waker,
@@ -2194,6 +2646,7 @@ fn handle_grab(
             "yt-dlp is not installed. Open Tools to update or install it.",
             coord_tx,
             push_hub,
+            hook_tx,
             shutdown,
             evt_tx,
             waker,
@@ -2242,7 +2695,7 @@ fn handle_grab(
             report_store_err(evt_tx, waker, "Failed to queue job", &err);
             return;
         }
-        push_hub.broadcast_new_from_store(store);
+        broadcast_and_dispatch(push_hub, hook_tx, store);
         register_cancel_state(cancel_flags, stop_modes, id);
         guard.set(id);
         (id, Some(job))
@@ -2273,7 +2726,7 @@ fn handle_grab(
         if stop_mode.load(Ordering::Acquire) == STOP_PAUSE {
             match transition_job_logged(store, job_id, JobState::Paused, None, None, None) {
                 Ok(job) => {
-                    push_hub.broadcast_new_from_store(store);
+                    broadcast_and_dispatch(push_hub, hook_tx, store);
                     emit(evt_tx, waker, BackendEvent::JobUpdated(job));
                     emit(
                         evt_tx,
@@ -2294,7 +2747,7 @@ fn handle_grab(
     let probing_job =
         match transition_job_logged(store, job_id, JobState::Probing, None, None, None) {
             Ok(job) => {
-                push_hub.broadcast_new_from_store(store);
+                broadcast_and_dispatch(push_hub, hook_tx, store);
                 job
             }
             Err(err) => {
@@ -2365,7 +2818,7 @@ fn handle_grab(
                     && let Ok(updated) =
                         transition_job_logged(store, job_id, event.state, None, None, None)
                 {
-                    push_hub.broadcast_new_from_store(store);
+                    broadcast_and_dispatch(push_hub, hook_tx, store);
                     *current_job.borrow_mut() = updated.clone();
                     emit(
                         &progress_tx,
@@ -2665,13 +3118,102 @@ fn handle_grab(
         }
     }
 
-    push_hub.broadcast_new_from_store(store);
+    broadcast_and_dispatch(push_hub, hook_tx, store);
     send_coord(coord_tx, shutdown, BackendCommand::ReloadInternal);
+}
+
+fn parse_transcriber_output(raw: &str) -> (String, Vec<TranscriptSegment>) {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        let mut cursor = JsonCursor::new(trimmed);
+        if let Some(text) = cursor.parse_text_field() {
+            return parse_transcript_text(&text);
+        }
+    }
+    parse_transcript_text(raw)
+}
+
+fn transcribe_local_audio(
+    media: &MediaRecord,
+    language: &str,
+    transcriber: LocalTranscriber,
+    paths: &SpoolPaths,
+    doctor: &ToolDoctor,
+    ffmpeg_cache: &SharedFfmpegPath,
+    shutdown: &AtomicBool,
+) -> Result<(String, Vec<TranscriptSegment>), String> {
+    let Some(spec) = transcriber.spec() else {
+        return Err("No local transcriber is enabled.".to_owned());
+    };
+    let input_path = Path::new(&media.file_path);
+    if !input_path.is_file() {
+        return Err("Media file is missing on disk.".to_owned());
+    }
+
+    let raw = if spec == "hex" {
+        run_external_transcriber(
+            spec,
+            input_path,
+            Some(language),
+            DEFAULT_TRANSCRIBE_TIMEOUT,
+            Some(shutdown),
+        )
+        .map_err(|err| err.to_string())?
+    } else {
+        let Some(ffmpeg) = ffmpeg_cache
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .or_else(|| doctor.resolve_binary(ToolKind::Ffmpeg))
+        else {
+            return Err("ffmpeg is required for WhisperKit audio extraction.".to_owned());
+        };
+        let work_dir = paths
+            .data_dir
+            .join("tmp-audio")
+            .join(format!("{}-{}", media.id, now_ms()));
+        let wav_path = work_dir.join("audio-16k.wav");
+        let extracted = extract_audio(
+            &ffmpeg,
+            input_path,
+            &wav_path,
+            AudioExtractFormat::Wav,
+            true,
+            DEFAULT_TRANSCRIBE_TIMEOUT,
+            Some(shutdown),
+        )
+        .map_err(|err| err.to_string());
+        let res = extracted.and_then(|path| {
+            run_external_transcriber(
+                spec,
+                &path,
+                Some(language),
+                DEFAULT_TRANSCRIBE_TIMEOUT,
+                Some(shutdown),
+            )
+            .map_err(|err| err.to_string())
+        });
+        if let Err(err) = std::fs::remove_dir_all(&work_dir)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "spool-desktop: failed to clean audio temp dir '{}': {err}",
+                work_dir.display()
+            );
+        }
+        res?
+    };
+
+    let (plain_text, segments) = parse_transcriber_output(&raw);
+    if plain_text.trim().is_empty() || segments.is_empty() {
+        return Err("Local transcriber produced an empty transcript.".to_owned());
+    }
+    Ok((plain_text, segments))
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "worker transcript handler passes shared store, tool doctor, paths, coordinator sender, channels, push hub, cached tool paths, and shutdown flag"
+    reason = "worker transcript handler passes shared store, tool doctor, paths, coordinator sender, hook queue, channels, push hub, cached tool paths, transcriber, and shutdown flag"
 )]
 fn handle_fetch_transcript(
     store: &SpoolStore,
@@ -2680,12 +3222,16 @@ fn handle_fetch_transcript(
     media_id: MediaId,
     language: &str,
     cookies: BrowserCookies,
+    from_audio: bool,
     coord_tx: &Sender<BackendCommand>,
+    hook_tx: &HookQueueTx,
     evt_tx: &Sender<BackendEvent>,
     push_hub: &EventPushHub,
     waker: &SharedWaker,
     yt_dlp_cache: &SharedYtDlpPath,
+    ffmpeg_cache: &SharedFfmpegPath,
     js_runtime_cache: &SharedJsRuntime,
+    transcriber_cache: &SharedTranscriber,
     shutdown: &AtomicBool,
 ) {
     let media = match store.get_media(media_id) {
@@ -2703,6 +3249,63 @@ fn handle_fetch_transcript(
             return;
         }
     };
+
+    let transcriber = transcriber_cache
+        .read()
+        .ok()
+        .map_or(LocalTranscriber::Off, |g| *g);
+
+    if from_audio {
+        if transcriber == LocalTranscriber::Off {
+            emit(
+                evt_tx,
+                waker,
+                BackendEvent::Error("Enable a local transcriber in Tools first.".to_owned()),
+            );
+            return;
+        }
+        let (plain_text, segments) = match transcribe_local_audio(
+            &media,
+            language,
+            transcriber,
+            paths,
+            doctor,
+            ffmpeg_cache,
+            shutdown,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                if shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                emit(
+                    evt_tx,
+                    waker,
+                    BackendEvent::Error(format!("Local transcription failed: {err}")),
+                );
+                return;
+            }
+        };
+        let record = TranscriptRecord {
+            media_id,
+            language: language.to_owned(),
+            plain_text,
+            segments,
+            created_at_ms: now_ms(),
+        };
+        if let Err(err) = store.upsert_transcript(&record) {
+            report_store_err(evt_tx, waker, "Failed to save transcript", &err);
+            return;
+        }
+        broadcast_and_dispatch(push_hub, hook_tx, store);
+        send_coord(coord_tx, shutdown, BackendCommand::MediaUpdated(media_id));
+        emit(
+            evt_tx,
+            waker,
+            BackendEvent::Notice("Transcript created from local audio.".to_owned()),
+        );
+        return;
+    }
 
     let url = match validate_media_url(&media.url) {
         Ok(url) => url,
@@ -2759,44 +3362,31 @@ fn handle_fetch_transcript(
         );
     }
 
-    let fetched = match result {
-        Ok(fetched) => fetched,
+    let mut caption_missing_reason: Option<String> = None;
+    let mut fetched_lang = language.to_owned();
+    let mut segments = Vec::new();
+    let mut plain_text = String::new();
+
+    match result {
+        Ok(fetched) => {
+            let (segs, text) = clean_subtitles(&fetched.raw);
+            if segs.is_empty() && text.trim().is_empty() {
+                caption_missing_reason = Some("no subtitles available".to_owned());
+            } else {
+                fetched_lang = fetched.language;
+                segments = segs;
+                plain_text = text;
+            }
+        }
         Err(EngineError::Cancelled { .. }) if shutdown.load(Ordering::Acquire) => return,
         Err(err) => {
-            let reason = err.to_string();
-            let detail =
-                encode_transcript_missing_detail(&media.file_path, url.as_str(), language, &reason);
-            if let Err(event_err) = store.record_event(
-                EventKind::TranscriptMissing,
-                None,
-                Some(media_id),
-                None,
-                Some("desktop"),
-                None,
-                Some(&detail),
-                now_ms(),
-            ) {
-                eprintln!("spool-desktop: failed to record transcript_missing event: {event_err}");
-            } else {
-                push_hub.broadcast_new_from_store(store);
-            }
-            emit(
-                evt_tx,
-                waker,
-                BackendEvent::Error(format!("Transcript fetch failed: {reason}")),
-            );
-            return;
+            caption_missing_reason = Some(err.to_string());
         }
-    };
+    }
 
-    let (segments, plain_text) = clean_subtitles(&fetched.raw);
-    if segments.is_empty() && plain_text.trim().is_empty() {
-        let detail = encode_transcript_missing_detail(
-            &media.file_path,
-            url.as_str(),
-            language,
-            "no subtitles available",
-        );
+    let used_local_fallback = if let Some(reason) = caption_missing_reason {
+        let detail =
+            encode_transcript_missing_detail(&media.file_path, url.as_str(), language, &reason);
         if let Err(event_err) = store.record_event(
             EventKind::TranscriptMissing,
             None,
@@ -2809,19 +3399,54 @@ fn handle_fetch_transcript(
         ) {
             eprintln!("spool-desktop: failed to record transcript_missing event: {event_err}");
         } else {
-            push_hub.broadcast_new_from_store(store);
+            broadcast_and_dispatch(push_hub, hook_tx, store);
         }
-        emit(
-            evt_tx,
-            waker,
-            BackendEvent::Error("No subtitles available for this item.".to_owned()),
-        );
-        return;
-    }
+
+        if transcriber != LocalTranscriber::Off && Path::new(&media.file_path).is_file() {
+            match transcribe_local_audio(
+                &media,
+                language,
+                transcriber,
+                paths,
+                doctor,
+                ffmpeg_cache,
+                shutdown,
+            ) {
+                Ok((local_text, local_segs)) => {
+                    plain_text = local_text;
+                    segments = local_segs;
+                    true
+                }
+                Err(tr_err) => {
+                    if shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                    emit(
+                        evt_tx,
+                        waker,
+                        BackendEvent::Error(format!(
+                            "Transcript fetch failed ({reason}); local transcription failed: {tr_err}"
+                        )),
+                    );
+                    return;
+                }
+            }
+        } else {
+            let msg = if reason == "no subtitles available" {
+                "No subtitles available for this item.".to_owned()
+            } else {
+                format!("Transcript fetch failed: {reason}")
+            };
+            emit(evt_tx, waker, BackendEvent::Error(msg));
+            return;
+        }
+    } else {
+        false
+    };
 
     let record = TranscriptRecord {
         media_id,
-        language: fetched.language,
+        language: fetched_lang,
         plain_text,
         segments,
         created_at_ms: now_ms(),
@@ -2831,13 +3456,14 @@ fn handle_fetch_transcript(
         return;
     }
 
-    push_hub.broadcast_new_from_store(store);
+    broadcast_and_dispatch(push_hub, hook_tx, store);
     send_coord(coord_tx, shutdown, BackendCommand::MediaUpdated(media_id));
-    emit(
-        evt_tx,
-        waker,
-        BackendEvent::Notice("Transcript fetched and indexed.".to_owned()),
-    );
+    let notice = if used_local_fallback {
+        "Captions unavailable — transcribed locally."
+    } else {
+        "Transcript fetched and indexed."
+    };
+    emit(evt_tx, waker, BackendEvent::Notice(notice.to_owned()));
 }
 
 fn build_clip_output_path(
@@ -2871,6 +3497,7 @@ fn handle_create_clip(
     from: &str,
     to: &str,
     coord_tx: &Sender<BackendCommand>,
+    hook_tx: &HookQueueTx,
     evt_tx: &Sender<BackendEvent>,
     push_hub: &EventPushHub,
     waker: &SharedWaker,
@@ -2980,7 +3607,7 @@ fn handle_create_clip(
         return;
     }
 
-    push_hub.broadcast_new_from_store(store);
+    broadcast_and_dispatch(push_hub, hook_tx, store);
     send_coord(coord_tx, shutdown, BackendCommand::MediaUpdated(media_id));
     emit(
         evt_tx,
@@ -2996,27 +3623,76 @@ fn handle_create_clip(
 fn open_or_reveal_path(
     path: &str,
     reveal: bool,
+    library_dir: &Path,
     evt_tx: &Sender<BackendEvent>,
     waker: &SharedWaker,
 ) {
+    let target_path = Path::new(path);
+    let exists = target_path.exists();
+
+    if !reveal && !exists {
+        emit(
+            evt_tx,
+            waker,
+            BackendEvent::FileStatusChanged {
+                path: path.to_owned(),
+                exists: false,
+            },
+        );
+        emit(
+            evt_tx,
+            waker,
+            BackendEvent::Notice(
+                "File is missing on disk. Use Re-download or Open Folder.".to_owned(),
+            ),
+        );
+        return;
+    }
+
+    let missing_reveal = reveal && !exists;
+    let fallback_dir = if missing_reveal {
+        emit(
+            evt_tx,
+            waker,
+            BackendEvent::FileStatusChanged {
+                path: path.to_owned(),
+                exists: false,
+            },
+        );
+        Some(
+            target_path
+                .parent()
+                .filter(|p| p.is_dir())
+                .unwrap_or(library_dir),
+        )
+    } else {
+        None
+    };
+
     #[cfg(target_os = "macos")]
     let mut cmd = {
         let mut c = std::process::Command::new("open");
-        if reveal {
-            c.arg("-R");
+        if let Some(dir) = fallback_dir {
+            c.arg(dir);
+        } else {
+            if reveal {
+                c.arg("-R");
+            }
+            c.arg(path);
         }
-        c.arg(path);
         c
     };
 
     #[cfg(not(target_os = "macos"))]
     let mut cmd = {
         let mut c = std::process::Command::new("xdg-open");
-        if reveal {
-            let target = Path::new(path)
+        if let Some(dir) = fallback_dir {
+            c.arg(dir);
+        } else if reveal {
+            let target = target_path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new(path));
+                .unwrap_or(target_path);
             c.arg(target);
         } else {
             c.arg(path);
@@ -3027,6 +3703,15 @@ fn open_or_reveal_path(
     let verb = if reveal { "reveal" } else { "open" };
     match cmd.spawn() {
         Ok(mut child) => {
+            if missing_reveal {
+                emit(
+                    evt_tx,
+                    waker,
+                    BackendEvent::Notice(
+                        "File was moved or deleted — opened folder instead.".to_owned(),
+                    ),
+                );
+            }
             let owned_path = path.to_owned();
             if let Err(err) = std::thread::Builder::new()
                 .name("spool-reap-open".to_owned())
@@ -3057,13 +3742,14 @@ fn open_or_reveal_path(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "worker subscription poll handler passes shared store, doctor, queues, cancel maps, push hub, cached yt-dlp path, channels, and shutdown flag"
+    reason = "worker subscription poll handler passes shared store, doctor, queues, hook queue, cancel maps, push hub, cached yt-dlp path, channels, and shutdown flag"
 )]
 fn handle_poll_subscriptions(
     store: &SpoolStore,
     doctor: &ToolDoctor,
     dl_tx: &Sender<WorkerWork>,
     coord_tx: &Sender<BackendCommand>,
+    hook_tx: &HookQueueTx,
     grab: bool,
     cookies: BrowserCookies,
     cancel_flags: &CancelMap,
@@ -3248,7 +3934,7 @@ fn handle_poll_subscriptions(
     }
 
     if new_count > 0 || queued_count > 0 {
-        push_hub.broadcast_new_from_store(store);
+        broadcast_and_dispatch(push_hub, hook_tx, store);
     }
     if queued_count > 0 {
         send_coord(coord_tx, shutdown, BackendCommand::ReloadInternal);
@@ -3295,7 +3981,10 @@ fn load_snapshot(
         .collect();
     let (total_media_count, total_transcript_count) = store.library_counts()?;
     let subscriptions = store.list_subscriptions()?;
+    let hooks = store.list_hooks()?;
+    let recent_events = store.recent_events(&EventFilter::default(), RECENT_EVENTS_LIMIT)?;
     let tools = store.list_tool_statuses()?;
+    let (missing_media, missing_job_outputs) = compute_missing_files(&media, &jobs);
     let thumbnails = thumb_cache.sync(&jobs, &media, image_cache, recheck_existing);
 
     Ok(StoreSnapshot {
@@ -3304,9 +3993,13 @@ fn load_snapshot(
         jobs,
         media,
         media_meta,
+        missing_media,
+        missing_job_outputs,
         total_media_count,
         total_transcript_count,
         subscriptions,
+        hooks,
+        recent_events,
         tools,
         thumbnails,
     })
@@ -3403,7 +4096,6 @@ fn encode_transcript_missing_detail(
     out
 }
 
-#[cfg(any(unix, test))]
 fn encode_spool_event(out: &mut String, event: &SpoolEvent) {
     use std::fmt::Write;
     if write!(out, "{{\"seq\":{},\"event_id\":", event.seq).is_err() {
@@ -3466,13 +4158,11 @@ fn encode_push_frame(frame: &PushFrame) -> String {
     out
 }
 
-#[cfg(any(unix, test))]
 struct JsonCursor<'a> {
     bytes: &'a [u8],
     pos: usize,
 }
 
-#[cfg(any(unix, test))]
 impl<'a> JsonCursor<'a> {
     const fn new(input: &'a str) -> Self {
         Self {
@@ -3712,6 +4402,32 @@ impl<'a> JsonCursor<'a> {
             }
             _ => None,
         }
+    }
+
+    fn parse_text_field(&mut self) -> Option<String> {
+        self.consume_byte(b'{')?;
+        if self.peek() == Some(b'}') {
+            return None;
+        }
+        let mut found: Option<String> = None;
+        loop {
+            let key = self.parse_string()?;
+            self.consume_byte(b':')?;
+            if key == "text" {
+                found = self.parse_opt_string()?;
+            } else {
+                self.skip_value()?;
+            }
+            match self.peek()? {
+                b',' => self.pos += 1,
+                b'}' => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        found
     }
 
     fn parse_subscribe_object(&mut self) -> Option<WireSubscribeFilter> {
@@ -4112,9 +4828,9 @@ fn spawn_thumb_thread(
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "home(backend-clock): monotonic instant used only for live progress event throttling"
+    reason = "home(backend-clock): monotonic instant used only for live progress event throttling and lazy file-check debouncing"
 )]
-fn now_instant() -> Instant {
+pub(crate) fn now_instant() -> Instant {
     Instant::now()
 }
 
@@ -4475,7 +5191,7 @@ mod tests {
                 2_000,
             )
             .unwrap();
-        push_hub.broadcast_new_from_store(&store);
+        let _: Vec<SpoolEvent> = push_hub.broadcast_new_from_store(&store);
 
         let mut live_line = String::new();
         reader.read_line(&mut live_line).unwrap();

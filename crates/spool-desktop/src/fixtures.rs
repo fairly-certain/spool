@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use rune::{Image, ImageCache};
 use spool_protocol::{
-    BrowserCookies, ClipId, ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord,
-    MediaSummaryMeta, OutputFormat, Preset, ProgressEvent, ToolKind, ToolStatus, TranscriptRecord,
-    TranscriptSegment, VideoQuality,
+    BrowserCookies, ClipId, ClipRecord, EventKind, HookId, HookRecord, JobId, JobRecord, JobState,
+    MediaId, MediaRecord, MediaSummaryMeta, OutputFormat, Preset, ProgressEvent, SpoolEvent,
+    ToolKind, ToolStatus, TranscriptRecord, TranscriptSegment, VideoQuality,
 };
 
 use crate::state::{AppState, MediaDetails, Section};
@@ -62,13 +62,6 @@ fn healthy_tools() -> Vec<ToolStatus> {
             available: true,
             version: Some("2026.12.22.232701".to_owned()),
             path: Some("/opt/homebrew/bin/yt-dlp".to_owned()),
-            error: None,
-        },
-        ToolStatus {
-            tool: ToolKind::Deno,
-            available: true,
-            version: Some("2.2.4".to_owned()),
-            path: Some("/opt/homebrew/bin/deno".to_owned()),
             error: None,
         },
         ToolStatus {
@@ -430,6 +423,108 @@ pub(crate) fn scene_doctor_degraded() -> AppState {
             error: None,
         },
     ];
+    state.rebuild_derived_caches();
+    state
+}
+
+/// Events & Automations scene: configured hooks, manual trigger form, and recent durable events.
+#[must_use]
+pub(crate) fn scene_events_hooks() -> AppState {
+    let mut state = AppState::default();
+    state.section = Section::Events;
+    state.tools = healthy_tools();
+    let now_ms = 1_766_698_200_000;
+    state.snapshot_now_ms = Some(now_ms);
+    let media_id = MediaId::new();
+    let job_id = JobId::new();
+
+    state.hooks = vec![
+        HookRecord {
+            id: HookId::new(),
+            name: "Auto-transcribe with Hex".to_owned(),
+            event_kind: EventKind::TranscriptMissing,
+            command: "spool transcript {media_id} --from-audio --transcriber hex".to_owned(),
+            enabled: true,
+            last_run_at_ms: Some(now_ms - 120_000),
+            last_status: Some("ok".to_owned()),
+            last_error: None,
+            created_at_ms: now_ms - 86_400_000,
+        },
+        HookRecord {
+            id: HookId::new(),
+            name: "Summarise new transcripts".to_owned(),
+            event_kind: EventKind::TranscriptSaved,
+            command: "/Users/alice/.local/bin/summarise-video {media_id} {file_path}".to_owned(),
+            enabled: true,
+            last_run_at_ms: Some(now_ms - 45_000),
+            last_status: Some("ok".to_owned()),
+            last_error: None,
+            created_at_ms: now_ms - 43_200_000,
+        },
+        HookRecord {
+            id: HookId::new(),
+            name: "Disabled webhook".to_owned(),
+            event_kind: EventKind::Trigger,
+            command: "curl -sS -X POST https://example.com/hook -d {event_json}".to_owned(),
+            enabled: false,
+            last_run_at_ms: Some(now_ms - 3_600_000),
+            last_status: Some("exit 7".to_owned()),
+            last_error: Some("Failed to connect to host".to_owned()),
+            created_at_ms: now_ms - 172_800_000,
+        },
+    ];
+
+    state.recent_events = vec![
+        SpoolEvent {
+            seq: 42,
+            event_id: "evt-fixture-42".to_owned(),
+            at_ms: now_ms - 15_000,
+            kind: EventKind::TranscriptSaved,
+            job_id: None,
+            media_id: Some(media_id),
+            clip_id: None,
+            source: Some("hex".to_owned()),
+            actor_name: None,
+            detail: Some("Saved 184 segments from local Parakeet transcription".to_owned()),
+        },
+        SpoolEvent {
+            seq: 41,
+            event_id: "evt-fixture-41".to_owned(),
+            at_ms: now_ms - 48_000,
+            kind: EventKind::TranscriptMissing,
+            job_id: Some(job_id),
+            media_id: Some(media_id),
+            clip_id: None,
+            source: Some("yt-dlp".to_owned()),
+            actor_name: None,
+            detail: Some("HTTP 429 fetching captions; queued local fallback".to_owned()),
+        },
+        SpoolEvent {
+            seq: 40,
+            event_id: "evt-fixture-40".to_owned(),
+            at_ms: now_ms - 52_000,
+            kind: EventKind::MediaAdded,
+            job_id: Some(job_id),
+            media_id: Some(media_id),
+            clip_id: None,
+            source: Some("you".to_owned()),
+            actor_name: None,
+            detail: Some("Designing Local-First Media Pipelines in Rust".to_owned()),
+        },
+        SpoolEvent {
+            seq: 39,
+            event_id: "evt-fixture-39".to_owned(),
+            at_ms: now_ms - 180_000,
+            kind: EventKind::Trigger,
+            job_id: None,
+            media_id: None,
+            clip_id: None,
+            source: Some("ui".to_owned()),
+            actor_name: None,
+            detail: Some("digest:evening".to_owned()),
+        },
+    ];
+
     state.rebuild_derived_caches();
     state
 }
