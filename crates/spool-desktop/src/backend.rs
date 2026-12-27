@@ -9,14 +9,14 @@ use std::env;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rune::{Image, ImageCache};
+use rune::{Image, ImageCache, Waker};
 use spool_core::validate_media_url;
-use spool_engine::{ToolDoctor, fetch_thumbnail, grab_url_full, probe_url_routed};
+use spool_engine::{EngineError, ToolDoctor, fetch_thumbnail, grab_url_full, probe_url_routed};
 use spool_protocol::{
     ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord, OutputFormat, Preset,
     ProgressEvent, ToolKind, ToolStatus, TranscriptRecord, VideoQuality,
@@ -26,6 +26,23 @@ use spool_store::SpoolStore;
 const DEFAULT_GRAB_TIMEOUT: Duration = Duration::from_secs(60 * 30);
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_LIST_ROWS: usize = 200;
+
+const STOP_NONE: u8 = 0;
+const STOP_PAUSE: u8 = 1;
+const STOP_CANCEL: u8 = 2;
+
+type CancelMap = Arc<std::sync::Mutex<HashMap<JobId, Arc<AtomicBool>>>>;
+type StopModeMap = Arc<std::sync::Mutex<HashMap<JobId, Arc<AtomicU8>>>>;
+type SharedWaker = Arc<std::sync::Mutex<Option<Waker>>>;
+
+fn emit(evt_tx: &Sender<BackendEvent>, waker: &SharedWaker, event: BackendEvent) {
+    drop(evt_tx.send(event));
+    if let Ok(guard) = waker.lock()
+        && let Some(w) = guard.as_ref()
+    {
+        w();
+    }
+}
 
 /// Resolved standard filesystem locations for Spool Desktop.
 #[derive(Debug, Clone)]
@@ -74,6 +91,11 @@ pub(crate) enum BackendCommand {
         output_format: OutputFormat,
     },
     CancelJob(JobId),
+    ResumeJob {
+        job_id: JobId,
+        quality: VideoQuality,
+        output_format: OutputFormat,
+    },
     RetryJob(JobId),
     DeleteJob(JobId),
     ClearJobs(Vec<JobState>),
@@ -96,14 +118,25 @@ pub(crate) enum BackendEvent {
 }
 
 /// Non-blocking handle owned by `AppState` in live desktop mode.
-#[derive(Debug)]
 pub(crate) struct BackendHandle {
     tx: Sender<BackendCommand>,
     rx: Receiver<BackendEvent>,
-    cancel_flags: Arc<std::sync::Mutex<HashMap<JobId, Arc<AtomicBool>>>>,
+    cancel_flags: CancelMap,
+    stop_modes: StopModeMap,
+    waker: SharedWaker,
     shutdown: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     socket_worker: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for BackendHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let has_waker = self.waker.lock().is_ok_and(|g| g.is_some());
+        f.debug_struct("BackendHandle")
+            .field("has_waker", &has_waker)
+            .field("shutdown", &self.shutdown)
+            .finish_non_exhaustive()
+    }
 }
 
 impl BackendHandle {
@@ -115,15 +148,25 @@ impl BackendHandle {
         let paths = SpoolPaths::resolve();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (evt_tx, evt_rx) = mpsc::channel();
-        let cancel_flags: Arc<std::sync::Mutex<HashMap<JobId, Arc<AtomicBool>>>> =
-            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let cancel_flags: CancelMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let stop_modes: StopModeMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let waker: SharedWaker = Arc::new(std::sync::Mutex::new(None));
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let worker_paths = paths.clone();
         let worker_evt = evt_tx;
         let worker_cancels = Arc::clone(&cancel_flags);
+        let worker_stop_modes = Arc::clone(&stop_modes);
+        let worker_waker = Arc::clone(&waker);
         let worker = std::thread::spawn(move || {
-            run_worker(worker_paths, cmd_rx, worker_evt, worker_cancels);
+            run_worker(
+                worker_paths,
+                cmd_rx,
+                worker_evt,
+                worker_cancels,
+                worker_stop_modes,
+                worker_waker,
+            );
         });
 
         let sock_cmd_tx = cmd_tx.clone();
@@ -141,18 +184,45 @@ impl BackendHandle {
             tx: cmd_tx,
             rx: evt_rx,
             cancel_flags,
+            stop_modes,
+            waker,
             shutdown,
             worker: Some(worker),
             socket_worker: Some(socket_worker),
         }
     }
 
-    pub(crate) fn send(&self, cmd: BackendCommand) {
-        if let BackendCommand::CancelJob(job_id) = cmd
-            && let Ok(flags) = self.cancel_flags.lock()
+    pub(crate) fn set_waker(&self, waker: Waker) {
+        if let Ok(mut guard) = self.waker.lock() {
+            *guard = Some(waker);
+        }
+    }
+
+    pub(crate) fn pause_job(&self, job_id: JobId) {
+        if let Ok(modes) = self.stop_modes.lock()
+            && let Some(mode) = modes.get(&job_id)
+        {
+            mode.store(STOP_PAUSE, Ordering::SeqCst);
+        }
+        if let Ok(flags) = self.cancel_flags.lock()
             && let Some(flag) = flags.get(&job_id)
         {
             flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn send(&self, cmd: BackendCommand) {
+        if let BackendCommand::CancelJob(job_id) = cmd {
+            if let Ok(modes) = self.stop_modes.lock()
+                && let Some(mode) = modes.get(&job_id)
+            {
+                mode.store(STOP_CANCEL, Ordering::SeqCst);
+            }
+            if let Ok(flags) = self.cancel_flags.lock()
+                && let Some(flag) = flags.get(&job_id)
+            {
+                flag.store(true, Ordering::SeqCst);
+            }
         }
         drop(self.tx.send(cmd));
     }
@@ -179,26 +249,34 @@ fn run_worker(
     paths: SpoolPaths,
     cmd_rx: Receiver<BackendCommand>,
     evt_tx: Sender<BackendEvent>,
-    cancel_flags: Arc<std::sync::Mutex<HashMap<JobId, Arc<AtomicBool>>>>,
+    cancel_flags: CancelMap,
+    stop_modes: StopModeMap,
+    waker: SharedWaker,
 ) {
     if let Err(err) = std::fs::create_dir_all(&paths.data_dir) {
-        drop(evt_tx.send(BackendEvent::Error(format!(
-            "Failed to create data directory: {err}"
-        ))));
+        emit(
+            &evt_tx,
+            &waker,
+            BackendEvent::Error(format!("Failed to create data directory: {err}")),
+        );
         return;
     }
     if let Err(err) = std::fs::create_dir_all(&paths.library_dir) {
-        drop(evt_tx.send(BackendEvent::Error(format!(
-            "Failed to create library directory: {err}"
-        ))));
+        emit(
+            &evt_tx,
+            &waker,
+            BackendEvent::Error(format!("Failed to create library directory: {err}")),
+        );
     }
 
     let store = match SpoolStore::open(&paths.db_path) {
         Ok(store) => store,
         Err(err) => {
-            drop(evt_tx.send(BackendEvent::Error(format!(
-                "Failed to open Spool database: {err}"
-            ))));
+            emit(
+                &evt_tx,
+                &waker,
+                BackendEvent::Error(format!("Failed to open Spool database: {err}")),
+            );
             return;
         }
     };
@@ -211,10 +289,12 @@ fn run_worker(
         match cmd {
             BackendCommand::ReloadAll => {
                 match load_snapshot(&store, &image_cache, &mut thumb_cache) {
-                    Ok(snapshot) => drop(evt_tx.send(BackendEvent::Loaded(snapshot))),
-                    Err(err) => drop(evt_tx.send(BackendEvent::Error(format!(
-                        "Failed to load library: {err}"
-                    )))),
+                    Ok(snapshot) => emit(&evt_tx, &waker, BackendEvent::Loaded(snapshot)),
+                    Err(err) => emit(
+                        &evt_tx,
+                        &waker,
+                        BackendEvent::Error(format!("Failed to load library: {err}")),
+                    ),
                 }
             }
             BackendCommand::RefreshTools => {
@@ -223,20 +303,24 @@ fn run_worker(
                 for status in &report.tools {
                     drop(store.record_tool_status(status, now));
                 }
-                drop(evt_tx.send(BackendEvent::ToolsUpdated(report.tools)));
+                emit(&evt_tx, &waker, BackendEvent::ToolsUpdated(report.tools));
             }
             BackendCommand::UpdateYtDlp => match doctor.update_yt_dlp() {
                 Ok(msg) => {
-                    drop(evt_tx.send(BackendEvent::Notice(msg)));
+                    emit(&evt_tx, &waker, BackendEvent::Notice(msg));
                     let report = doctor.probe_all();
                     let now = now_ms();
                     for status in &report.tools {
                         drop(store.record_tool_status(status, now));
                     }
-                    drop(evt_tx.send(BackendEvent::ToolsUpdated(report.tools)));
+                    emit(&evt_tx, &waker, BackendEvent::ToolsUpdated(report.tools));
                 }
                 Err(err) => {
-                    drop(evt_tx.send(BackendEvent::Error(format!("yt-dlp update failed: {err}"))));
+                    emit(
+                        &evt_tx,
+                        &waker,
+                        BackendEvent::Error(format!("yt-dlp update failed: {err}")),
+                    );
                 }
             },
             BackendCommand::Grab {
@@ -250,13 +334,16 @@ fn run_worker(
                     &doctor,
                     &paths,
                     GrabRequest {
+                        existing_job_id: None,
                         raw_url: &url,
                         preset,
                         quality: Some(quality),
                         output_format: Some(output_format),
                     },
                     &evt_tx,
+                    &waker,
                     &cancel_flags,
+                    &stop_modes,
                     &image_cache,
                     &mut thumb_cache,
                 );
@@ -267,14 +354,86 @@ fn run_worker(
                     Ok(_) => {
                         if let Ok(snapshot) = load_snapshot(&store, &image_cache, &mut thumb_cache)
                         {
-                            drop(evt_tx.send(BackendEvent::Loaded(snapshot)));
+                            emit(&evt_tx, &waker, BackendEvent::Loaded(snapshot));
                         }
-                        drop(evt_tx.send(BackendEvent::Notice("Job cancelled.".to_owned())));
+                        emit(
+                            &evt_tx,
+                            &waker,
+                            BackendEvent::Notice("Job cancelled.".to_owned()),
+                        );
                     }
                     Err(err) => {
-                        drop(
-                            evt_tx
-                                .send(BackendEvent::Error(format!("Could not cancel job: {err}"))),
+                        emit(
+                            &evt_tx,
+                            &waker,
+                            BackendEvent::Error(format!("Could not cancel job: {err}")),
+                        );
+                    }
+                }
+            }
+            BackendCommand::ResumeJob {
+                job_id,
+                quality,
+                output_format,
+            } => {
+                let now = now_ms();
+                match store.get_job(job_id) {
+                    Ok(Some(job)) if job.state == JobState::Paused => {
+                        match store.transition_job(job_id, JobState::Queued, None, None, None, now)
+                        {
+                            Ok(_) => {
+                                if let Ok(snapshot) =
+                                    load_snapshot(&store, &image_cache, &mut thumb_cache)
+                                {
+                                    emit(&evt_tx, &waker, BackendEvent::Loaded(snapshot));
+                                }
+                                handle_grab(
+                                    &store,
+                                    &doctor,
+                                    &paths,
+                                    GrabRequest {
+                                        existing_job_id: Some(job_id),
+                                        raw_url: &job.url,
+                                        preset: job.preset,
+                                        quality: Some(quality),
+                                        output_format: Some(output_format),
+                                    },
+                                    &evt_tx,
+                                    &waker,
+                                    &cancel_flags,
+                                    &stop_modes,
+                                    &image_cache,
+                                    &mut thumb_cache,
+                                );
+                            }
+                            Err(err) => {
+                                emit(
+                                    &evt_tx,
+                                    &waker,
+                                    BackendEvent::Error(format!("Could not resume job: {err}")),
+                                );
+                            }
+                        }
+                    }
+                    Ok(Some(_)) => {
+                        emit(
+                            &evt_tx,
+                            &waker,
+                            BackendEvent::Notice("Job is not paused.".to_owned()),
+                        );
+                    }
+                    Ok(None) => {
+                        emit(
+                            &evt_tx,
+                            &waker,
+                            BackendEvent::Error("Job not found.".to_owned()),
+                        );
+                    }
+                    Err(err) => {
+                        emit(
+                            &evt_tx,
+                            &waker,
+                            BackendEvent::Error(format!("Could not load job: {err}")),
                         );
                     }
                 }
@@ -292,24 +451,33 @@ fn run_worker(
                                 &doctor,
                                 &paths,
                                 GrabRequest {
+                                    existing_job_id: Some(job_id),
                                     raw_url: &job.url,
                                     preset: job.preset,
                                     quality: None,
                                     output_format: None,
                                 },
                                 &evt_tx,
+                                &waker,
                                 &cancel_flags,
+                                &stop_modes,
                                 &image_cache,
                                 &mut thumb_cache,
                             );
                         }
                     }
                     Ok(None) => {
-                        drop(evt_tx.send(BackendEvent::Error("Job not found.".to_owned())));
+                        emit(
+                            &evt_tx,
+                            &waker,
+                            BackendEvent::Error("Job not found.".to_owned()),
+                        );
                     }
                     Err(err) => {
-                        drop(
-                            evt_tx.send(BackendEvent::Error(format!("Could not load job: {err}"))),
+                        emit(
+                            &evt_tx,
+                            &waker,
+                            BackendEvent::Error(format!("Could not load job: {err}")),
                         );
                     }
                 }
@@ -317,54 +485,64 @@ fn run_worker(
             BackendCommand::DeleteJob(job_id) => match store.delete_job(job_id) {
                 Ok(deleted) => {
                     if let Ok(snapshot) = load_snapshot(&store, &image_cache, &mut thumb_cache) {
-                        drop(evt_tx.send(BackendEvent::Loaded(snapshot)));
+                        emit(&evt_tx, &waker, BackendEvent::Loaded(snapshot));
                     }
                     let msg = if deleted {
                         "Removed job from queue."
                     } else {
                         "Job was not found."
                     };
-                    drop(evt_tx.send(BackendEvent::Notice(msg.to_owned())));
+                    emit(&evt_tx, &waker, BackendEvent::Notice(msg.to_owned()));
                 }
                 Err(err) => {
-                    drop(evt_tx.send(BackendEvent::Error(format!("Could not remove job: {err}"))));
+                    emit(
+                        &evt_tx,
+                        &waker,
+                        BackendEvent::Error(format!("Could not remove job: {err}")),
+                    );
                 }
             },
             BackendCommand::ClearJobs(states) => match store.clear_jobs(&states) {
                 Ok(cleared) => {
                     if let Ok(snapshot) = load_snapshot(&store, &image_cache, &mut thumb_cache) {
-                        drop(evt_tx.send(BackendEvent::Loaded(snapshot)));
+                        emit(&evt_tx, &waker, BackendEvent::Loaded(snapshot));
                     }
                     let msg = format_cleared_notice(cleared, &states);
-                    drop(evt_tx.send(BackendEvent::Notice(msg)));
+                    emit(&evt_tx, &waker, BackendEvent::Notice(msg));
                 }
                 Err(err) => {
-                    drop(evt_tx.send(BackendEvent::Error(format!("Could not clear jobs: {err}"))));
+                    emit(
+                        &evt_tx,
+                        &waker,
+                        BackendEvent::Error(format!("Could not clear jobs: {err}")),
+                    );
                 }
             },
             BackendCommand::DeleteMedia(media_id) => match store.delete_media(media_id) {
                 Ok(deleted) => {
                     if let Ok(snapshot) = load_snapshot(&store, &image_cache, &mut thumb_cache) {
-                        drop(evt_tx.send(BackendEvent::Loaded(snapshot)));
+                        emit(&evt_tx, &waker, BackendEvent::Loaded(snapshot));
                     }
                     let msg = if deleted {
                         "Removed item from library."
                     } else {
                         "Media item was not found."
                     };
-                    drop(evt_tx.send(BackendEvent::Notice(msg.to_owned())));
+                    emit(&evt_tx, &waker, BackendEvent::Notice(msg.to_owned()));
                 }
                 Err(err) => {
-                    drop(evt_tx.send(BackendEvent::Error(format!(
-                        "Could not delete media item: {err}"
-                    ))));
+                    emit(
+                        &evt_tx,
+                        &waker,
+                        BackendEvent::Error(format!("Could not delete media item: {err}")),
+                    );
                 }
             },
             BackendCommand::OpenPath(path) => {
-                open_or_reveal_path(&path, false, &evt_tx);
+                open_or_reveal_path(&path, false, &evt_tx, &waker);
             }
             BackendCommand::RevealPath(path) => {
-                open_or_reveal_path(&path, true, &evt_tx);
+                open_or_reveal_path(&path, true, &evt_tx, &waker);
             }
             BackendCommand::Shutdown => break,
         }
@@ -390,6 +568,7 @@ fn format_cleared_notice(cleared: usize, states: &[JobState]) -> String {
 }
 
 struct GrabRequest<'a> {
+    existing_job_id: Option<JobId>,
     raw_url: &'a str,
     preset: Preset,
     quality: Option<VideoQuality>,
@@ -406,11 +585,14 @@ fn handle_grab(
     paths: &SpoolPaths,
     req: GrabRequest<'_>,
     evt_tx: &Sender<BackendEvent>,
-    cancel_flags: &Arc<std::sync::Mutex<HashMap<JobId, Arc<AtomicBool>>>>,
+    waker: &SharedWaker,
+    cancel_flags: &CancelMap,
+    stop_modes: &StopModeMap,
     image_cache: &ImageCache,
     thumb_cache: &mut HashMap<String, Image>,
 ) {
     let GrabRequest {
+        existing_job_id,
         raw_url,
         preset,
         quality,
@@ -419,15 +601,23 @@ fn handle_grab(
     let url = match validate_media_url(raw_url) {
         Ok(url) => url,
         Err(err) => {
-            drop(evt_tx.send(BackendEvent::Error(format!("Invalid URL: {err}"))));
+            emit(
+                evt_tx,
+                waker,
+                BackendEvent::Error(format!("Invalid URL: {err}")),
+            );
             return;
         }
     };
 
     let Some(yt_dlp) = doctor.resolve_binary(ToolKind::YtDlp) else {
-        drop(evt_tx.send(BackendEvent::Error(
-            "yt-dlp is not installed. Open Tools to update or install it.".to_owned(),
-        )));
+        emit(
+            evt_tx,
+            waker,
+            BackendEvent::Error(
+                "yt-dlp is not installed. Open Tools to update or install it.".to_owned(),
+            ),
+        );
         return;
     };
     let js_runtime = doctor.resolve_js_runtime();
@@ -438,49 +628,84 @@ fn handle_grab(
         .flatten()
         .map(PathBuf::from);
 
-    let now = now_ms();
-    let job_id = JobId::new();
-    let job = JobRecord {
-        id: job_id,
-        url: url.as_str().to_owned(),
-        preset,
-        state: JobState::Queued,
-        source_agent: None,
-        media_id: None,
-        output_path: None,
-        error: None,
-        title: None,
-        uploader: None,
-        duration_seconds: None,
-        thumbnail_path: None,
-        created_at_ms: now,
-        updated_at_ms: now,
+    let (job_id, existing_job) = if let Some(id) = existing_job_id {
+        (id, store.get_job(id).ok().flatten())
+    } else {
+        let now = now_ms();
+        let id = JobId::new();
+        let job = JobRecord {
+            id,
+            url: url.as_str().to_owned(),
+            preset,
+            state: JobState::Queued,
+            source_agent: None,
+            media_id: None,
+            output_path: None,
+            error: None,
+            title: None,
+            uploader: None,
+            duration_seconds: None,
+            thumbnail_path: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        if let Err(err) = store.insert_job(&job) {
+            emit(
+                evt_tx,
+                waker,
+                BackendEvent::Error(format!("Failed to queue job: {err}")),
+            );
+            return;
+        }
+        (id, None)
     };
-    if let Err(err) = store.insert_job(&job) {
-        drop(evt_tx.send(BackendEvent::Error(format!("Failed to queue job: {err}"))));
-        return;
-    }
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
+    let stop_mode = Arc::new(AtomicU8::new(STOP_NONE));
     if let Ok(mut flags) = cancel_flags.lock() {
         flags.insert(job_id, Arc::clone(&cancel_flag));
+    }
+    if let Ok(mut modes) = stop_modes.lock() {
+        modes.insert(job_id, Arc::clone(&stop_mode));
     }
 
     drop(store.transition_job(job_id, JobState::Probing, None, None, None, now_ms()));
     if let Ok(snapshot) = load_snapshot(store, image_cache, thumb_cache) {
-        drop(evt_tx.send(BackendEvent::Loaded(snapshot)));
+        emit(evt_tx, waker, BackendEvent::Loaded(snapshot));
     }
+    emit(
+        evt_tx,
+        waker,
+        BackendEvent::Progress(ProgressEvent {
+            job_id,
+            state: JobState::Probing,
+            percent: None,
+            bytes_downloaded: 0,
+            total_bytes: None,
+            speed_bytes_per_sec: None,
+            eta_seconds: None,
+            message: Some("Fetching metadata...".to_owned()),
+        }),
+    );
 
-    let probe = probe_url_routed(
-        &yt_dlp,
-        &url,
-        None,
-        DEFAULT_PROBE_TIMEOUT,
-        Some(&cancel_flag),
-    )
-    .ok();
+    let has_existing_meta = existing_job
+        .as_ref()
+        .is_some_and(|j| j.title.as_deref().is_some_and(|t| !t.trim().is_empty()));
+    let probe = if has_existing_meta {
+        None
+    } else {
+        probe_url_routed(
+            &yt_dlp,
+            &url,
+            None,
+            DEFAULT_PROBE_TIMEOUT,
+            Some(&cancel_flag),
+        )
+        .ok()
+    };
 
-    let mut thumbnail_path: Option<String> = None;
+    let mut thumbnail_path: Option<String> =
+        existing_job.as_ref().and_then(|j| j.thumbnail_path.clone());
     if let Some(ref p) = probe {
         if let Some(ref thumb_url) = p.thumbnail_url {
             let thumb_dest = paths.data_dir.join("thumbs").join(format!("{job_id}.img"));
@@ -500,28 +725,57 @@ fn handle_grab(
     }
 
     if cancel_flag.load(Ordering::SeqCst) {
+        let mode = stop_mode.load(Ordering::SeqCst);
         if let Ok(mut flags) = cancel_flags.lock() {
             flags.remove(&job_id);
         }
-        drop(store.transition_job(
-            job_id,
-            JobState::Cancelled,
-            None,
-            None,
-            Some("Cancelled while probing"),
-            now_ms(),
-        ));
+        if let Ok(mut modes) = stop_modes.lock() {
+            modes.remove(&job_id);
+        }
+        if mode == STOP_PAUSE {
+            drop(store.transition_job(job_id, JobState::Paused, None, None, None, now_ms()));
+            emit(
+                evt_tx,
+                waker,
+                BackendEvent::Notice("Download paused. Click Resume to continue.".to_owned()),
+            );
+        } else {
+            drop(store.transition_job(
+                job_id,
+                JobState::Cancelled,
+                None,
+                None,
+                Some("Cancelled while probing"),
+                now_ms(),
+            ));
+        }
         if let Ok(snapshot) = load_snapshot(store, image_cache, thumb_cache) {
-            drop(evt_tx.send(BackendEvent::Loaded(snapshot)));
+            emit(evt_tx, waker, BackendEvent::Loaded(snapshot));
         }
         return;
     }
 
     drop(store.transition_job(job_id, JobState::Downloading, None, None, None, now_ms()));
     if let Ok(snapshot) = load_snapshot(store, image_cache, thumb_cache) {
-        drop(evt_tx.send(BackendEvent::Loaded(snapshot)));
+        emit(evt_tx, waker, BackendEvent::Loaded(snapshot));
     }
+    emit(
+        evt_tx,
+        waker,
+        BackendEvent::Progress(ProgressEvent {
+            job_id,
+            state: JobState::Downloading,
+            percent: None,
+            bytes_downloaded: 0,
+            total_bytes: None,
+            speed_bytes_per_sec: None,
+            eta_seconds: None,
+            message: Some("Starting download...".to_owned()),
+        }),
+    );
+
     let progress_tx = evt_tx.clone();
+    let progress_waker = Arc::clone(waker);
     let result = grab_url_full(
         &yt_dlp,
         job_id,
@@ -539,12 +793,16 @@ fn handle_grab(
         DEFAULT_GRAB_TIMEOUT,
         Some(&cancel_flag),
         |event| {
-            drop(progress_tx.send(BackendEvent::Progress(event)));
+            emit(&progress_tx, &progress_waker, BackendEvent::Progress(event));
         },
     );
 
+    let mode = stop_mode.load(Ordering::SeqCst);
     if let Ok(mut flags) = cancel_flags.lock() {
         flags.remove(&job_id);
+    }
+    if let Ok(mut modes) = stop_modes.lock() {
+        modes.remove(&job_id);
     }
 
     match result {
@@ -561,18 +819,34 @@ fn handle_grab(
                     .filter(|t| !t.is_empty())
                     .map(str::to_owned)
                     .or_else(|| {
+                        existing_job
+                            .as_ref()
+                            .and_then(|j| j.title.as_deref())
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| {
                         file_path
                             .file_stem()
                             .and_then(|s| s.to_str())
                             .map(str::to_owned)
                     })
                     .unwrap_or_else(|| "Untitled".to_owned());
+                let uploader = probe
+                    .as_ref()
+                    .and_then(|p| p.uploader.clone())
+                    .or_else(|| existing_job.as_ref().and_then(|j| j.uploader.clone()));
+                let duration_seconds = probe
+                    .as_ref()
+                    .and_then(|p| p.duration_seconds)
+                    .or_else(|| existing_job.as_ref().and_then(|j| j.duration_seconds));
                 let media_record = MediaRecord {
                     id: MediaId::new(),
                     url: url.as_str().to_owned(),
                     title,
-                    uploader: probe.as_ref().and_then(|p| p.uploader.clone()),
-                    duration_seconds: probe.as_ref().and_then(|p| p.duration_seconds),
+                    uploader,
+                    duration_seconds,
                     file_path: path_str,
                     codec: None,
                     size_bytes,
@@ -582,9 +856,13 @@ fn handle_grab(
                 match store.insert_media(&media_record) {
                     Ok(()) => Some(media_record.id),
                     Err(err) => {
-                        drop(evt_tx.send(BackendEvent::Notice(format!(
-                            "Download saved, but failed to index in library: {err}"
-                        ))));
+                        emit(
+                            evt_tx,
+                            waker,
+                            BackendEvent::Notice(format!(
+                                "Download saved, but failed to index in library: {err}"
+                            )),
+                        );
                         None
                     }
                 }
@@ -599,22 +877,58 @@ fn handle_grab(
                 None,
                 now_ms(),
             ));
-            drop(evt_tx.send(BackendEvent::Notice("Download completed.".to_owned())));
+            emit(
+                evt_tx,
+                waker,
+                BackendEvent::Notice("Download completed.".to_owned()),
+            );
         }
         Err(err) => {
-            let msg = err.to_string();
-            let target_state = if cancel_flag.load(Ordering::SeqCst) {
-                JobState::Cancelled
+            let cancelled =
+                matches!(err, EngineError::Cancelled { .. }) || cancel_flag.load(Ordering::SeqCst);
+            if cancelled && mode == STOP_PAUSE {
+                drop(store.transition_job(job_id, JobState::Paused, None, None, None, now_ms()));
+                emit(
+                    evt_tx,
+                    waker,
+                    BackendEvent::Notice("Download paused. Click Resume to continue.".to_owned()),
+                );
+            } else if cancelled {
+                let msg = err.to_string();
+                drop(store.transition_job(
+                    job_id,
+                    JobState::Cancelled,
+                    None,
+                    None,
+                    Some(&msg),
+                    now_ms(),
+                ));
+                emit(
+                    evt_tx,
+                    waker,
+                    BackendEvent::Notice("Job cancelled.".to_owned()),
+                );
             } else {
-                JobState::Failed
-            };
-            drop(store.transition_job(job_id, target_state, None, None, Some(&msg), now_ms()));
-            drop(evt_tx.send(BackendEvent::Error(format!("Grab failed: {msg}"))));
+                let msg = err.to_string();
+                drop(store.transition_job(
+                    job_id,
+                    JobState::Failed,
+                    None,
+                    None,
+                    Some(&msg),
+                    now_ms(),
+                ));
+                emit(
+                    evt_tx,
+                    waker,
+                    BackendEvent::Error(format!("Grab failed: {msg}")),
+                );
+            }
         }
     }
 
     if let Ok(snapshot) = load_snapshot(store, image_cache, thumb_cache) {
-        drop(evt_tx.send(BackendEvent::Loaded(snapshot)));
+        emit(evt_tx, waker, BackendEvent::Loaded(snapshot));
     }
 }
 
@@ -622,7 +936,12 @@ fn handle_grab(
     clippy::disallowed_methods,
     reason = "home(desktop-open): launch Finder or default media player"
 )]
-fn open_or_reveal_path(path: &str, reveal: bool, evt_tx: &Sender<BackendEvent>) {
+fn open_or_reveal_path(
+    path: &str,
+    reveal: bool,
+    evt_tx: &Sender<BackendEvent>,
+    waker: &SharedWaker,
+) {
     #[cfg(target_os = "macos")]
     let mut cmd = {
         let mut c = std::process::Command::new("open");
@@ -650,9 +969,11 @@ fn open_or_reveal_path(path: &str, reveal: bool, evt_tx: &Sender<BackendEvent>) 
 
     if let Err(err) = cmd.spawn() {
         let verb = if reveal { "reveal" } else { "open" };
-        drop(evt_tx.send(BackendEvent::Notice(format!(
-            "Failed to {verb} '{path}': {err}"
-        ))));
+        emit(
+            evt_tx,
+            waker,
+            BackendEvent::Notice(format!("Failed to {verb} '{path}': {err}")),
+        );
     }
 }
 

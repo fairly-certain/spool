@@ -264,6 +264,10 @@ pub fn build_grab_args_full(
     let mut args = vec![
         "--no-playlist".to_owned(),
         "--newline".to_owned(),
+        "--progress".to_owned(),
+        "--continue".to_owned(),
+        "--progress-delta".to_owned(),
+        "0.2".to_owned(),
         "--progress-template".to_owned(),
         PROGRESS_TEMPLATE.to_owned(),
         "-P".to_owned(),
@@ -299,6 +303,10 @@ pub fn build_grab_args_with_js_runtime(
     let mut args = vec![
         "--no-playlist".to_owned(),
         "--newline".to_owned(),
+        "--progress".to_owned(),
+        "--continue".to_owned(),
+        "--progress-delta".to_owned(),
+        "0.2".to_owned(),
         "--progress-template".to_owned(),
         PROGRESS_TEMPLATE.to_owned(),
         "-P".to_owned(),
@@ -518,6 +526,12 @@ pub fn parse_progress_line(job_id: JobId, line: &str) -> Option<ProgressEvent> {
         None
     };
 
+    let message = if status == "finished" {
+        Some("Merging & finalising...".to_owned())
+    } else {
+        None
+    };
+
     Some(ProgressEvent {
         job_id,
         state,
@@ -526,7 +540,7 @@ pub fn parse_progress_line(job_id: JobId, line: &str) -> Option<ProgressEvent> {
         total_bytes,
         speed_bytes_per_sec,
         eta_seconds,
-        message: None,
+        message,
     })
 }
 
@@ -1067,6 +1081,7 @@ mod tests {
             .expect("should parse finished progress");
         assert_eq!(finished.state, JobState::PostProcessing);
         assert_eq!(finished.percent, Some(100));
+        assert_eq!(finished.message.as_deref(), Some("Merging & finalising..."));
 
         assert!(parse_progress_line(job_id, "[download] unrelated log line").is_none());
     }
@@ -1384,6 +1399,10 @@ not json at all
             Some(Path::new("/opt/homebrew/bin/ffmpeg")),
             Some("http://127.0.0.1:8080"),
         );
+        assert!(args.contains(&"--progress".to_owned()));
+        assert!(args.contains(&"--continue".to_owned()));
+        assert!(args.contains(&"--progress-delta".to_owned()));
+        assert!(args.contains(&"0.2".to_owned()));
         assert!(args.contains(&"--merge-output-format".to_owned()));
         assert!(args.contains(&"mp4".to_owned()));
         assert!(args.contains(&"--proxy".to_owned()));

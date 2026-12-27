@@ -6,7 +6,9 @@ use spool_protocol::{JobRecord, JobState, ProgressEvent};
 
 use crate::state::{AppState, Section, is_active_job};
 use crate::theme::{METRICS, Paint};
-use crate::ui::{format_duration, format_speed, icons, scroll_pane, status_pill, thumbnail_box};
+use crate::ui::{
+    format_bytes, format_duration, format_speed, icons, scroll_pane, status_pill, thumbnail_box,
+};
 
 const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
     "Reveal in Finder"
@@ -188,15 +190,34 @@ fn job_row(
             .percent
             .map_or_else(|| "—".to_owned(), |pct| format!("{pct}%"));
         let mut stats = vec![pct_label];
-        if let Some(speed) = ev.speed_bytes_per_sec {
-            stats.push(format_speed(speed));
+        if ev.bytes_downloaded > 0 {
+            if let Some(total) = ev.total_bytes {
+                stats.push(format!(
+                    "{} / {}",
+                    format_bytes(ev.bytes_downloaded),
+                    format_bytes(total)
+                ));
+            } else {
+                stats.push(format_bytes(ev.bytes_downloaded));
+            }
         }
-        if let Some(eta) = ev.eta_seconds {
-            stats.push(format!("ETA {eta}s"));
+        if job.state != JobState::Paused {
+            if let Some(speed) = ev.speed_bytes_per_sec {
+                stats.push(format_speed(speed));
+            }
+            if let Some(eta) = ev.eta_seconds {
+                stats.push(format!("ETA {eta}s"));
+            }
         }
         if let Some(msg) = &ev.message {
             stats.push(msg.clone());
         }
+
+        let bar_fill = if job.state == JobState::Paused {
+            p.warning_colors().fg
+        } else {
+            p.accent()
+        };
 
         let bar = row()
             .w_full()
@@ -207,7 +228,7 @@ fn job_row(
                 el().grow(ratio)
                     .h(METRICS.progress_h)
                     .radius(METRICS.radius_pill)
-                    .fill(p.accent()),
+                    .fill(bar_fill),
             )
             .child(el().grow(1.0 - ratio).h(METRICS.progress_h));
 
@@ -294,7 +315,13 @@ fn job_row(
             }
             menu = menu.item(PopupItem::new("inspect", "Open Inspector"));
             if is_active_job(job_state) {
-                menu = menu.separator().item(PopupItem::new("cancel", "Cancel"));
+                menu = menu.separator();
+                if matches!(job_state, JobState::Downloading | JobState::Probing) {
+                    menu = menu.item(PopupItem::new("pause", "Pause"));
+                } else if job_state == JobState::Paused {
+                    menu = menu.item(PopupItem::new("resume", "Resume"));
+                }
+                menu = menu.item(PopupItem::new("cancel", "Cancel"));
             } else if job_state.is_terminal() {
                 menu = menu.separator();
                 if matches!(job_state, JobState::Failed | JobState::Cancelled) {
@@ -333,6 +360,8 @@ fn job_row(
                         st.selected_job_id = Some(job_id);
                         st.inspector_open = true;
                     }
+                    Some("pause") => st.pause_job(job_id),
+                    Some("resume") => st.resume_job(job_id),
                     Some("cancel") => st.cancel_job(job_id),
                     Some("retry") => st.retry_job(job_id),
                     Some("remove") => st.delete_job(job_id),
@@ -423,6 +452,27 @@ fn job_action_buttons(job: &JobRecord, expanded: bool, p: Paint) -> El {
                     .key(format!("job-remove-{job_id}")),
             );
     } else if is_active_job(job.state) {
+        if job.state == JobState::Paused {
+            bar = bar.child(
+                IconButton::new(&icons::PLAY)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .help("Resume")
+                    .on_press(move |s: &mut AppState| s.resume_job(job_id))
+                    .build(p.k)
+                    .key(format!("job-resume-{job_id}")),
+            );
+        } else if matches!(job.state, JobState::Downloading | JobState::Probing) {
+            bar = bar.child(
+                IconButton::new(&icons::PAUSE)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .help("Pause")
+                    .on_press(move |s: &mut AppState| s.pause_job(job_id))
+                    .build(p.k)
+                    .key(format!("job-pause-{job_id}")),
+            );
+        }
         bar = bar
             .child(
                 IconButton::new(chevron)

@@ -143,6 +143,13 @@ impl AppState {
         }
     }
 
+    /// Installs the UI waker so background progress and state updates trigger immediate redraws.
+    pub(crate) fn set_waker(&mut self, waker: rune::Waker) {
+        if let Some(backend) = &self.backend {
+            backend.set_waker(waker);
+        }
+    }
+
     /// Drains any pending backend events without blocking the UI thread.
     pub(crate) fn poll_backend(&mut self, _clock_s: f64, _tx: &mut rune::Tx) -> bool {
         let mut events = Vec::new();
@@ -165,6 +172,12 @@ impl AppState {
                     if !snapshot.tools.is_empty() {
                         self.tools = snapshot.tools;
                     }
+                    // Keep progress entries for active & paused jobs; prune terminal or removed ones.
+                    self.progress.retain(|job_id, _| {
+                        self.jobs
+                            .iter()
+                            .any(|job| job.id == *job_id && !job.state.is_terminal())
+                    });
                     self.ensure_selection();
                 }
                 BackendEvent::ToolsUpdated(tools) => {
@@ -350,6 +363,42 @@ impl AppState {
             self.notice = Some("Queued grab.".to_owned());
         } else {
             self.notice = Some("Preview mode: grab not dispatched.".to_owned());
+        }
+    }
+
+    /// Requests pausing the specified active download, preserving its `.part` file.
+    pub(crate) fn pause_job(&mut self, job_id: JobId) {
+        if let Some(backend) = &self.backend {
+            backend.pause_job(job_id);
+        } else {
+            self.notice = Some("Preview mode: pause not dispatched.".to_owned());
+        }
+    }
+
+    /// Requests pausing the currently selected job.
+    pub(crate) fn pause_selected_job(&mut self) {
+        if let Some(job_id) = self.selected_job_id {
+            self.pause_job(job_id);
+        }
+    }
+
+    /// Requests resuming the specified paused download via `yt-dlp --continue`.
+    pub(crate) fn resume_job(&mut self, job_id: JobId) {
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::ResumeJob {
+                job_id,
+                quality: self.selected_quality,
+                output_format: self.selected_format,
+            });
+        } else {
+            self.notice = Some("Preview mode: resume not dispatched.".to_owned());
+        }
+    }
+
+    /// Requests resuming the currently selected paused job.
+    pub(crate) fn resume_selected_job(&mut self) {
+        if let Some(job_id) = self.selected_job_id {
+            self.resume_job(job_id);
         }
     }
 

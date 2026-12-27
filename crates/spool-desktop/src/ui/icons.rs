@@ -80,6 +80,12 @@ pub(crate) static PLAY: Icon = Icon {
     body: r#"<path d="M4.75 3.25L12.75 8L4.75 12.75V3.25Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" fill="none"/>"#,
 };
 
+pub(crate) static PAUSE: Icon = Icon {
+    name: "sp-pause",
+    view: 16.0,
+    body: r#"<rect x="4" y="3" width="3" height="10" rx="0.75" stroke="currentColor" stroke-width="1.35" fill="none"/><rect x="9" y="3" width="3" height="10" rx="0.75" stroke="currentColor" stroke-width="1.35" fill="none"/>"#,
+};
+
 pub(crate) static FOLDER: Icon = Icon {
     name: "sp-folder",
     view: 16.0,

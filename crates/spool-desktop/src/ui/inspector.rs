@@ -92,11 +92,25 @@ fn job_inspector(
         if let Some(pct) = ev.percent {
             content = content.child(kv_row("Progress", &format!("{pct}%"), false, p));
         }
-        if let Some(speed) = ev.speed_bytes_per_sec {
-            content = content.child(kv_row("Speed", &format_speed(speed), false, p));
+        if ev.bytes_downloaded > 0 {
+            let bytes_label = if let Some(total) = ev.total_bytes {
+                format!(
+                    "{} / {}",
+                    format_bytes(ev.bytes_downloaded),
+                    format_bytes(total)
+                )
+            } else {
+                format_bytes(ev.bytes_downloaded)
+            };
+            content = content.child(kv_row("Downloaded", &bytes_label, false, p));
         }
-        if let Some(eta) = ev.eta_seconds {
-            content = content.child(kv_row("ETA", &format!("{eta}s"), false, p));
+        if job.state != JobState::Paused {
+            if let Some(speed) = ev.speed_bytes_per_sec {
+                content = content.child(kv_row("Speed", &format_speed(speed), false, p));
+            }
+            if let Some(eta) = ev.eta_seconds {
+                content = content.child(kv_row("ETA", &format!("{eta}s"), false, p));
+            }
         }
         if let Some(msg) = &ev.message {
             content = content.child(kv_row("Stream", msg, false, p));
@@ -139,6 +153,23 @@ fn job_inspector(
             .child(copy_path_button(output, "inspector-copy-job-path", p));
     }
     if is_active_job(job.state) {
+        if job.state == JobState::Paused {
+            actions = actions.child(
+                Button::new("Resume")
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(AppState::resume_selected_job)
+                    .build(p.k)
+                    .key("inspector-resume-job"),
+            );
+        } else if matches!(job.state, JobState::Downloading | JobState::Probing) {
+            actions = actions.child(
+                Button::new("Pause")
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(AppState::pause_selected_job)
+                    .build(p.k)
+                    .key("inspector-pause-job"),
+            );
+        }
         actions = actions.child(
             Button::new("Cancel")
                 .variant(ButtonVariant::Danger)

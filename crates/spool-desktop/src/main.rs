@@ -28,6 +28,9 @@ fn main() {
         ui::view,
     );
     spec.min_size = Some((METRICS.min_window_w, METRICS.min_window_h));
+    spec.setup = Some(|s, waker| {
+        s.set_waker(waker);
+    });
     spec.poll = Some(AppState::poll_backend);
     spec.fonts = rune_theme_opencode::FONTS;
     spec.families = rune_theme_opencode::FAMILIES;
