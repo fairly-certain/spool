@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux (guardrails & non-GUI crates)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run guardrail scripts
+        run: |
+          python3 scripts/check-rune-pins.py --self-test
+          python3 scripts/check-rune-pins.py
+          python3 scripts/check-path-deps.py
+          python3 scripts/check-design-tokens.py --self-test
+          python3 scripts/check-design-tokens.py
+          python3 scripts/check-crate-boundaries.py --self-test
+          python3 scripts/check-crate-boundaries.py
+          bash -n scripts/install-macos.sh scripts/install-linux.sh
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (non-GUI crates)
+        run: >-
+          cargo clippy --all-targets
+          -p spool-protocol
+          -p spool-core
+          -p spool-store
+          -p spool-engine
+          -p spool-cli
+          -- -D warnings
+
+      - name: Test (non-GUI crates)
+        run: >-
+          cargo test
+          -p spool-protocol
+          -p spool-core
+          -p spool-store
+          -p spool-engine
+          -p spool-cli
+
+  macos:
+    name: macOS (full workspace)
+    runs-on: macos-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run make check
+        run: make check

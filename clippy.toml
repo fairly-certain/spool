@@ -24,4 +24,5 @@ disallowed-methods = [
     { path = "std::process::Command::new", reason = "isolate subprocess execution in spool_engine" },
     { path = "std::thread::spawn", reason = "name the owner that joins or stops this thread" },
     { path = "std::thread::Builder::spawn", reason = "name the owner that joins or stops this thread" },
+    { path = "std::thread::yield_now", reason = "avoid busy-spin loops; block on a condvar, channel, or OS poll/accept" },
 ]

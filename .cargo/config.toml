@@ -1,7 +1,7 @@
-# Link x86_64 Linux stock builds with `mold` for faster incremental links while keeping cache
-# keys clean. Local `RUSTUP_TOOLCHAIN=ohm` dev goals override RUSTFLAGS in Makefile.
-[target.x86_64-unknown-linux-gnu]
-rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+# Linux devs who have `mold` installed can opt in for faster incremental links via:
+#   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+# or by adding `[target.x86_64-unknown-linux-gnu]` in `~/.cargo/config.toml`.
+# Local `RUSTUP_TOOLCHAIN=ohm` dev goals override RUSTFLAGS in Makefile.
 
 # SQLite counts its memory use under one lock for the whole process, so stores on several threads
 # wait for each other at every allocation. Nothing here reads the count. SQLite recommends this

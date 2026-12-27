@@ -64,18 +64,27 @@ case "$PROFILE" in
     ;;
 esac
 
-echo "Building $BIN_NAME and $CLI_BIN CLI ($PROFILE)..."
+VERSION="$(python3 - "$REPO_DIR/Cargo.toml" <<'PY'
+import sys
+import tomllib
+from pathlib import Path
+
+manifest = Path(sys.argv[1])
+data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+version = data.get("workspace", {}).get("package", {}).get("version")
+if not isinstance(version, str) or not version.strip():
+    raise SystemExit(f"Missing non-empty [workspace.package].version in {manifest}")
+print(version.strip())
+PY
+)"
+
+echo "Building $BIN_NAME and $CLI_BIN CLI ($PROFILE, v$VERSION)..."
 # Build separately so `spool` CLI does not unify GUI features with `spool-desktop`.
 # Cargo looks for its config from the current folder, not from --manifest-path, so pass it.
-if [[ "$CARGO_PROFILE" == "dev" ]]; then
+env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
   cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p "$BIN_NAME" --profile "$CARGO_PROFILE"
+env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
   cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p "$CLI_PKG" --profile "$CARGO_PROFILE"
-else
-  env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
-    cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p "$BIN_NAME" --profile "$CARGO_PROFILE"
-  env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
-    cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p "$CLI_PKG" --profile "$CARGO_PROFILE"
-fi
 
 BIN_PATH="$TARGET_DIR/$TARGET_SUBDIR/$BIN_NAME"
 CLI_BIN_PATH="$TARGET_DIR/$TARGET_SUBDIR/$CLI_BIN"
@@ -105,13 +114,15 @@ mkdir -p "$DESKTOP_DIR"
 DESKTOP_TMP="$DESKTOP_DIR/.${APP_ID}.desktop.new.$$"
 cat > "$DESKTOP_TMP" <<DESKTOP
 [Desktop Entry]
+Version=1.0
 Type=Application
 Name=Spool
-Exec=${BIN_DIR}/${BIN_NAME}
+Exec="${BIN_DIR}/${BIN_NAME}"
 Icon=spool
+Terminal=false
 Categories=AudioVideo;Network;Utility;
 StartupWMClass=spool-desktop
 DESKTOP
 mv -f "$DESKTOP_TMP" "$DESKTOP_FILE"
 
-echo "Installed $BIN_DIR/$BIN_NAME, $BIN_DIR/$CLI_BIN, and $DESKTOP_FILE ($PROFILE)."
+echo "Installed $BIN_DIR/$BIN_NAME, $BIN_DIR/$CLI_BIN (v$VERSION), and $DESKTOP_FILE ($PROFILE)."

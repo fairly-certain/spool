@@ -1,6 +1,6 @@
 # Spool — Local-first, agent-native media grabber, transcript store, and clip engine (Fairly Certain).
 
-.PHONY: run build fmt fmt-fix clippy test pins path-deps tokens scripts-test check snap snap-all install-cli install install-dev clean
+.PHONY: run build fmt fmt-fix clippy test pins path-deps tokens boundaries scripts-test check snap snap-all install-cli install install-dev clean
 
 UNAME_S := $(shell uname -s)
 CARGO ?= cargo
@@ -9,7 +9,7 @@ DIST_CARGO_ENV := env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR
 # Auto-wire Ohm's shared build directory and bundled wild linker on Linux x86_64 ONLY for pure
 # local development goals. Stock Rust, release/install, clean, and mixed invocations stay isolated
 # from Ohm env vars.
-OHM_DEV_GOALS := run build fmt fmt-fix clippy test pins path-deps tokens scripts-test check snap snap-all
+OHM_DEV_GOALS := run build fmt fmt-fix clippy test pins path-deps tokens boundaries scripts-test check snap snap-all
 ifeq ($(RUSTUP_TOOLCHAIN),ohm)
 ifneq ($(strip $(MAKECMDGOALS)),)
 ifeq ($(filter-out $(OHM_DEV_GOALS),$(MAKECMDGOALS)),)
@@ -60,10 +60,14 @@ path-deps:
 tokens:
 	python3 scripts/check-design-tokens.py
 
+boundaries:
+	python3 scripts/check-crate-boundaries.py
+
 scripts-test:
 	python3 scripts/check-design-tokens.py --self-test
+	python3 scripts/check-crate-boundaries.py --self-test
 
-check: pins path-deps tokens scripts-test fmt clippy test
+check: pins path-deps tokens boundaries scripts-test fmt clippy test
 
 snap:
 	$(CARGO) run -p spool-desktop -- --snap "$(SNAP_OUT)" --scene "$(SCENE)" --theme "$(THEME)"
