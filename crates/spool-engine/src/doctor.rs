@@ -1,7 +1,10 @@
 //! External tool resolution, health probing, and `yt-dlp` updates.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 use spool_protocol::{ToolKind, ToolStatus};
 
@@ -285,8 +288,8 @@ impl ToolDoctor {
     }
 
     /// Downloads the latest `yt-dlp` nightly standalone binary for the current OS into
-    /// `dest_dir`, marks it executable, atomically renames it into place, and verifies it
-    /// with `--version`.
+    /// `dest_dir`, marks it executable, verifies it with `--version`, and only then
+    /// atomically renames it into place so a working `yt-dlp` is never clobbered.
     #[expect(
         clippy::disallowed_methods,
         reason = "home(doctor-install): atomic binary install"
@@ -302,17 +305,23 @@ impl ToolDoctor {
             detail: err.to_string(),
         })?;
 
-        let tmp_path = dest_dir.join(format!(".yt-dlp.tmp.{}", std::process::id()));
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dest_dir.join(format!(".yt-dlp.tmp.{}.{}", std::process::id(), seq));
         let final_path = dest_dir.join("yt-dlp");
 
         let download_spec = CommandSpec {
             program: PathBuf::from("curl"),
             args: vec![
                 "-fsSL".to_owned(),
+                "--proto".to_owned(),
+                "=https".to_owned(),
+                "--proto-redir".to_owned(),
+                "=https".to_owned(),
                 "--max-time".to_owned(),
                 "120".to_owned(),
                 "-o".to_owned(),
                 tmp_path.display().to_string(),
+                "--".to_owned(),
                 url,
             ],
             cwd: None,
@@ -321,45 +330,51 @@ impl ToolDoctor {
             max_stderr_bytes: UPDATE_MAX_OUTPUT_BYTES,
         };
 
-        if let Err(err) = run_command(&download_spec, None) {
+        let result = (|| -> Result<(), EngineError> {
+            run_command(&download_spec, None)?;
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&tmp_path)
+                    .map_err(|err| EngineError::Io {
+                        context: format!("reading permissions on '{}'", tmp_path.display()),
+                        detail: err.to_string(),
+                    })?
+                    .permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&tmp_path, perms).map_err(|err| EngineError::Io {
+                    context: format!("setting executable mode on '{}'", tmp_path.display()),
+                    detail: err.to_string(),
+                })?;
+            }
+
+            let verify_spec = CommandSpec {
+                program: tmp_path.clone(),
+                args: vec!["--version".to_owned()],
+                cwd: None,
+                timeout: self.probe_timeout,
+                max_stdout_bytes: PROBE_MAX_OUTPUT_BYTES,
+                max_stderr_bytes: PROBE_MAX_OUTPUT_BYTES,
+            };
+            run_command(&verify_spec, None)?;
+
+            std::fs::rename(&tmp_path, &final_path).map_err(|err| EngineError::Io {
+                context: format!(
+                    "renaming '{}' to '{}'",
+                    tmp_path.display(),
+                    final_path.display()
+                ),
+                detail: err.to_string(),
+            })?;
+
+            Ok(())
+        })();
+
+        if let Err(err) = result {
             drop(std::fs::remove_file(&tmp_path));
             return Err(err);
         }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&tmp_path)
-                .map_err(|err| EngineError::Io {
-                    context: format!("reading permissions on '{}'", tmp_path.display()),
-                    detail: err.to_string(),
-                })?
-                .permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&tmp_path, perms).map_err(|err| EngineError::Io {
-                context: format!("setting executable mode on '{}'", tmp_path.display()),
-                detail: err.to_string(),
-            })?;
-        }
-
-        std::fs::rename(&tmp_path, &final_path).map_err(|err| EngineError::Io {
-            context: format!(
-                "renaming '{}' to '{}'",
-                tmp_path.display(),
-                final_path.display()
-            ),
-            detail: err.to_string(),
-        })?;
-
-        let verify_spec = CommandSpec {
-            program: final_path.clone(),
-            args: vec!["--version".to_owned()],
-            cwd: None,
-            timeout: self.probe_timeout,
-            max_stdout_bytes: PROBE_MAX_OUTPUT_BYTES,
-            max_stderr_bytes: PROBE_MAX_OUTPUT_BYTES,
-        };
-        run_command(&verify_spec, None)?;
 
         Ok(final_path)
     }

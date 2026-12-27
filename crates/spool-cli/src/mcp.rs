@@ -184,7 +184,17 @@ fn handle_tools_call(ops: &mut SpoolOps, id: Value, params: &Value) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return jsonrpc_error(id, ERR_INVALID_PARAMS, "tools/call requires a tool name");
     };
-    let args = params.get("arguments").unwrap_or(&Value::Null);
+    let args = match params.get("arguments") {
+        None | Some(Value::Null) => &Value::Null,
+        Some(val) if val.is_object() => val,
+        Some(_) => {
+            return jsonrpc_error(
+                id,
+                ERR_INVALID_PARAMS,
+                "tools/call arguments must be a JSON object",
+            );
+        }
+    };
 
     let result = match name {
         "spool_probe" => call_probe(ops, args),
@@ -208,7 +218,7 @@ fn handle_tools_call(ops: &mut SpoolOps, id: Value, params: &Value) -> Value {
 }
 
 fn parse_cookies_arg(args: &Value) -> Result<BrowserCookies, String> {
-    match opt_str(args, "cookies_from_browser") {
+    match opt_str(args, "cookies_from_browser")? {
         Some(raw) => BrowserCookies::parse(raw).ok_or_else(|| {
             format!(
                 "invalid cookies_from_browser '{raw}' (expected none, brave, chrome, firefox, safari, or edge)"
@@ -220,7 +230,7 @@ fn parse_cookies_arg(args: &Value) -> Result<BrowserCookies, String> {
 
 fn call_probe(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
     let url = req_str(args, "url")?;
-    let route = opt_str(args, "route");
+    let route = opt_str(args, "route")?;
     let cookies = parse_cookies_arg(args)?;
     let probe = ops.probe(url, route, cookies).map_err(|e| e.to_string())?;
     serde_json::to_value(probe).map_err(|e| e.to_string())
@@ -228,31 +238,31 @@ fn call_probe(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
 
 fn call_grab(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
     let url = req_str(args, "url")?;
-    let preset = match opt_str(args, "preset") {
+    let preset = match opt_str(args, "preset")? {
         Some(raw) => Preset::parse(raw).ok_or_else(|| format!("invalid preset '{raw}'"))?,
         None => Preset::Best,
     };
-    let quality = match opt_str(args, "quality") {
+    let quality = match opt_str(args, "quality")? {
         Some(raw) => {
             Some(VideoQuality::parse(raw).ok_or_else(|| format!("invalid quality '{raw}'"))?)
         }
         None => None,
     };
-    let output_format = match opt_str(args, "format") {
+    let output_format = match opt_str(args, "format")? {
         Some(raw) => {
             Some(OutputFormat::parse(raw).ok_or_else(|| format!("invalid format '{raw}'"))?)
         }
         None => None,
     };
-    let clip = match (opt_str(args, "clip_from"), opt_str(args, "clip_to")) {
+    let clip = match (opt_str(args, "clip_from")?, opt_str(args, "clip_to")?) {
         (Some(from), Some(to)) => Some((from, to)),
         (None, None) => None,
         _ => {
             return Err("both clip_from and clip_to must be provided together".to_owned());
         }
     };
-    let output_dir = opt_str(args, "output_dir").map(Path::new);
-    let route = opt_str(args, "route");
+    let output_dir = opt_str(args, "output_dir")?.map(Path::new);
+    let route = opt_str(args, "route")?;
     let cookies = parse_cookies_arg(args)?;
     let outcome = ops
         .grab(GrabRequest {
@@ -271,15 +281,15 @@ fn call_grab(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
 
 fn call_transcript(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
     let target = req_str(args, "target")?;
-    let language = opt_str(args, "language").unwrap_or("en");
-    let format = match opt_str(args, "format") {
+    let language = opt_str(args, "language")?.unwrap_or("en");
+    let format = match opt_str(args, "format")? {
         Some(raw) => {
             TranscriptFormat::parse(raw).ok_or_else(|| format!("invalid format '{raw}'"))?
         }
         None => TranscriptFormat::Text,
     };
     let max_chars = opt_usize(args, "max_chars")?;
-    let range = match (opt_str(args, "range_from"), opt_str(args, "range_to")) {
+    let range = match (opt_str(args, "range_from")?, opt_str(args, "range_to")?) {
         (Some(from), Some(to)) => Some((from, to)),
         (None, None) => None,
         _ => {
@@ -297,7 +307,7 @@ fn call_clip(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
     let target = req_str(args, "target")?;
     let from = req_str(args, "from")?;
     let to = req_str(args, "to")?;
-    let output = opt_str(args, "output_path").map(Path::new);
+    let output = opt_str(args, "output_path")?.map(Path::new);
     let clip = ops
         .clip(target, from, to, output)
         .map_err(|e| e.to_string())?;
@@ -322,7 +332,7 @@ fn call_frames(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
     let max_frames = opt_usize(args, "max_frames")?.unwrap_or(12);
     let width_u64 = opt_u64(args, "width")?.unwrap_or(1280);
     let width = u32::try_from(width_u64).map_err(|_| "width exceeds u32 range".to_owned())?;
-    let output_dir = opt_str(args, "output_dir").map(Path::new);
+    let output_dir = opt_str(args, "output_dir")?.map(Path::new);
 
     let outcome = ops
         .frames(
@@ -341,7 +351,7 @@ fn call_queue(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
     let action = req_str(args, "action")?;
     match action {
         "list" => {
-            let state = match opt_str(args, "state") {
+            let state = match opt_str(args, "state")? {
                 Some(raw) => {
                     Some(JobState::parse(raw).ok_or_else(|| format!("invalid job state '{raw}'"))?)
                 }
@@ -367,7 +377,7 @@ fn call_queue(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
             Ok(json!({ "job_id": job_id, "removed": removed }))
         }
         "clear" => {
-            let state = match opt_str(args, "state") {
+            let state = match opt_str(args, "state")? {
                 Some(raw) => {
                     Some(JobState::parse(raw).ok_or_else(|| format!("invalid job state '{raw}'"))?)
                 }
@@ -419,11 +429,11 @@ fn call_subs(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
     match action {
         "add" => {
             let url = req_str(args, "url")?;
-            let preset = match opt_str(args, "preset") {
+            let preset = match opt_str(args, "preset")? {
                 Some(raw) => Preset::parse(raw).ok_or_else(|| format!("invalid preset '{raw}'"))?,
                 None => Preset::Best,
             };
-            let title = opt_str(args, "title");
+            let title = opt_str(args, "title")?;
             let sub = ops
                 .subs_add(url, preset, title)
                 .map_err(|e| e.to_string())?;
@@ -440,8 +450,8 @@ fn call_subs(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
         }
         "poll" => {
             let limit = opt_usize(args, "limit")?.unwrap_or(10);
-            let route = opt_str(args, "route");
-            let grab = args.get("grab").and_then(Value::as_bool).unwrap_or(false);
+            let route = opt_str(args, "route")?;
+            let grab = opt_bool(args, "grab")?.unwrap_or(false);
             let report = ops
                 .subs_poll(limit, route, grab)
                 .map_err(|e| e.to_string())?;
@@ -454,7 +464,7 @@ fn call_subs(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
 }
 
 fn call_doctor(ops: &SpoolOps, args: &Value) -> Result<Value, String> {
-    let update = args.get("update").and_then(Value::as_bool).unwrap_or(false);
+    let update = opt_bool(args, "update")?.unwrap_or(false);
     let outcome = ops.doctor(update).map_err(|e| e.to_string())?;
     serde_json::to_value(outcome).map_err(|e| e.to_string())
 }
@@ -467,11 +477,23 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing required string parameter '{key}'"))
 }
 
-fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+fn opt_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            Ok((!trimmed.is_empty()).then_some(trimmed))
+        }
+        Some(_) => Err(format!("parameter '{key}' must be a string")),
+    }
+}
+
+fn opt_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("parameter '{key}' must be a boolean")),
+    }
 }
 
 fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>, String> {
@@ -560,6 +582,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "url": { "type": "string", "description": "HTTP(S) media URL to probe." },
+                    "route": { "type": "string", "description": "Optional proxy URL or named route (via SPOOL_ROUTE_<NAME>)." },
                     "cookies_from_browser": {
                         "type": "string",
                         "enum": ["none", "brave", "chrome", "firefox", "safari", "edge"],
@@ -595,6 +618,7 @@ fn tool_definitions() -> Value {
                     "clip_from": { "type": "string", "description": "Optional start timestamp (SS, MM:SS, or HH:MM:SS)." },
                     "clip_to": { "type": "string", "description": "Optional end timestamp (SS, MM:SS, or HH:MM:SS)." },
                     "output_dir": { "type": "string", "description": "Optional output directory override." },
+                    "route": { "type": "string", "description": "Optional proxy URL or named route (via SPOOL_ROUTE_<NAME>)." },
                     "cookies_from_browser": {
                         "type": "string",
                         "enum": ["none", "brave", "chrome", "firefox", "safari", "edge"],
@@ -723,7 +747,7 @@ fn tool_definitions() -> Value {
                     "url": { "type": "string", "description": "Channel or playlist URL (required for add)." },
                     "preset": {
                         "type": "string",
-                        "enum": ["best", "video1080p", "audio", "subs-only"],
+                        "enum": ["best", "video1080p", "audio", "subs-only", "clip"],
                         "description": "Download preset for the subscription (default: best)."
                     },
                     "title": { "type": "string", "description": "Optional display title for add." },
@@ -992,6 +1016,9 @@ mod tests {
                 id: job_id,
                 url: "https://example.com/watch?v=9".to_owned(),
                 preset: Preset::Best,
+                quality: None,
+                output_format: None,
+                cookies: BrowserCookies::None,
                 state: JobState::Queued,
                 source_agent: Some("claude".to_owned()),
                 media_id: None,
@@ -1070,6 +1097,9 @@ mod tests {
                 id: done_id,
                 url: "https://example.com/watch?v=10".to_owned(),
                 preset: Preset::Best,
+                quality: None,
+                output_format: None,
+                cookies: BrowserCookies::None,
                 state: JobState::Completed,
                 source_agent: None,
                 media_id: None,
@@ -1167,5 +1197,54 @@ mod tests {
             .collect();
         assert_eq!(lines[0]["error"]["code"], ERR_PARSE);
         assert_eq!(lines[1]["error"]["code"], ERR_METHOD_NOT_FOUND);
+    }
+
+    #[test]
+    fn mcp_schemas_and_strict_argument_types() {
+        let mut ops = make_test_ops();
+        let responses = run_rpc(
+            &mut ops,
+            &[
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": "spool_doctor", "arguments": "not-an-object" }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": { "name": "spool_doctor", "arguments": { "update": "yes" } }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_probe",
+                        "arguments": { "url": "https://example.com/v", "route": 123 }
+                    }
+                }),
+            ],
+        );
+
+        let tools = responses[0]["result"]["tools"].as_array().unwrap();
+        let probe = tools.iter().find(|t| t["name"] == "spool_probe").unwrap();
+        let grab = tools.iter().find(|t| t["name"] == "spool_grab").unwrap();
+        let subs = tools.iter().find(|t| t["name"] == "spool_subs").unwrap();
+        assert!(probe["inputSchema"]["properties"].get("route").is_some());
+        assert!(grab["inputSchema"]["properties"].get("route").is_some());
+        assert!(
+            subs["inputSchema"]["properties"]["preset"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("clip"))
+        );
+
+        assert_eq!(responses[1]["error"]["code"], ERR_INVALID_PARAMS);
+        assert_eq!(responses[2]["result"]["isError"], true);
+        assert_eq!(responses[3]["result"]["isError"], true);
     }
 }

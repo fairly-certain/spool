@@ -803,15 +803,18 @@ fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
                     let lines: Vec<String> = report
                         .items
                         .iter()
-                        .map(|item| {
-                            format!(
+                        .map(|item| match &item.error {
+                            Some(err) => {
+                                format!("{} error=\"{err}\" {}", item.subscription_id, item.url)
+                            }
+                            None => format!(
                                 "{} new={} skipped={} grabbed={} {}",
                                 item.subscription_id,
                                 item.new_entries.len(),
                                 item.skipped_existing,
                                 item.grabbed.len(),
                                 item.url
-                            )
+                            ),
                         })
                         .collect();
                     write_line(&lines.join("\n"))?;
@@ -821,7 +824,6 @@ fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
         },
         Command::Doctor { update } => {
             let outcome = ops.doctor(*update)?;
-            let update_failed = matches!(&outcome.update, Some(u) if !u.ok);
             if cli.json {
                 write_json_output(&outcome)?;
             } else {
@@ -861,10 +863,10 @@ fn dispatch(cli: &Cli, ops: &mut SpoolOps) -> Result<ExitCode, OpsError> {
                 }
                 write_line(&lines.join("\n"))?;
             }
-            Ok(if update_failed {
-                ExitCode::FAILURE
-            } else {
+            Ok(if outcome.ok {
                 ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
             })
         }
         Command::Mcp {
@@ -883,7 +885,7 @@ fn main() -> ExitCode {
     let mut ops = match open_ops(&cli) {
         Ok(ops) => ops,
         Err(err) => {
-            eprintln!("spool: {err}");
+            emit_error(&cli, &err);
             return ExitCode::FAILURE;
         }
     };
@@ -891,15 +893,19 @@ fn main() -> ExitCode {
     match dispatch(&cli, &mut ops) {
         Ok(code) => code,
         Err(err) => {
-            if cli.json {
-                let payload = serde_json::json!({ "ok": false, "error": err.to_string() });
-                if let Err(io_err) = write_line(&payload.to_string()) {
-                    eprintln!("spool: failed to write error JSON to stdout: {io_err}");
-                }
-            } else {
-                eprintln!("spool: {err}");
-            }
+            emit_error(&cli, &err);
             ExitCode::FAILURE
         }
+    }
+}
+
+fn emit_error(cli: &Cli, err: &OpsError) {
+    if cli.json {
+        let payload = serde_json::json!({ "ok": false, "error": err.to_string() });
+        if let Err(io_err) = write_line(&payload.to_string()) {
+            eprintln!("spool: failed to write error JSON to stdout: {io_err}");
+        }
+    } else {
+        eprintln!("spool: {err}");
     }
 }

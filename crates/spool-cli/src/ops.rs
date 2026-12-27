@@ -144,7 +144,18 @@ pub(crate) struct DoctorOutcome {
     pub update: Option<DoctorUpdateOutcome>,
 }
 
-/// Per-subscription poll summary in [`SubPollReport`].
+/// Result returned by [`SpoolOps::clip`].
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ClipOutcome {
+    pub id: ClipId,
+    pub media_id: Option<MediaId>,
+    pub start_seconds: u64,
+    pub end_seconds: u64,
+    pub file_path: String,
+    pub created_at_ms: i64,
+}
+
+/// Per-subscription poll summary in [`SubPollItem`].
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct SubPollItem {
     pub subscription_id: SubscriptionId,
@@ -153,6 +164,7 @@ pub(crate) struct SubPollItem {
     pub new_entries: Vec<PlaylistEntry>,
     pub skipped_existing: usize,
     pub grabbed: Vec<String>,
+    pub error: Option<String>,
 }
 
 /// Result returned by [`SpoolOps::subs_poll`].
@@ -328,6 +340,9 @@ impl SpoolOps {
             id: job_id,
             url: url.as_str().to_owned(),
             preset: req.preset,
+            quality: req.quality,
+            output_format: req.output_format,
+            cookies: req.cookies,
             state: JobState::Queued,
             source_agent: self.agent.clone(),
             media_id: None,
@@ -455,8 +470,28 @@ impl SpoolOps {
         let file_path_str = grab_result.file_path.map(|p| p.display().to_string());
         let media = if req.preset == Preset::SubsOnly {
             None
-        } else if let Some(ref path_str) = file_path_str {
-            let size_bytes = fs::metadata(path_str).map(|m| m.len()).unwrap_or(0);
+        } else {
+            let Some(ref path_str) = file_path_str else {
+                let msg = "yt-dlp exited successfully but did not report an output file path";
+                fail_job(msg);
+                return Err(OpsError::Engine(EngineError::ParseError {
+                    context: "yt-dlp output filepath".to_owned(),
+                    detail: msg.to_owned(),
+                }));
+            };
+            let meta = match fs::metadata(path_str) {
+                Ok(m) if m.is_file() => m,
+                Ok(_) => {
+                    let msg = format!("reported output path is not a file: {path_str}");
+                    fail_job(&msg);
+                    return Err(OpsError::NotFound(msg));
+                }
+                Err(err) => {
+                    let msg = format!("reported output file missing on disk ({path_str}): {err}");
+                    fail_job(&msg);
+                    return Err(OpsError::Io(err));
+                }
+            };
             let media_record = MediaRecord {
                 id: MediaId::new(),
                 url: url.as_str().to_owned(),
@@ -465,14 +500,12 @@ impl SpoolOps {
                 duration_seconds: probe.duration_seconds,
                 file_path: path_str.clone(),
                 codec: None,
-                size_bytes,
+                size_bytes: meta.len(),
                 thumbnail_path,
                 created_at_ms: now_ms(),
             };
             self.store.insert_media(&media_record)?;
             Some(media_record)
-        } else {
-            None
         };
 
         let job = self.store.transition_job(
@@ -519,11 +552,13 @@ impl SpoolOps {
 
         let (media_id, resolved_lang, all_segments) = if let Ok(uuid) = Uuid::parse_str(trimmed) {
             let id = MediaId(uuid);
-            let record = self
-                .store
-                .get_transcript(id, Some(language))?
-                .or(self.store.get_transcript(id, None)?)
-                .ok_or_else(|| OpsError::NotFound(format!("no cached transcript for {id}")))?;
+            let record = match self.store.get_transcript(id, Some(language))? {
+                Some(found) => found,
+                None => self
+                    .store
+                    .get_transcript(id, None)?
+                    .ok_or_else(|| OpsError::NotFound(format!("no cached transcript for {id}")))?,
+            };
             (Some(id), record.language, record.segments)
         } else {
             let url = validate_media_url(trimmed)?;
@@ -593,7 +628,7 @@ impl SpoolOps {
         from: &str,
         to: &str,
         output: Option<&Path>,
-    ) -> Result<ClipRecord, OpsError> {
+    ) -> Result<ClipOutcome, OpsError> {
         let start_sec = parse_timestamp_seconds(from)?;
         let end_sec = parse_timestamp_seconds(to)?;
         let (media_id, input_path, duration) = self.resolve_media_target(target)?;
@@ -621,22 +656,29 @@ impl SpoolOps {
             None,
         )?;
 
-        let clip = ClipRecord {
+        let outcome = ClipOutcome {
             id: ClipId::new(),
-            media_id: media_id.unwrap_or_default(),
+            media_id,
             start_seconds: start_sec,
             end_seconds: end_sec,
             file_path: output_path.display().to_string(),
             created_at_ms: now_ms(),
         };
 
-        if media_id.is_some() {
-            self.store.insert_clip(&clip)?;
+        if let Some(id) = media_id {
+            self.store.insert_clip(&ClipRecord {
+                id: outcome.id,
+                media_id: id,
+                start_seconds: outcome.start_seconds,
+                end_seconds: outcome.end_seconds,
+                file_path: outcome.file_path.clone(),
+                created_at_ms: outcome.created_at_ms,
+            })?;
         }
 
         notify_desktop(&self.paths);
 
-        Ok(clip)
+        Ok(outcome)
     }
 
     /// Extracts bounded JPEG keyframes from a library item or local media file.
@@ -881,52 +923,71 @@ impl SpoolOps {
         let mut items = Vec::with_capacity(subs.len());
 
         for sub in subs {
-            let sub_url = validate_media_url(&sub.url)?;
-            let entries = spool_engine::list_playlist_entries(
-                &yt_dlp,
-                &sub_url,
-                limit,
-                proxy.as_deref(),
-                None,
-            )?;
+            let poll_res = (|| -> Result<(Vec<PlaylistEntry>, usize, Vec<String>), OpsError> {
+                let sub_url = validate_media_url(&sub.url)?;
+                let entries = spool_engine::list_playlist_entries(
+                    &yt_dlp,
+                    &sub_url,
+                    limit,
+                    proxy.as_deref(),
+                    None,
+                )?;
 
-            let mut new_entries = Vec::new();
-            let mut skipped_existing = 0usize;
-            for entry in entries {
-                if self.store.has_media_url(&entry.url)? {
-                    skipped_existing += 1;
-                } else {
-                    new_entries.push(entry);
+                let mut new_entries = Vec::new();
+                let mut skipped_existing = 0usize;
+                for entry in entries {
+                    if self.store.has_media_url(&entry.url)? {
+                        skipped_existing += 1;
+                    } else {
+                        new_entries.push(entry);
+                    }
+                }
+
+                let mut grabbed = Vec::new();
+                if grab {
+                    for entry in &new_entries {
+                        let outcome = self.grab(GrabRequest {
+                            url: &entry.url,
+                            preset: sub.preset,
+                            quality: None,
+                            output_format: None,
+                            clip: None,
+                            output_dir: None,
+                            route,
+                            cookies: BrowserCookies::None,
+                        })?;
+                        grabbed.push(outcome.file_path.unwrap_or_else(|| entry.url.clone()));
+                    }
+                }
+
+                self.store.mark_subscription_checked(sub.id, now_ms())?;
+                Ok((new_entries, skipped_existing, grabbed))
+            })();
+
+            match poll_res {
+                Ok((new_entries, skipped_existing, grabbed)) => {
+                    items.push(SubPollItem {
+                        subscription_id: sub.id,
+                        url: sub.url,
+                        title: sub.title,
+                        new_entries,
+                        skipped_existing,
+                        grabbed,
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    items.push(SubPollItem {
+                        subscription_id: sub.id,
+                        url: sub.url,
+                        title: sub.title,
+                        new_entries: Vec::new(),
+                        skipped_existing: 0,
+                        grabbed: Vec::new(),
+                        error: Some(err.to_string()),
+                    });
                 }
             }
-
-            let mut grabbed = Vec::new();
-            if grab {
-                for entry in &new_entries {
-                    let outcome = self.grab(GrabRequest {
-                        url: &entry.url,
-                        preset: sub.preset,
-                        quality: None,
-                        output_format: None,
-                        clip: None,
-                        output_dir: None,
-                        route,
-                        cookies: BrowserCookies::None,
-                    })?;
-                    grabbed.push(outcome.file_path.unwrap_or_else(|| entry.url.clone()));
-                }
-            }
-
-            self.store.mark_subscription_checked(sub.id, now_ms())?;
-
-            items.push(SubPollItem {
-                subscription_id: sub.id,
-                url: sub.url,
-                title: sub.title,
-                new_entries,
-                skipped_existing,
-                grabbed,
-            });
         }
 
         notify_desktop(&self.paths);

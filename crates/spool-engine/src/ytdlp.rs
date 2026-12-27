@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -19,10 +19,15 @@ use crate::process::{
 };
 
 const PROGRESS_PREFIX: &str = "spool-progress:";
+const FILEPATH_PREFIX: &str = "spool-filepath:";
+const FILEPATH_PRINT_TEMPLATE: &str = "after_move:spool-filepath:%(filepath)j";
 const SUBTITLE_TIMEOUT: Duration = Duration::from_secs(120);
 const PLAYLIST_TIMEOUT: Duration = Duration::from_secs(120);
 const THUMBNAIL_TIMEOUT: Duration = Duration::from_secs(20);
 const THUMBNAIL_MAX_BYTES: &str = "5242880";
+const THUMBNAIL_MAX_BYTES_U64: u64 = 5 * 1024 * 1024;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Subtitle payload returned by [`fetch_subtitles`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,10 +47,40 @@ pub struct GrabResult {
 /// Deterministic `yt-dlp --progress-template` format parsed by [`parse_progress_line`].
 pub const PROGRESS_TEMPLATE: &str = "spool-progress:%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s";
 
-/// Inserts `--proxy <proxy>` before the `--` separator when `proxy` is `Some` and non-empty.
+fn validate_option_value<'a>(raw: &'a str, label: &str) -> Result<&'a str, EngineError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.chars().any(char::is_control) {
+        return Err(EngineError::InvalidArgument(format!(
+            "{label} must be non-empty, must not start with '-', and must not contain control characters"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn validate_optional_proxy(proxy: Option<&str>) -> Result<Option<&str>, EngineError> {
+    match proxy {
+        Some(raw) if !raw.trim().is_empty() => Ok(Some(validate_option_value(raw, "proxy")?)),
+        _ => Ok(None),
+    }
+}
+
+fn validate_optional_ffmpeg(ffmpeg_path: Option<&Path>) -> Result<Option<&Path>, EngineError> {
+    let Some(path) = ffmpeg_path.filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(None);
+    };
+    let raw = path.display().to_string();
+    let _ = validate_option_value(&raw, "ffmpeg location")?;
+    Ok(Some(path))
+}
+
+/// Inserts `--proxy <proxy>` before the `--` separator when `proxy` is `Some`, non-empty,
+/// does not start with `-`, and contains no control characters.
 #[must_use]
 pub fn with_proxy_arg(mut args: Vec<String>, proxy: Option<&str>) -> Vec<String> {
-    let Some(proxy) = proxy.map(str::trim).filter(|p| !p.is_empty()) else {
+    let Some(proxy) = proxy
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && !p.starts_with('-') && !p.chars().any(char::is_control))
+    else {
         return args;
     };
     let insert_at = args
@@ -72,10 +107,17 @@ pub fn with_cookies_from_browser(mut args: Vec<String>, cookies: BrowserCookies)
     args
 }
 
-/// Inserts `--ffmpeg-location <path>` before the `--` separator when `ffmpeg_path` is `Some`.
+/// Inserts `--ffmpeg-location <path>` before the `--` separator when `ffmpeg_path` is `Some`,
+/// non-empty, does not start with `-`, and contains no control characters.
 #[must_use]
 pub fn with_ffmpeg_location(mut args: Vec<String>, ffmpeg_path: Option<&Path>) -> Vec<String> {
-    let Some(path) = ffmpeg_path.filter(|p| !p.as_os_str().is_empty()) else {
+    let Some(path) = ffmpeg_path.filter(|p| {
+        if p.as_os_str().is_empty() {
+            return false;
+        }
+        let s = p.display().to_string();
+        !s.starts_with('-') && !s.chars().any(char::is_control)
+    }) else {
         return args;
     };
     let insert_at = args
@@ -133,15 +175,22 @@ pub fn list_playlist_entries(
     proxy: Option<&str>,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<PlaylistEntry>, EngineError> {
+    let safe_proxy = validate_optional_proxy(proxy)?;
     let spec = CommandSpec {
         program: yt_dlp_path.to_path_buf(),
-        args: build_playlist_args(url, limit, proxy),
+        args: build_playlist_args(url, limit, safe_proxy),
         cwd: None,
         timeout: PLAYLIST_TIMEOUT,
         max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
         max_stderr_bytes: DEFAULT_MAX_STDERR_BYTES,
     };
     let output = run_command(&spec, cancel)?;
+    if output.stdout_truncated {
+        return Err(EngineError::ParseError {
+            context: "yt-dlp --flat-playlist output".to_owned(),
+            detail: "output truncated".to_owned(),
+        });
+    }
     Ok(parse_playlist_ndjson(&output.stdout))
 }
 
@@ -188,6 +237,8 @@ pub fn build_format_args(
             "--skip-download".to_owned(),
             "--write-sub".to_owned(),
             "--write-auto-sub".to_owned(),
+            "--sub-format".to_owned(),
+            "vtt/srt/best".to_owned(),
         ];
     }
 
@@ -206,6 +257,9 @@ pub fn build_format_args(
             args.push(fmt.as_str().to_owned());
             args.push("--audio-quality".to_owned());
             args.push("0".to_owned());
+        } else if preset == Preset::Audio {
+            args.push("--audio-format".to_owned());
+            args.push("mp3".to_owned());
         }
         return args;
     }
@@ -333,25 +387,7 @@ pub fn build_grab_args_with_js_runtime(
         args.push(format!("{}:{}", tool.binary_name(), path.display()));
     }
 
-    match preset {
-        Preset::Best | Preset::Clip => {}
-        Preset::Video1080p => {
-            args.push("-f".to_owned());
-            args.push("bv*[height<=1080]+ba/b[height<=1080]/b".to_owned());
-        }
-        Preset::Audio => {
-            args.push("-x".to_owned());
-            args.push("--audio-format".to_owned());
-            args.push("mp3".to_owned());
-        }
-        Preset::SubsOnly => {
-            args.push("--skip-download".to_owned());
-            args.push("--write-subs".to_owned());
-            args.push("--write-auto-subs".to_owned());
-            args.push("--sub-format".to_owned());
-            args.push("vtt/srt/best".to_owned());
-        }
-    }
+    args.extend(build_format_args(preset, None, None));
 
     if let Some((start_sec, end_sec)) = clip {
         args.push("--download-sections".to_owned());
@@ -589,15 +625,22 @@ pub fn probe_url_with_options(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Result<MediaProbe, EngineError> {
+    let safe_proxy = validate_optional_proxy(proxy)?;
     let spec = CommandSpec {
         program: yt_dlp.to_path_buf(),
-        args: with_cookies_from_browser(with_proxy_arg(build_probe_args(url), proxy), cookies),
+        args: with_cookies_from_browser(with_proxy_arg(build_probe_args(url), safe_proxy), cookies),
         cwd: None,
         timeout,
         max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
         max_stderr_bytes: DEFAULT_MAX_STDERR_BYTES,
     };
     let output = run_command(&spec, cancel)?;
+    if output.stdout_truncated {
+        return Err(EngineError::ParseError {
+            context: "yt-dlp --dump-json output".to_owned(),
+            detail: "output truncated".to_owned(),
+        });
+    }
     parse_probe_json(&output.stdout)
 }
 
@@ -733,17 +776,19 @@ pub fn grab_url_routed_with_js_runtime<F>(
 where
     F: FnMut(ProgressEvent),
 {
+    let safe_proxy = validate_optional_proxy(proxy)?;
+    let safe_ffmpeg = validate_optional_ffmpeg(ffmpeg_path)?;
     let mut args = with_ffmpeg_location(
         with_proxy_arg(
             build_grab_args_with_js_runtime(url, preset, output_dir, clip, js_runtime),
-            proxy,
+            safe_proxy,
         ),
-        ffmpeg_path,
+        safe_ffmpeg,
     );
     let insert_at = args.len().saturating_sub(2);
     args.insert(insert_at, "--no-simulate".to_owned());
     args.insert(insert_at + 1, "--print".to_owned());
-    args.insert(insert_at + 2, "after_move:filepath".to_owned());
+    args.insert(insert_at + 2, FILEPATH_PRINT_TEMPLATE.to_owned());
 
     let spec = CommandSpec {
         program: yt_dlp.to_path_buf(),
@@ -833,6 +878,8 @@ pub fn grab_url_with_cookies<F>(
 where
     F: FnMut(ProgressEvent),
 {
+    let safe_proxy = validate_optional_proxy(proxy)?;
+    let safe_ffmpeg = validate_optional_ffmpeg(ffmpeg_path)?;
     let mut args = with_cookies_from_browser(
         build_grab_args_full(
             url,
@@ -842,15 +889,15 @@ where
             output_dir,
             clip,
             js_runtime,
-            ffmpeg_path,
-            proxy,
+            safe_ffmpeg,
+            safe_proxy,
         ),
         cookies,
     );
     let insert_at = args.len().saturating_sub(2);
     args.insert(insert_at, "--no-simulate".to_owned());
     args.insert(insert_at + 1, "--print".to_owned());
-    args.insert(insert_at + 2, "after_move:filepath".to_owned());
+    args.insert(insert_at + 2, FILEPATH_PRINT_TEMPLATE.to_owned());
 
     let spec = CommandSpec {
         program: yt_dlp.to_path_buf(),
@@ -870,9 +917,21 @@ where
     Ok(GrabResult { output, file_path })
 }
 
-/// Extracts the final downloaded filepath from `yt-dlp --print after_move:filepath` stdout.
+/// Extracts the final downloaded filepath from `yt-dlp --print after_move:spool-filepath:%(filepath)j` stdout.
+///
+/// Prefers the exact `spool-filepath:` JSON-encoded sentinel so filenames starting with `[` or
+/// containing spaces/brackets round-trip losslessly, falling back to plain lines when absent.
 #[must_use]
 pub fn parse_filepath_from_stdout(stdout: &str) -> Option<PathBuf> {
+    for line in stdout.lines().rev() {
+        let trimmed = line.trim();
+        if let Some(json_str) = trimmed.strip_prefix(FILEPATH_PREFIX)
+            && let Ok(path) = serde_json::from_str::<String>(json_str.trim())
+            && !path.is_empty()
+        {
+            return Some(PathBuf::from(path));
+        }
+    }
     stdout
         .lines()
         .map(str::trim)
@@ -932,11 +991,12 @@ pub fn fetch_subtitles_with_cookies(
     cookies: BrowserCookies,
     cancel: Option<&AtomicBool>,
 ) -> Result<FetchedSubtitles, EngineError> {
+    let valid_lang = spool_core::validate_sub_langs(language)?;
     let output_template = work_dir.join("%(id)s.%(ext)s");
     let spec = CommandSpec {
         program: yt_dlp_path.to_path_buf(),
         args: with_cookies_from_browser(
-            build_subtitle_args_with_js_runtime(url, language, &output_template, js_runtime),
+            build_subtitle_args_with_js_runtime(url, valid_lang, &output_template, js_runtime),
             cookies,
         ),
         cwd: None,
@@ -983,9 +1043,10 @@ pub fn fetch_thumbnail(thumbnail_url: &str, dest_path: &Path) -> Result<PathBuf,
         })?;
     }
 
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_name = match dest_path.file_name().and_then(std::ffi::OsStr::to_str) {
-        Some(name) => format!("{name}.tmp.{}", std::process::id()),
-        None => format!("thumb.tmp.{}", std::process::id()),
+        Some(name) => format!("{name}.tmp.{}.{seq}", std::process::id()),
+        None => format!("thumb.tmp.{}.{seq}", std::process::id()),
     };
     let tmp_path = dest_path.with_file_name(tmp_name);
 
@@ -993,6 +1054,10 @@ pub fn fetch_thumbnail(thumbnail_url: &str, dest_path: &Path) -> Result<PathBuf,
         program: PathBuf::from("curl"),
         args: vec![
             "-fsSL".to_owned(),
+            "--proto".to_owned(),
+            "=http,https".to_owned(),
+            "--proto-redir".to_owned(),
+            "=http,https".to_owned(),
             "--max-time".to_owned(),
             "15".to_owned(),
             "--max-filesize".to_owned(),
@@ -1011,6 +1076,26 @@ pub fn fetch_thumbnail(thumbnail_url: &str, dest_path: &Path) -> Result<PathBuf,
     if let Err(err) = run_command(&spec, None) {
         drop(std::fs::remove_file(&tmp_path));
         return Err(err);
+    }
+
+    let size_bytes = match std::fs::metadata(&tmp_path) {
+        Ok(meta) => meta.len(),
+        Err(err) => {
+            drop(std::fs::remove_file(&tmp_path));
+            return Err(EngineError::Io {
+                context: format!("inspecting thumbnail '{}'", tmp_path.display()),
+                detail: err.to_string(),
+            });
+        }
+    };
+    if size_bytes > THUMBNAIL_MAX_BYTES_U64 {
+        drop(std::fs::remove_file(&tmp_path));
+        return Err(EngineError::Io {
+            context: format!("validating thumbnail '{}'", tmp_path.display()),
+            detail: format!(
+                "thumbnail size {size_bytes} bytes exceeds {THUMBNAIL_MAX_BYTES_U64} byte limit"
+            ),
+        });
     }
 
     if let Err(err) = std::fs::rename(&tmp_path, dest_path) {
@@ -1264,15 +1349,25 @@ mod tests {
     }
 
     #[test]
-    fn parse_filepath_from_stdout_skips_progress_and_status_lines() {
+    fn parse_filepath_from_stdout_prefers_json_sentinel_with_brackets_and_spaces() {
         let stdout = "\
+[youtube] Extracting URL: https://example.com/watch?v=1
+spool-progress:finished|1024|1024|NA|NA|NA
+spool-filepath:\"/tmp/out/[2026] Sample Video (HD).mp4\"
+";
+        assert_eq!(
+            parse_filepath_from_stdout(stdout),
+            Some(PathBuf::from("/tmp/out/[2026] Sample Video (HD).mp4"))
+        );
+
+        let fallback = "\
 [youtube] Extracting URL: https://example.com/watch?v=1
 spool-progress:downloading|512|1024|NA|100|5
 spool-progress:finished|1024|1024|NA|NA|NA
 /tmp/out/Sample Video.mp4
 ";
         assert_eq!(
-            parse_filepath_from_stdout(stdout),
+            parse_filepath_from_stdout(fallback),
             Some(PathBuf::from("/tmp/out/Sample Video.mp4"))
         );
         assert_eq!(parse_filepath_from_stdout("[download] done\n"), None);
@@ -1498,7 +1593,18 @@ not json at all
                 Some(VideoQuality::Fhd1080p),
                 Some(OutputFormat::Mp4)
             ),
-            vec!["--skip-download", "--write-sub", "--write-auto-sub"]
+            vec![
+                "--skip-download",
+                "--write-sub",
+                "--write-auto-sub",
+                "--sub-format",
+                "vtt/srt/best",
+            ]
+        );
+
+        assert_eq!(
+            build_format_args(Preset::Audio, None, None),
+            vec!["-f", "bestaudio/best", "-x", "--audio-format", "mp3",]
         );
     }
 

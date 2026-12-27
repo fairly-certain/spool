@@ -87,16 +87,14 @@ pub fn read_url_from_shelf(shelf_bin: &Path) -> Result<String, EngineError> {
     parse_first_url_from_shelf_json(&output.stdout)
 }
 
-/// Sends text to Shelf via `shelf put --title <label> --text <text>`.
+/// Sends text to Shelf via `shelf put --title=<label> --text=<text>`.
 pub fn send_text_to_shelf(shelf_bin: &Path, text: &str, label: &str) -> Result<(), EngineError> {
     let spec = CommandSpec {
         program: shelf_bin.to_path_buf(),
         args: vec![
             "put".to_owned(),
-            "--title".to_owned(),
-            label.to_owned(),
-            "--text".to_owned(),
-            text.to_owned(),
+            format!("--title={label}"),
+            format!("--text={text}"),
         ],
         cwd: None,
         timeout: SHELF_TIMEOUT,
@@ -115,9 +113,12 @@ pub fn run_offload_grab(
     preset: Preset,
 ) -> Result<String, EngineError> {
     let provider_trimmed = provider.trim();
-    if provider_trimmed.is_empty() || provider_trimmed.chars().any(char::is_control) {
+    if provider_trimmed.is_empty()
+        || provider_trimmed.starts_with('-')
+        || provider_trimmed.chars().any(char::is_control)
+    {
         return Err(EngineError::InvalidArgument(
-            "offload provider must be non-empty and free of control characters".to_owned(),
+            "offload provider must be non-empty, must not start with '-', and must be free of control characters".to_owned(),
         ));
     }
 
@@ -288,5 +289,12 @@ EOF
 
         let err = read_url_from_shelf(&script_path).unwrap_err();
         assert!(matches!(err, EngineError::ParseError { .. }));
+    }
+
+    #[test]
+    fn run_offload_grab_rejects_leading_dash_provider() {
+        let url = Url::parse("https://example.com/watch?v=1").unwrap();
+        let err = run_offload_grab(Path::new("sw"), "--exec=id", &url, Preset::Best).unwrap_err();
+        assert!(matches!(err, EngineError::InvalidArgument(_)));
     }
 }

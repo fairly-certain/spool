@@ -31,6 +31,16 @@ impl Default for FrameExtractOptions {
     }
 }
 
+fn validate_ffmpeg_path(path: &Path, label: &str) -> Result<String, EngineError> {
+    let raw = path.display().to_string();
+    if raw.is_empty() || raw.starts_with('-') || raw.chars().any(char::is_control) {
+        return Err(EngineError::InvalidArgument(format!(
+            "{label} must be non-empty, must not start with '-', and must not contain control characters"
+        )));
+    }
+    Ok(raw)
+}
+
 /// Builds `ffmpeg` arguments for stream-copying a validated `[start_sec, end_sec]` clip.
 pub fn build_clip_args(
     input: &Path,
@@ -39,21 +49,25 @@ pub fn build_clip_args(
     end_sec: u64,
 ) -> Result<Vec<String>, EngineError> {
     validate_clip_range(start_sec, end_sec, None)?;
+    let input_str = validate_ffmpeg_path(input, "input path")?;
+    let output_str = validate_ffmpeg_path(output, "output path")?;
 
     Ok(vec![
         "-hide_banner".to_owned(),
         "-loglevel".to_owned(),
         "error".to_owned(),
         "-y".to_owned(),
+        "-protocol_whitelist".to_owned(),
+        "file".to_owned(),
         "-ss".to_owned(),
         start_sec.to_string(),
         "-to".to_owned(),
         end_sec.to_string(),
         "-i".to_owned(),
-        input.display().to_string(),
+        input_str,
         "-c".to_owned(),
         "copy".to_owned(),
-        output.display().to_string(),
+        output_str,
     ])
 }
 
@@ -73,6 +87,8 @@ pub fn build_frames_args(
             "width must be at least 1".to_owned(),
         ));
     }
+    let input_str = validate_ffmpeg_path(input, "input path")?;
+    let output_str = validate_ffmpeg_path(output_pattern, "output pattern")?;
 
     let scale = format!("scale='min({},iw)':-2", opts.width);
     let mut args = vec![
@@ -80,8 +96,10 @@ pub fn build_frames_args(
         "-loglevel".to_owned(),
         "error".to_owned(),
         "-y".to_owned(),
+        "-protocol_whitelist".to_owned(),
+        "file".to_owned(),
         "-i".to_owned(),
-        input.display().to_string(),
+        input_str,
     ];
 
     if !opts.timestamps_seconds.is_empty() {
@@ -95,12 +113,18 @@ pub fn build_frames_args(
         let expr = opts
             .timestamps_seconds
             .iter()
-            .map(|ts| format!("lt(prev_t\\,{ts})*gte(t\\,{ts})"))
+            .map(|ts| {
+                if *ts == 0 {
+                    "eq(n\\,0)".to_owned()
+                } else {
+                    format!("lt(prev_t\\,{ts})*gte(t\\,{ts})")
+                }
+            })
             .collect::<Vec<_>>()
             .join("+");
         args.push("-vf".to_owned());
         args.push(format!("select='{expr}',{scale}"));
-        args.push("-vsync".to_owned());
+        args.push("-fps_mode".to_owned());
         args.push("vfr".to_owned());
         args.push("-frames:v".to_owned());
         args.push(opts.timestamps_seconds.len().to_string());
@@ -121,7 +145,7 @@ pub fn build_frames_args(
         args.push(opts.max_frames.to_string());
     }
 
-    args.push(output_pattern.display().to_string());
+    args.push(output_str);
     Ok(args)
 }
 
@@ -216,5 +240,55 @@ mod tests {
             .expect("interval options succeed");
         assert!(args.contains(&"fps=1/15,scale='min(640,iw)':-2".to_owned()));
         assert!(args.contains(&"6".to_owned()));
+    }
+
+    #[test]
+    fn frames_args_use_fps_mode_vfr_and_special_case_timestamp_zero() {
+        let opts = FrameExtractOptions {
+            every_seconds: None,
+            timestamps_seconds: vec![0, 5],
+            max_frames: 4,
+            width: 1280,
+        };
+        let args = build_frames_args(Path::new("in.mp4"), Path::new("frame-%02d.jpg"), &opts)
+            .expect("timestamp zero succeeds");
+        assert!(args.windows(2).any(|w| w == ["-fps_mode", "vfr"]));
+        assert!(!args.contains(&"-vsync".to_owned()));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["-protocol_whitelist", "file"])
+        );
+        assert!(
+            args.iter()
+                .any(|a| a.contains("eq(n\\,0)+lt(prev_t\\,5)*gte(t\\,5)"))
+        );
+    }
+
+    #[test]
+    fn ffmpeg_args_reject_leading_dash_and_control_chars() {
+        assert!(matches!(
+            build_clip_args(Path::new("-malicious.mp4"), Path::new("out.mp4"), 0, 5),
+            Err(EngineError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            build_clip_args(Path::new("in.mp4"), Path::new("-out.mp4"), 0, 5),
+            Err(EngineError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            build_frames_args(
+                Path::new("-malicious.mp4"),
+                Path::new("frame-%02d.jpg"),
+                &FrameExtractOptions::default(),
+            ),
+            Err(EngineError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            build_frames_args(
+                Path::new("in.mp4"),
+                Path::new("bad\nname.jpg"),
+                &FrameExtractOptions::default(),
+            ),
+            Err(EngineError::InvalidArgument(_))
+        ));
     }
 }

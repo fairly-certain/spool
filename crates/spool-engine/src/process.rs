@@ -14,6 +14,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(15);
 const KILL_GRACE_PERIOD: Duration = Duration::from_millis(250);
 const READ_CHUNK_BYTES: usize = 8 * 1024;
 const MAX_PENDING_LINE_BYTES: usize = 64 * 1024;
+const MAX_BUFFERED_LINES: usize = 4096;
 
 /// Default maximum stdout captured per command (16 MiB).
 pub const DEFAULT_MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
@@ -110,7 +111,7 @@ where
         detail: err.to_string(),
     })?;
 
-    let (line_tx, line_rx) = mpsc::channel::<String>();
+    let (line_tx, line_rx) = mpsc::sync_channel::<String>(MAX_BUFFERED_LINES);
 
     let stdout_handle = child.stdout.take().map(|stdout| {
         let max_bytes = spec.max_stdout_bytes;
@@ -203,7 +204,7 @@ fn join_capture(handle: Option<JoinHandle<StreamCapture>>) -> StreamCapture {
 fn read_bounded_stream<R: Read>(
     mut reader: R,
     max_bytes: usize,
-    line_tx: Option<mpsc::Sender<String>>,
+    line_tx: Option<mpsc::SyncSender<String>>,
 ) -> StreamCapture {
     let mut buf = [0u8; READ_CHUNK_BYTES];
     let mut captured = Vec::new();
@@ -243,7 +244,7 @@ fn read_bounded_stream<R: Read>(
             pending_line.pop();
         }
         let line = String::from_utf8_lossy(&pending_line).into_owned();
-        drop(tx.send(line));
+        drop(tx.try_send(line));
     }
 
     StreamCapture {
@@ -252,7 +253,7 @@ fn read_bounded_stream<R: Read>(
     }
 }
 
-fn forward_lines(tx: &mpsc::Sender<String>, pending: &mut Vec<u8>, chunk: &[u8]) {
+fn forward_lines(tx: &mpsc::SyncSender<String>, pending: &mut Vec<u8>, chunk: &[u8]) {
     let mut start = 0;
     for (idx, &byte) in chunk.iter().enumerate() {
         if byte == b'\n' {
@@ -262,7 +263,7 @@ fn forward_lines(tx: &mpsc::Sender<String>, pending: &mut Vec<u8>, chunk: &[u8])
             }
             let line = String::from_utf8_lossy(pending).into_owned();
             pending.clear();
-            drop(tx.send(line));
+            drop(tx.try_send(line));
             start = idx + 1;
         }
     }
@@ -286,15 +287,21 @@ fn terminate_child(child: &mut Child) {
     signal_process_group(child, false);
 
     let grace_start = Instant::now();
+    let mut child_exited = false;
     while grace_start.elapsed() < KILL_GRACE_PERIOD {
         if let Ok(Some(_status)) = child.try_wait() {
-            return;
+            child_exited = true;
+            break;
         }
         std::thread::sleep(POLL_INTERVAL);
     }
 
+    // Always SIGKILL the process group even if the direct child exited early,
+    // so surviving grandchildren holding inherited pipe FDs cannot deadlock join_capture.
     signal_process_group(child, true);
-    drop(child.wait());
+    if !child_exited {
+        drop(child.wait());
+    }
 }
 
 #[cfg(unix)]
