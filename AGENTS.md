@@ -15,12 +15,17 @@ All workspace crates inherit `[lints] workspace = true`, which enforces `unsafe_
 - `spool-desktop`: native Rune UI binary using `rune-kit` and `rune-theme-opencode`.
 
 ## Build & Check Loop (Ohm)
-- Run `RUSTUP_TOOLCHAIN=ohm make check` for local development (`pins`, `path-deps`, `tokens`, `boundaries`, `scripts-test`, `fmt`, `clippy`, `test`).
+- Run `make hooks` once per checkout to enable `.githooks/pre-commit`.
+- Run `RUSTUP_TOOLCHAIN=ohm make check` for local development (`pins`, `path-deps`, `tokens`, `boundaries`, `hygiene`, `scripts-test`, `ast-grep`, `ruff`, `shellcheck`, `fmt`, `clippy`, `test`).
+- Run `make deny` for `cargo-deny` licence, advisory, ban, and source checks (`deny.toml`), and `make planted` to prove every `clippy.toml` `disallowed-methods` entry still fires.
 - `OHM_DEV_GOALS` in `Makefile` scopes `CARGO_BUILD_BUILD_DIR` (`~/.cache/ohm-build-dir`) to local dev goals. Keep stock Rust (`1.100.0`) for release builds, `make install-cli`, and CI.
 - `make fmt` is check-only; use `make fmt-fix` to rewrite formatting.
-- Keep all `fairly-certain/rune` pins at the exact 40-char SHA shared with `somewhere-desktop` so Ohm's shared build cache hits cleanly.
+- Pin a single `fairly-certain/rune` 40-char SHA across all Rune crates so Cargo compiles one copy and caches stay warm.
 
-## Guardrails (`clippy.toml` & Scripts)
+## Guardrails (`Cargo.toml`, `clippy.toml`, `ast-grep`, & Scripts)
+- `[workspace.lints.clippy]` denies strict correctness, cleanliness, and style lints across all crates (including `expect_used`, `print_stderr`, `exit`, `allow_attributes`, `allow_attributes_without_reason`, `disallowed_methods`, and `disallowed_types`). Only binary entry points (`spool-cli`, `spool-desktop`) opt in to `print_stderr`; all four library crates stay stderr-free.
 - `std::thread::sleep`, `Instant::now`, `SystemTime::now`, raw `std::fs::{write,rename,copy,File::create,OpenOptions::open}`, raw `rusqlite::Connection::open*`, `std::process::Command::new`, and `std::thread::{spawn,Builder::spawn,yield_now}` are disallowed outside explicit `#[expect(clippy::disallowed_methods, reason = "home(<class>): <why>")]` owners.
+- `ast-grep` rules (`sgconfig.yml`, `lint/ast-grep/`) enforce no raw `Command::new` outside `spool-engine` and no bare `std::thread` spawns in `spool-desktop/src/` outside `backend.rs`.
 - Always execute subprocesses with explicit argv arrays (never `sh -c`), check every exit code, capture bounded stderr, and never cache empty output as success.
-- `scripts/check-rune-pins.py`, `scripts/check-path-deps.py`, `scripts/check-design-tokens.py`, and `scripts/check-crate-boundaries.py` run on `make check`.
+- `scripts/check-rune-pins.py`, `scripts/check-path-deps.py`, `scripts/check-design-tokens.py`, `scripts/check-crate-boundaries.py`, and `scripts/check-public-hygiene.py` all include `--self-test` and run on `make check` and in `.githooks/pre-commit`.
+- Python scripts must pass `ruff check --select F,W,I,B,UP,SIM,ANN,ARG,PTH,RUF scripts/`; shell scripts must pass `shellcheck -S style`.

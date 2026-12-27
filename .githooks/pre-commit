@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(git rev-parse --show-toplevel)"
+cd "$root"
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+git checkout-index -a -f --prefix="$tmp/"
+
+for s in check-rune-pins.py check-path-deps.py check-design-tokens.py check-crate-boundaries.py check-public-hygiene.py; do
+  if [ ! -f "$tmp/scripts/$s" ]; then
+    echo "pre-commit: required check script missing from staged index: scripts/$s" >&2
+    exit 1
+  fi
+  python3 "$tmp/scripts/$s"
+done
+
+failed=0
+while IFS= read -r -d '' f; do
+  if ! rustfmt --edition 2024 --check "$tmp/$f"; then
+    echo "rustfmt check failed for staged file: $f" >&2
+    failed=1
+  fi
+done < <(git diff --cached -z --name-only --diff-filter=ACMR -- '*.rs')
+if [ "$failed" -ne 0 ]; then
+  exit 1
+fi
+
+if command -v ast-grep >/dev/null 2>&1 || command -v sg >/dev/null 2>&1; then
+  if [ -f "$tmp/scripts/ast-grep.sh" ]; then
+    (cd "$tmp" && bash scripts/ast-grep.sh)
+  fi
+fi
+
+if command -v ruff >/dev/null 2>&1; then
+  staged_py=()
+  while IFS= read -r -d '' f; do
+    staged_py+=("$tmp/$f")
+  done < <(git diff --cached -z --name-only --diff-filter=ACMR -- '*.py')
+  if [ "${#staged_py[@]}" -gt 0 ]; then
+    ruff check --select F,W,I,B,UP,SIM,ANN,ARG,PTH,RUF "${staged_py[@]}"
+  fi
+fi
+
+if command -v shellcheck >/dev/null 2>&1; then
+  staged_sh=()
+  while IFS= read -r -d '' f; do
+    staged_sh+=("$tmp/$f")
+  done < <(git diff --cached -z --name-only --diff-filter=ACMR -- '*.sh' '.githooks/pre-commit')
+  if [ "${#staged_sh[@]}" -gt 0 ]; then
+    shellcheck -S style "${staged_sh[@]}"
+  fi
+fi

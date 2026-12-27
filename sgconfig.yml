@@ -1,0 +1,7 @@
+# ast-grep rules for structural checks in spool.
+# `make ast-grep` runs them; each rule lives in lint/ast-grep/rules/<name>.yml.
+ruleDirs:
+  - lint/ast-grep/rules
+# Each rule's planted cases, run by `ast-grep test`; kept outside ruleDirs.
+testConfigs:
+  - testDir: lint/ast-grep/tests

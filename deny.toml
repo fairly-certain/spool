@@ -1,0 +1,39 @@
+# cargo-deny over the Spool Rust workspace (aligned with Fairly Certain conventions).
+# Checks licenses, advisories, bans, and sources: `cargo deny check`.
+
+[graph]
+all-features = true
+
+[advisories]
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+ignore = []
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "Zlib",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.9
+exceptions = [
+    # Embedded font assets in Rune use SIL Open Font License 1.1 (OSI approved).
+    { crate = "rune-text-fonts", allow = ["OFL-1.1"] },
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/fairly-certain/rune.git"]

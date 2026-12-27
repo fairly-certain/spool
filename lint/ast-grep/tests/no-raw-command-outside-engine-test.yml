@@ -1,0 +1,19 @@
+id: no-raw-command-outside-engine
+valid:
+  - |
+    fn run_probe(doctor: &ToolDoctor) {
+        let _ = doctor.probe();
+    }
+  - |
+    fn unrelated_new() {
+        let _ = Builder::new("ffmpeg");
+    }
+invalid:
+  - |
+    fn bad_std_command() {
+        let _ = std::process::Command::new("ffmpeg");
+    }
+  - |
+    fn bad_short_command() {
+        let _ = Command::new("yt-dlp");
+    }

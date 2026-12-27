@@ -1,0 +1,16 @@
+# All subprocess spawning must go through spool-engine's bounded supervisor so timeouts,
+# process-group teardown, and stderr caps are always enforced.
+id: no-raw-command-outside-engine
+language: rust
+severity: error
+message: raw Command::new outside spool-engine bypasses the bounded subprocess supervisor
+note: "Route subprocess execution through `spool-engine` (`crates/spool-engine/src/process.rs`)."
+files:
+  - "crates/spool-protocol/**/*.rs"
+  - "crates/spool-core/**/*.rs"
+  - "crates/spool-store/**/*.rs"
+  - "crates/spool-cli/**/*.rs"
+rule:
+  any:
+    - pattern: std::process::Command::new($$$ARGS)
+    - pattern: Command::new($$$ARGS)

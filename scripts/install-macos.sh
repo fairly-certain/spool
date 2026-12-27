@@ -108,8 +108,29 @@ fi
 
 mkdir -p "$INSTALL_DIR"
 DEST_APP="$INSTALL_DIR/$APP_NAME"
+STAGE_DIR=""
+NEXT_APP=""
+BACKUP_APP=""
+CLI_TMP=""
+cleanup() {
+  if [[ -n "$CLI_TMP" ]]; then
+    rm -f "$CLI_TMP"
+  fi
+  if [[ -n "$NEXT_APP" ]]; then
+    rm -rf "$NEXT_APP"
+  fi
+  if [[ -n "$BACKUP_APP" ]]; then
+    if [[ -e "$BACKUP_APP" && ! -e "$DEST_APP" ]]; then
+      mv "$BACKUP_APP" "$DEST_APP" || true
+    fi
+    rm -rf "$BACKUP_APP"
+  fi
+  if [[ -n "$STAGE_DIR" ]]; then
+    rm -rf "$STAGE_DIR"
+  fi
+}
+trap cleanup EXIT
 STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/spool-install.XXXXXX")"
-trap 'rm -rf "$STAGE_DIR"' EXIT
 
 STAGED_APP="$STAGE_DIR/$APP_NAME"
 mkdir -p "$STAGED_APP/Contents/MacOS" "$STAGED_APP/Contents/Resources"
@@ -174,15 +195,20 @@ if ! mv "$NEXT_APP" "$DEST_APP"; then
     mv "$BACKUP_APP" "$DEST_APP"
   fi
   rm -rf "$NEXT_APP"
-  echo "Failed to move $NEXT_APP into $DEST_APP" >&2
+  NEXT_APP=""
+  echo "Failed to move $DEST_APP into place" >&2
   exit 1
 fi
+NEXT_APP=""
 rm -rf "$BACKUP_APP"
+BACKUP_APP=""
 
 CLI_DIR="$HOME/.local/bin"
 mkdir -p "$CLI_DIR"
-install -m 755 "$CLI_BIN_PATH" "$CLI_DIR/.${CLI_BIN}.new.$$"
-mv -f "$CLI_DIR/.${CLI_BIN}.new.$$" "$CLI_DIR/$CLI_BIN"
+CLI_TMP="$CLI_DIR/.${CLI_BIN}.new.$$"
+install -m 755 "$CLI_BIN_PATH" "$CLI_TMP"
+mv -f "$CLI_TMP" "$CLI_DIR/$CLI_BIN"
+CLI_TMP=""
 
 echo "Installed $DEST_APP and $CLI_DIR/$CLI_BIN ($PROFILE)."
 

@@ -97,17 +97,32 @@ if [[ ! -x "$CLI_BIN_PATH" ]]; then
   exit 1
 fi
 
-mkdir -p "$BIN_DIR"
-install -m 755 "$BIN_PATH" "$BIN_DIR/.${BIN_NAME}.new.$$"
-mv -f "$BIN_DIR/.${BIN_NAME}.new.$$" "$BIN_DIR/$BIN_NAME"
+BIN_TMP=""
+CLI_TMP=""
+ICON_TMP=""
+DESKTOP_TMP=""
+cleanup() {
+  rm -f ${BIN_TMP:+"$BIN_TMP"} ${CLI_TMP:+"$CLI_TMP"} ${ICON_TMP:+"$ICON_TMP"} ${DESKTOP_TMP:+"$DESKTOP_TMP"}
+}
+trap cleanup EXIT
 
-install -m 755 "$CLI_BIN_PATH" "$BIN_DIR/.${CLI_BIN}.new.$$"
-mv -f "$BIN_DIR/.${CLI_BIN}.new.$$" "$BIN_DIR/$CLI_BIN"
+mkdir -p "$BIN_DIR"
+BIN_TMP="$BIN_DIR/.${BIN_NAME}.new.$$"
+install -m 755 "$BIN_PATH" "$BIN_TMP"
+mv -f "$BIN_TMP" "$BIN_DIR/$BIN_NAME"
+BIN_TMP=""
+
+CLI_TMP="$BIN_DIR/.${CLI_BIN}.new.$$"
+install -m 755 "$CLI_BIN_PATH" "$CLI_TMP"
+mv -f "$CLI_TMP" "$BIN_DIR/$CLI_BIN"
+CLI_TMP=""
 
 if [[ -f "$ICON_SRC" ]]; then
   mkdir -p "$ICON_DIR"
-  install -m 644 "$ICON_SRC" "$ICON_DIR/.spool.png.new.$$"
-  mv -f "$ICON_DIR/.spool.png.new.$$" "$ICON_DEST"
+  ICON_TMP="$ICON_DIR/.spool.png.new.$$"
+  install -m 644 "$ICON_SRC" "$ICON_TMP"
+  mv -f "$ICON_TMP" "$ICON_DEST"
+  ICON_TMP=""
 fi
 
 mkdir -p "$DESKTOP_DIR"
@@ -124,5 +139,6 @@ Categories=AudioVideo;Network;Utility;
 StartupWMClass=spool-desktop
 DESKTOP
 mv -f "$DESKTOP_TMP" "$DESKTOP_FILE"
+DESKTOP_TMP=""
 
 echo "Installed $BIN_DIR/$BIN_NAME, $BIN_DIR/$CLI_BIN (v$VERSION), and $DESKTOP_FILE ($PROFILE)."

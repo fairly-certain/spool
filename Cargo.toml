@@ -42,6 +42,7 @@ syn.opt-level = 0
 thiserror-impl.opt-level = 0
 
 [profile.release]
+panic = "abort"
 strip = true
 lto = "thin"
 codegen-units = 16
@@ -52,14 +53,13 @@ spool-core = { path = "crates/spool-core" }
 spool-store = { path = "crates/spool-store" }
 spool-engine = { path = "crates/spool-engine" }
 
-# Exact Rune rev shared with `somewhere-desktop` so Ohm's shared build cache
-# (`~/.cache/ohm-build-dir`) reuses compiled Rune artefacts directly.
+# Pin a single Rune rev across all Rune crates so Cargo compiles one copy and caches stay warm.
 rune = { git = "https://github.com/fairly-certain/rune.git", rev = "968adec00a36a934288e23beab679680ed643423", features = ["tooling"] }
 rune-kit = { git = "https://github.com/fairly-certain/rune.git", rev = "968adec00a36a934288e23beab679680ed643423", default-features = false }
 rune-theme-opencode = { git = "https://github.com/fairly-certain/rune.git", rev = "968adec00a36a934288e23beab679680ed643423" }
 
 clap = { version = "4", features = ["derive"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -77,11 +77,27 @@ unreachable_pub = "warn"
 
 [workspace.lints.clippy]
 unwrap_used = "deny"
+expect_used = "deny"
+disallowed_methods = "deny"
+disallowed_types = "deny"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
 print_stdout = "deny"
+print_stderr = "deny"
+exit = "deny"
 undocumented_unsafe_blocks = "deny"
+debug_assert_with_mut_call = "deny"
+lossy_float_literal = "deny"
+unwrap_in_result = "deny"
+panic_in_result_fn = "deny"
+cast_possible_wrap = "deny"
+float_cmp = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+empty_drop = "deny"
+path_buf_push_overwrite = "deny"
+create_dir = "deny"
 await_holding_lock = "deny"
 await_holding_refcell_ref = "deny"
 let_underscore_must_use = "deny"
@@ -90,6 +106,44 @@ large_stack_arrays = "deny"
 needless_collect = "deny"
 manual_memcpy = "deny"
 inefficient_to_string = "deny"
+str_to_string = "deny"
+implicit_clone = "deny"
+manual_let_else = "deny"
+uninlined_format_args = "deny"
+redundant_else = "deny"
+bool_to_int_with_if = "deny"
+wildcard_imports = "deny"
+used_underscore_binding = "deny"
+needless_raw_string_hashes = "deny"
+items_after_statements = "deny"
+unnecessary_wraps = "deny"
+unreadable_literal = "deny"
+if_not_else = "deny"
+branches_sharing_code = "deny"
+equatable_if_let = "deny"
+derive_partial_eq_without_eq = "deny"
+default_trait_access = "deny"
+type_complexity = "deny"
+verbose_file_reads = "deny"
+map_unwrap_or = "deny"
+let_underscore_untyped = "deny"
+needless_pass_by_value = "deny"
+semicolon_if_nothing_returned = "deny"
+needless_pass_by_ref_mut = "deny"
+needless_continue = "deny"
+duration_suboptimal_units = "deny"
+unused_self = "deny"
+range_plus_one = "deny"
+match_same_arms = "deny"
+use_self = "deny"
+unnested_or_patterns = "deny"
+single_match_else = "deny"
+missing_const_for_fn = "deny"
+option_if_let_else = "deny"
+wildcard_enum_match_arm = "deny"
+doc_markdown = "deny"
+format_collect = "deny"
+redundant_pub_crate = "deny"
 unnecessary_mut_passed = "deny"
 trivially_copy_pass_by_ref = "deny"
 mutex_atomic = "deny"

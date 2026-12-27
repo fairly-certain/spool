@@ -2,78 +2,115 @@ name: CI
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
 
 jobs:
-  linux:
-    name: Linux (guardrails & non-GUI crates)
+  check-linux:
+    name: check (linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          toolchain: "1.100.0"
-          components: rustfmt, clippy
+          persist-credentials: false
 
-      - name: Cache Cargo registry and target
-        uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
-      - name: Run guardrail scripts
+      - name: Install Linux build and lint dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mold \
+            pkg-config \
+            libssl-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            shellcheck
+          python3 -m pip install --upgrade ruff
+          npm install -g @ast-grep/cli@0.51.3
+
+      - name: Ensure rust-toolchain.toml toolchain is installed
+        run: rustc -vV
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run guardrail scripts and linters
         run: |
           python3 scripts/check-rune-pins.py --self-test
           python3 scripts/check-rune-pins.py
+          python3 scripts/check-path-deps.py --self-test
           python3 scripts/check-path-deps.py
           python3 scripts/check-design-tokens.py --self-test
           python3 scripts/check-design-tokens.py
           python3 scripts/check-crate-boundaries.py --self-test
           python3 scripts/check-crate-boundaries.py
-          bash -n scripts/install-macos.sh scripts/install-linux.sh
+          python3 scripts/check-public-hygiene.py --self-test
+          python3 scripts/check-public-hygiene.py
+          bash scripts/ast-grep.sh
+          ruff check --select F,W,I,B,UP,SIM,ANN,ARG,PTH,RUF scripts/
+          shellcheck -S style scripts/*.sh .githooks/pre-commit lint/planted/check.sh
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Clippy (non-GUI crates)
-        run: >-
-          cargo clippy --all-targets
-          -p spool-protocol
-          -p spool-core
-          -p spool-store
-          -p spool-engine
-          -p spool-cli
-          -- -D warnings
+      - name: Clippy (full workspace)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Test (non-GUI crates)
-        run: >-
-          cargo test
-          -p spool-protocol
-          -p spool-core
-          -p spool-store
-          -p spool-engine
-          -p spool-cli
+      - name: Test (full workspace)
+        run: cargo test --workspace --locked
 
-  macos:
-    name: macOS (full workspace)
+  check-macos:
+    name: check (macos)
     runs-on: macos-latest
+    timeout-minutes: 25
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          toolchain: "1.100.0"
-          components: rustfmt, clippy
+          persist-credentials: false
 
-      - name: Cache Cargo registry and target
-        uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lint tools
+        run: |
+          command -v shellcheck >/dev/null 2>&1 || brew install shellcheck
+          python3 -m pip install --upgrade ruff
+          npm install -g @ast-grep/cli@0.51.3
+
+      - name: Ensure rust-toolchain.toml toolchain is installed
+        run: rustc -vV
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Run make check
         run: make check
+
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: EmbarkStudios/cargo-deny-action@v2

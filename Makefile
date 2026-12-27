@@ -1,6 +1,6 @@
 # Spool — Local-first, agent-native media grabber, transcript store, and clip engine (Fairly Certain).
 
-.PHONY: run build fmt fmt-fix clippy test pins path-deps tokens boundaries scripts-test check snap snap-all install-cli install install-dev clean
+.PHONY: run build fmt fmt-fix clippy test pins path-deps tokens boundaries hygiene scripts-test ast-grep ruff shellcheck deny planted hooks check snap snap-all install-cli install install-dev clean
 
 UNAME_S := $(shell uname -s)
 CARGO ?= cargo
@@ -9,7 +9,7 @@ DIST_CARGO_ENV := env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR
 # Auto-wire Ohm's shared build directory and bundled wild linker on Linux x86_64 ONLY for pure
 # local development goals. Stock Rust, release/install, clean, and mixed invocations stay isolated
 # from Ohm env vars.
-OHM_DEV_GOALS := run build fmt fmt-fix clippy test pins path-deps tokens boundaries scripts-test check snap snap-all
+OHM_DEV_GOALS := run build fmt fmt-fix clippy test pins path-deps tokens boundaries hygiene scripts-test ast-grep ruff shellcheck deny planted check snap snap-all
 ifeq ($(RUSTUP_TOOLCHAIN),ohm)
 ifneq ($(strip $(MAKECMDGOALS)),)
 ifeq ($(filter-out $(OHM_DEV_GOALS),$(MAKECMDGOALS)),)
@@ -32,6 +32,19 @@ THEME ?= dark
 SNAP_OUT ?= /tmp/spool-$(SCENE)-$(THEME).png
 INSTALL_DIR ?= /Applications
 
+# In CI (CI=1 or CI=true), missing optional linters are a hard error.
+# Locally they warn and skip so contributors without every binary can still run `make check`.
+define RUN_OPTIONAL_TOOL
+	@if command -v $(1) >/dev/null 2>&1; then \
+		$(2); \
+	elif [ "$${CI:-}" = "1" ] || [ "$${CI:-}" = "true" ]; then \
+		echo "error: required tool '$(1)' is missing in CI" >&2; \
+		exit 1; \
+	else \
+		echo "warn: '$(1)' not found on PATH; skipping $(3)" >&2; \
+	fi
+endef
+
 run:
 	$(CARGO) run -p spool-desktop
 
@@ -45,13 +58,12 @@ fmt-fix:
 	$(CARGO) fmt --all
 
 clippy:
-	$(CARGO) clippy --workspace --all-targets -- -D warnings
+	$(CARGO) clippy --workspace --all-targets --locked -- -D warnings
 
 test:
-	$(CARGO) test --workspace
+	$(CARGO) test --workspace --locked
 
 pins:
-	python3 scripts/check-rune-pins.py --self-test
 	python3 scripts/check-rune-pins.py
 
 path-deps:
@@ -63,11 +75,40 @@ tokens:
 boundaries:
 	python3 scripts/check-crate-boundaries.py
 
+hygiene:
+	python3 scripts/check-public-hygiene.py
+
 scripts-test:
+	python3 scripts/check-rune-pins.py --self-test
+	python3 scripts/check-path-deps.py --self-test
 	python3 scripts/check-design-tokens.py --self-test
 	python3 scripts/check-crate-boundaries.py --self-test
+	python3 scripts/check-public-hygiene.py --self-test
 
-check: pins path-deps tokens boundaries scripts-test fmt clippy test
+ast-grep:
+	$(call RUN_OPTIONAL_TOOL,ast-grep,bash scripts/ast-grep.sh,ast-grep)
+
+ruff:
+	$(call RUN_OPTIONAL_TOOL,ruff,ruff check --select F,W,I,B,UP,SIM,ANN,ARG,PTH,RUF scripts/,ruff)
+
+shellcheck:
+	$(call RUN_OPTIONAL_TOOL,shellcheck,shellcheck -S style scripts/*.sh .githooks/pre-commit lint/planted/check.sh,shellcheck)
+
+deny:
+	$(CARGO) deny check
+
+planted:
+	bash lint/planted/check.sh
+
+hooks:
+	@current="$$(git config --get core.hooksPath || true)"; \
+	if [ -n "$$current" ] && [ "$$current" != ".githooks" ] && [ "$${FORCE:-0}" != "1" ]; then \
+		echo "error: core.hooksPath is already set to '$$current' (re-run with FORCE=1 to override)" >&2; \
+		exit 1; \
+	fi; \
+	git config core.hooksPath .githooks
+
+check: pins path-deps tokens boundaries hygiene scripts-test ast-grep ruff shellcheck fmt clippy test
 
 snap:
 	$(CARGO) run -p spool-desktop -- --snap "$(SNAP_OUT)" --scene "$(SCENE)" --theme "$(THEME)"
@@ -81,7 +122,7 @@ snap-all:
 	done
 
 install-cli:
-	$(DIST_CARGO_ENV) $(CARGO) build --release -p spool-cli
+	$(DIST_CARGO_ENV) $(CARGO) build --release --locked -p spool-cli
 	mkdir -p "$(HOME)/.local/bin"
 	install -m 755 "$${CARGO_TARGET_DIR:-target}/release/spool" "$(HOME)/.local/bin/.spool.new"
 	mv -f "$(HOME)/.local/bin/.spool.new" "$(HOME)/.local/bin/spool"

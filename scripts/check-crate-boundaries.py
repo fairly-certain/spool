@@ -70,9 +70,8 @@ def check_metadata(metadata: dict) -> list[str]:
                     "spool-desktop",
                 }:
                     errors.append(f"{label}: spool-engine must not depend on {dep_name}")
-            elif crate == "spool-cli":
-                if is_rune(dep_name) or dep_name == "spool-desktop":
-                    errors.append(f"{label}: spool-cli must not depend on {dep_name}")
+            elif crate == "spool-cli" and (is_rune(dep_name) or dep_name == "spool-desktop"):
+                errors.append(f"{label}: spool-cli must not depend on {dep_name}")
 
     return errors
 

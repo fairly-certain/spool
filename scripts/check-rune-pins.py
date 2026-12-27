@@ -14,8 +14,9 @@ from __future__ import annotations
 import pathlib
 import re
 import sys
-import tomllib
 from urllib.parse import parse_qs, urlparse
+
+import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MANIFEST = ROOT / "Cargo.toml"
