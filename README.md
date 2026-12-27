@@ -52,9 +52,22 @@ Spool owns the download queue, SQLite WAL + FTS5 library, cleaned transcripts, t
 
 ### Media & transcript engine (`spool-engine`)
 
-- **Single-pass `yt-dlp` grabs**: uses `-N 4` concurrent fragments and `--buffer-size 16K`, prefers the unpacked PyInstaller onedir bundle (`yt-dlp-bundle/yt-dlp_macos`) on macOS for fast startup, and selects a compatible JS runtime (`bun` 1.0–1.3.*, then `deno`, then `node`, falling back to `bun`).
-- **Deterministic clips & frames**: `ffmpeg` stream-copy clipping with `-movflags +faststart` for ISO BMFF containers (`mp4`, `m4a`, `m4v`, `mov`), `-protocol_whitelist file`, and bounded-parallel keyframe input seeking (up to 4 workers) for sparse intervals and explicit timestamps.
-- **Cleaned transcripts**: normalises VTT/SRT rolling captions into plain text, timestamped segments, or structured JSON stored in SQLite FTS5.
+- **Single-pass `yt-dlp` grabs**: uses `-N 4` concurrent fragments and `--buffer-size 16K`, probes the final muxed codec via `ffprobe`, prefers the unpacked PyInstaller onedir bundle (`yt-dlp-bundle/yt-dlp_macos`) on macOS for fast startup, and selects a compatible JS runtime (`bun` 1.0–1.3.*, then `deno`, then `node`, falling back to `bun`).
+- **Deterministic clips, audio, and frames**: `ffmpeg` stream-copy clipping with `-movflags +faststart` for ISO BMFF containers (`mp4`, `m4a`, `m4v`, `mov`), audio extraction (`wav`/`m4a`/`mp3`/`flac`, including `--mono-16k` 16 kHz mono WAV for speech-to-text models), `-protocol_whitelist file`, and bounded-parallel keyframe input seeking (up to 4 workers) for sparse intervals and explicit timestamps.
+- **Cleaned transcripts & external STT hooks**: resolves regional caption variants (`en` -> `en-US`/`en-orig`), normalises VTT/SRT rolling captions into plain text, timestamped segments, or JSON stored in SQLite FTS5, supports opt-in local audio transcription (`--from-audio --transcriber hex|whisperkit|<cmd>` or `SPOOL_TRANSCRIBER_CMD`), and accepts external transcript ingestion (`--ingest` / `spool_transcript_ingest`).
+
+### Reactive events & external listeners
+
+Spool writes a durable, monotonic event log (`events` table with a persistent 53-bit `boot_epoch` cursor) atomically alongside every job, media, transcript, clip, and subscription mutation, and streams live push frames over `spool.sock` (falling back to `PRAGMA data_version` polling when the desktop app is closed). External tools, agents, or local Whisper/Hex/LLM workers can react cleanly without polling loops:
+
+```sh
+spool wait --after-seq 0 --kind media_added,transcript_missing --timeout-sec 45 --json
+spool events --follow --kind media_added --forever     # live NDJSON event stream
+spool audio <media-id-or-path> --mono-16k              # 16 kHz mono WAV for STT models
+spool transcript <media-id> --from-audio --transcriber hex
+spool transcript <media-id> --ingest notes.vtt --source whisper
+spool trigger --source custom-worker --media <media-id> --detail "transcribed"
+```
 
 ### Agent-native CLI & MCP server (`spool-cli`)
 
@@ -65,13 +78,16 @@ spool doctor --update                                  # check tools and update 
 spool probe https://example.com/watch?v=123 --json     # inspect metadata, formats, and subtitle languages
 spool grab URL1 URL2 --concurrency 3 --quality 1080p   # concurrent multi-URL grab
 spool transcript <media-id-or-url> --format timestamped
+spool audio <media-id-or-path> --mono-16k
 spool clip <media-id-or-path> --from 01:15 --to 02:30
 spool frames <media-id-or-path> --every 20 --max-frames 8
 spool library search "sqlite wal" --json
 spool subs poll --limit 10 --grab
+spool events --limit 20 --json
+spool wait --kind transcript_missing --timeout-sec 45 --json
 ```
 
-`spool mcp serve` runs a newline-delimited JSON-RPC 2.0 stdio MCP server exposing 9 tools: `spool_probe`, `spool_grab`, `spool_transcript`, `spool_clip`, `spool_frames`, `spool_queue`, `spool_library`, `spool_subs`, and `spool_doctor`.
+`spool mcp serve` runs a newline-delimited JSON-RPC 2.0 stdio MCP server (with bounded non-blocking worker threads for `spool_wait` so `ping` and read calls stay responsive) exposing 14 tools: `spool_probe`, `spool_grab`, `spool_transcript`, `spool_transcript_ingest`, `spool_audio`, `spool_clip`, `spool_frames`, `spool_queue`, `spool_library`, `spool_subs`, `spool_events`, `spool_wait`, `spool_trigger`, and `spool_doctor`.
 
 Register it in any MCP-compatible client:
 
