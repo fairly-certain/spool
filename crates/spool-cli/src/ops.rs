@@ -23,7 +23,7 @@ use spool_protocol::{
     SubscriptionRecord, ToolKind, ToolStatus, TranscriptRecord, TranscriptSegment, VideoQuality,
     WaitOutcome,
 };
-use spool_store::{EventFilter, SpoolStore, StoreError};
+use spool_store::{EventFilter, EventPruneOutcome, SpoolStore, StoreError};
 use uuid::Uuid;
 
 use crate::events_ipc::{self, notify_desktop};
@@ -33,6 +33,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const GRAB_TIMEOUT: Duration = Duration::from_secs(3_600);
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_POLL_WORKERS: usize = 4;
+const MAX_TRANSCRIPT_MISSING_REASON_CHARS: usize = 512;
 
 static NEXT_INFO_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -999,11 +1000,13 @@ impl SpoolOps {
             return Ok((Some(media.id), record.language, record.segments));
         }
 
+        let reason_raw = err.to_string();
+        let (reason, _, _) = truncate_chars(&reason_raw, Some(MAX_TRANSCRIPT_MISSING_REASON_CHARS));
         let detail = json!({
             "file_path": media.file_path,
             "url": media.url,
             "language": language,
-            "reason": err.to_string(),
+            "reason": reason,
         })
         .to_string();
         if let Err(event_err) = self.store.record_event(
@@ -1219,6 +1222,24 @@ impl SpoolOps {
         let cleared = self.store.clear_events()?;
         notify_desktop(&self.paths);
         Ok(cleared)
+    }
+
+    /// Prunes expired or excess rows from the durable events table using optional policy overrides.
+    pub(crate) fn events_prune(
+        &self,
+        retention_days: Option<u64>,
+        max_rows: Option<usize>,
+    ) -> Result<EventPruneOutcome, OpsError> {
+        let (default_days, default_max_rows) = self.store.event_retention_policy()?;
+        let days = retention_days.unwrap_or(default_days);
+        let rows = max_rows.unwrap_or(default_max_rows);
+        self.audit(
+            "events.prune",
+            &format!("retention_days={days} max_rows={rows}"),
+        );
+        let outcome = self.store.prune_events(now_ms(), days, rows)?;
+        notify_desktop(&self.paths);
+        Ok(outcome)
     }
 
     /// Waits for a single durable event matching `req` using durable catch-up, push socket, and polling.
@@ -2589,6 +2610,63 @@ mod tests {
             .unwrap();
         assert!(lagged.lagged);
         assert!(lagged.earliest_seq.is_some());
+    }
+
+    #[test]
+    fn events_prune_and_wait_lag_after_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let ops = make_file_ops(dir.path());
+        ops.store
+            .set_setting(spool_store::EVENTS_MAX_ROWS_KEY, "2", now_ms())
+            .unwrap();
+
+        let mut seqs = Vec::new();
+        for idx in 0..5_u32 {
+            let trig = ops
+                .trigger("prune-test", None, None, Some(&format!("msg-{idx}")))
+                .unwrap();
+            seqs.push(trig.seq);
+        }
+
+        // Uses configured policy (max_rows=2) when overrides are None.
+        let outcome = ops.events_prune(None, None).unwrap();
+        assert_eq!(outcome.deleted, 3);
+        assert_eq!(outcome.max_rows, 2);
+        assert_eq!(outcome.purged_before_seq, seqs[2]);
+
+        // Consumer positioned before purged_before_seq observes lagged: true.
+        let lagged = ops
+            .wait_for_event(
+                &SubscribeRequest {
+                    after_seq: Some(seqs[0]),
+                    ..SubscribeRequest::default()
+                },
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert!(lagged.lagged);
+        assert!(!lagged.timed_out);
+        assert_eq!(lagged.earliest_seq, Some(seqs[3]));
+
+        // Consumer at purged_before_seq still receives the next retained event.
+        let caught = ops
+            .wait_for_event(
+                &SubscribeRequest {
+                    after_seq: Some(seqs[2]),
+                    ..SubscribeRequest::default()
+                },
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert!(!caught.lagged);
+        assert_eq!(caught.event.unwrap().seq, seqs[3]);
+
+        // Explicit override trims further to 1 row.
+        let tighter = ops.events_prune(Some(0), Some(1)).unwrap();
+        assert_eq!(tighter.deleted, 1);
+        assert_eq!(tighter.retention_days, 0);
+        assert_eq!(tighter.max_rows, 1);
+        assert_eq!(tighter.purged_before_seq, seqs[3]);
     }
 
     #[cfg(unix)]

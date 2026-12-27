@@ -15,10 +15,22 @@ use spool_protocol::{
 use thiserror::Error;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 3;
-const USER_SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i64 = 4;
+const USER_SCHEMA_VERSION: i32 = 4;
 const EVENTS_BOOT_EPOCH_KEY: &str = "events.boot_epoch";
 const EVENTS_PURGED_BEFORE_SEQ_KEY: &str = "events.purged_before_seq";
+/// Default age retention bound (in days) for durable events (`0` disables age pruning).
+pub const DEFAULT_EVENT_RETENTION_DAYS: u64 = 30;
+/// Default row-count retention bound for durable events (`0` disables count pruning).
+pub const DEFAULT_EVENT_MAX_ROWS: usize = 50_000;
+/// Maximum byte length stored in `events.detail` (UTF-8 boundary safe).
+pub const MAX_EVENT_DETAIL_BYTES: usize = 4_096;
+/// `settings` key configuring durable event age retention in days.
+pub const EVENTS_RETENTION_DAYS_KEY: &str = "events.retention_days";
+/// `settings` key configuring maximum retained durable event rows.
+pub const EVENTS_MAX_ROWS_KEY: &str = "events.max_rows";
+const EVENT_LAZY_PRUNE_INTERVAL: i64 = 500;
+const MILLIS_PER_DAY: u64 = 86_400_000;
 const JS_SAFE_INT_MASK: u64 = (1_u64 << 53) - 1;
 
 const PER_CONN_PRAGMAS: &str = "
@@ -172,6 +184,7 @@ CREATE INDEX IF NOT EXISTS idx_clips_media ON clips(media_id, start_seconds);
 CREATE INDEX IF NOT EXISTS idx_transcripts_media_created ON transcripts(media_id, created_at_ms DESC, rowid DESC);
 CREATE INDEX IF NOT EXISTS idx_events_kind_seq ON events(kind, seq);
 CREATE INDEX IF NOT EXISTS idx_events_media_seq ON events(media_id, seq);
+CREATE INDEX IF NOT EXISTS idx_events_at_ms ON events(at_ms);
 ";
 
 /// Filter criteria for querying durable events from [`SpoolStore`].
@@ -181,6 +194,15 @@ pub struct EventFilter {
     pub source: Option<String>,
     pub job_id: Option<JobId>,
     pub media_id: Option<MediaId>,
+}
+
+/// Summary returned after pruning expired or excess rows from the durable event log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventPruneOutcome {
+    pub deleted: usize,
+    pub purged_before_seq: i64,
+    pub retention_days: u64,
+    pub max_rows: usize,
 }
 
 /// Persistence errors returned by `spool-store`.
@@ -1212,23 +1234,39 @@ impl SpoolStore {
         Ok(seq)
     }
 
-    /// Returns the high-water sequence number cleared by [`Self::clear_events`].
+    /// Returns the high-water sequence number cleared or pruned from `events`.
     pub fn purged_before_seq(&self) -> Result<i64, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT value FROM settings WHERE key = ?1")?;
-        let raw: Option<String> = stmt
-            .query_row([EVENTS_PURGED_BEFORE_SEQ_KEY], |row| row.get(0))
-            .optional()?;
-        let Some(value) = raw else {
-            return Ok(0);
-        };
-        value
-            .parse::<i64>()
-            .map_err(|_| StoreError::InvalidStoredValue {
-                column: "settings.events.purged_before_seq",
-                value,
-            })
+        read_purged_before_seq(&self.conn)
+    }
+
+    /// Reads the configured `(retention_days, max_rows)` event retention policy from `settings`,
+    /// falling back to [`DEFAULT_EVENT_RETENTION_DAYS`] and [`DEFAULT_EVENT_MAX_ROWS`].
+    ///
+    /// A value of `0` disables that bound.
+    pub fn event_retention_policy(&self) -> Result<(u64, usize), StoreError> {
+        read_retention_policy(&self.conn)
+    }
+
+    /// Prunes expired and excess rows from `events` inside a single `BEGIN IMMEDIATE` transaction
+    /// and advances `events.purged_before_seq` atomically.
+    ///
+    /// Passing `0` for `retention_days` or `max_rows` disables that bound.
+    pub fn prune_events(
+        &self,
+        now_ms: i64,
+        retention_days: u64,
+        max_rows: usize,
+    ) -> Result<EventPruneOutcome, StoreError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let outcome = prune_events_in_tx(&tx, now_ms, retention_days, max_rows)?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// Prunes `events` using the policy returned by [`Self::event_retention_policy`].
+    pub fn prune_events_default(&self, now_ms: i64) -> Result<EventPruneOutcome, StoreError> {
+        let (retention_days, max_rows) = self.event_retention_policy()?;
+        self.prune_events(now_ms, retention_days, max_rows)
     }
 
     /// Appends a durable event to the log and returns the persisted [`SpoolEvent`].
@@ -1345,44 +1383,134 @@ impl SpoolStore {
                 let mut stmt = tx.prepare_cached("SELECT COALESCE(MAX(seq), 0) FROM events")?;
                 stmt.query_row([], |row| row.get(0))?
             };
-            let current_purged: i64 = {
-                let mut stmt = tx.prepare_cached("SELECT value FROM settings WHERE key = ?1")?;
-                let raw: Option<String> = stmt
-                    .query_row([EVENTS_PURGED_BEFORE_SEQ_KEY], |row| row.get(0))
-                    .optional()?;
-                match raw {
-                    None => 0,
-                    Some(value) => {
-                        value
-                            .parse::<i64>()
-                            .map_err(|_| StoreError::InvalidStoredValue {
-                                column: "settings.events.purged_before_seq",
-                                value,
-                            })?
-                    }
-                }
-            };
-            if latest > current_purged {
-                let now_ms = sql_now_ms(&tx)?;
-                let mut set_stmt = tx.prepare_cached(
-                    "INSERT INTO settings (key, value, updated_at_ms)
-                     VALUES (?1, ?2, ?3)
-                     ON CONFLICT(key) DO UPDATE SET
-                         value = excluded.value,
-                         updated_at_ms = excluded.updated_at_ms",
-                )?;
-                set_stmt.execute(params![
-                    EVENTS_PURGED_BEFORE_SEQ_KEY,
-                    latest.to_string(),
-                    now_ms,
-                ])?;
-            }
+            let now_ms = sql_now_ms(&tx)?;
+            let _: i64 = advance_purged_before_seq(&tx, latest, now_ms)?;
             let mut del_stmt = tx.prepare_cached("DELETE FROM events")?;
             del_stmt.execute([])?
         };
         tx.commit()?;
         Ok(deleted)
     }
+}
+
+fn cap_event_detail(detail: Option<&str>) -> Option<&str> {
+    detail.map(|text| {
+        if text.len() <= MAX_EVENT_DETAIL_BYTES {
+            text
+        } else {
+            let end = text.floor_char_boundary(MAX_EVENT_DETAIL_BYTES);
+            text.get(..end).unwrap_or("")
+        }
+    })
+}
+
+fn read_purged_before_seq(conn: &Connection) -> Result<i64, StoreError> {
+    let mut stmt = conn.prepare_cached("SELECT value FROM settings WHERE key = ?1")?;
+    let raw: Option<String> = stmt
+        .query_row([EVENTS_PURGED_BEFORE_SEQ_KEY], |row| row.get(0))
+        .optional()?;
+    let Some(value) = raw else {
+        return Ok(0);
+    };
+    value
+        .parse::<i64>()
+        .map_err(|_| StoreError::InvalidStoredValue {
+            column: "settings.events.purged_before_seq",
+            value,
+        })
+}
+
+fn read_retention_policy(conn: &Connection) -> Result<(u64, usize), StoreError> {
+    let mut stmt = conn.prepare_cached("SELECT value FROM settings WHERE key = ?1")?;
+    let days_raw: Option<String> = stmt
+        .query_row([EVENTS_RETENTION_DAYS_KEY], |row| row.get(0))
+        .optional()?;
+    let rows_raw: Option<String> = stmt
+        .query_row([EVENTS_MAX_ROWS_KEY], |row| row.get(0))
+        .optional()?;
+    let retention_days = days_raw
+        .as_deref()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_EVENT_RETENTION_DAYS);
+    let max_rows = rows_raw
+        .as_deref()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_EVENT_MAX_ROWS);
+    Ok((retention_days, max_rows))
+}
+
+fn advance_purged_before_seq(
+    tx: &Transaction<'_>,
+    cutoff_seq: i64,
+    now_ms: i64,
+) -> Result<i64, StoreError> {
+    let current = read_purged_before_seq(tx)?;
+    if cutoff_seq > current {
+        let mut set_stmt = tx.prepare_cached(
+            "INSERT INTO settings (key, value, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                 value = excluded.value,
+                 updated_at_ms = excluded.updated_at_ms",
+        )?;
+        set_stmt.execute(params![
+            EVENTS_PURGED_BEFORE_SEQ_KEY,
+            cutoff_seq.to_string(),
+            now_ms,
+        ])?;
+        Ok(cutoff_seq)
+    } else {
+        Ok(current)
+    }
+}
+
+fn prune_events_in_tx(
+    tx: &Transaction<'_>,
+    now_ms: i64,
+    retention_days: u64,
+    max_rows: usize,
+) -> Result<EventPruneOutcome, StoreError> {
+    let age_seq: Option<i64> = if retention_days > 0 {
+        let max_age_ms =
+            i64::try_from(retention_days.saturating_mul(MILLIS_PER_DAY)).unwrap_or(i64::MAX);
+        let cutoff_ms = now_ms.saturating_sub(max_age_ms);
+        let mut stmt = tx.prepare_cached("SELECT MAX(seq) FROM events WHERE at_ms < ?1")?;
+        stmt.query_row([cutoff_ms], |row| row.get(0))?
+    } else {
+        None
+    };
+
+    let count_seq: Option<i64> = if max_rows > 0 {
+        let mut stmt =
+            tx.prepare_cached("SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ?1")?;
+        stmt.query_row([usize_to_i64(max_rows)], |row| row.get(0))
+            .optional()?
+    } else {
+        None
+    };
+
+    let prune_through = match (age_seq, count_seq) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    let (deleted, purged_before_seq) = if let Some(cutoff_seq) = prune_through {
+        let mut del_stmt = tx.prepare_cached("DELETE FROM events WHERE seq <= ?1")?;
+        let deleted = del_stmt.execute([cutoff_seq])?;
+        let purged_before_seq = advance_purged_before_seq(tx, cutoff_seq, now_ms)?;
+        (deleted, purged_before_seq)
+    } else {
+        (0, read_purged_before_seq(tx)?)
+    };
+
+    Ok(EventPruneOutcome {
+        deleted,
+        purged_before_seq,
+        retention_days,
+        max_rows,
+    })
 }
 
 fn generate_boot_epoch() -> u64 {
@@ -1414,6 +1542,7 @@ fn insert_event_tx(
     detail: Option<&str>,
     at_ms: i64,
 ) -> Result<SpoolEvent, StoreError> {
+    let detail = cap_event_detail(detail);
     let mut insert_stmt = tx.prepare_cached(
         "INSERT INTO events (
             event_id, at_ms, kind, job_id, media_id, clip_id, source, actor_name, detail
@@ -1436,6 +1565,10 @@ fn insert_event_tx(
     let event_id = format!("ev-{seq}");
     let mut update_stmt = tx.prepare_cached("UPDATE events SET event_id = ?1 WHERE seq = ?2")?;
     update_stmt.execute(params![&event_id, seq])?;
+    if seq > 0 && seq % EVENT_LAZY_PRUNE_INTERVAL == 0 {
+        let (retention_days, max_rows) = read_retention_policy(tx)?;
+        let _: EventPruneOutcome = prune_events_in_tx(tx, at_ms, retention_days, max_rows)?;
+    }
     Ok(SpoolEvent {
         seq,
         event_id,
@@ -2835,8 +2968,8 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(user_version, 3);
-        assert_eq!(store.schema_version().unwrap(), 3);
+        assert_eq!(user_version, USER_SCHEMA_VERSION);
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(
             store.get_media(media_id).unwrap().unwrap().title,
             "V2 Video"
@@ -2851,6 +2984,208 @@ mod tests {
         // Reopening preserves the exact same boot epoch.
         let reopened = SpoolStore::open(&db_path).unwrap();
         assert_eq!(reopened.event_boot_epoch().unwrap(), epoch);
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test constructs a legacy v3 SQLite database fixture before opening via SpoolStore"
+    )]
+    fn migrates_v3_schema_transactionally_to_v4() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v3.sqlite");
+        let saved_epoch: u64 = 42_424_242;
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_version (version INTEGER PRIMARY KEY NOT NULL);
+                 INSERT INTO schema_version (version) VALUES (3);
+                 CREATE TABLE settings (
+                     key TEXT PRIMARY KEY NOT NULL,
+                     value TEXT NOT NULL,
+                     updated_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE events (
+                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                     event_id TEXT NOT NULL,
+                     at_ms INTEGER NOT NULL,
+                     kind TEXT NOT NULL,
+                     job_id TEXT,
+                     media_id TEXT,
+                     clip_id TEXT,
+                     source TEXT,
+                     actor_name TEXT,
+                     detail TEXT
+                 );
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO settings (key, value, updated_at_ms) VALUES (?1, ?2, 1000)",
+                params![EVENTS_BOOT_EPOCH_KEY, saved_epoch.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO events (event_id, at_ms, kind, source, detail)
+                 VALUES ('ev-1', 1000, 'trigger', 'legacy', 'kept')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = SpoolStore::open(&db_path).unwrap();
+        let user_version: i32 = store
+            .conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, 4);
+        assert_eq!(store.schema_version().unwrap(), 4);
+        assert_eq!(store.event_boot_epoch().unwrap(), saved_epoch);
+
+        let idx_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_events_at_ms'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_count, 1);
+
+        let events = store.events_after(0, &EventFilter::default(), 10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].detail.as_deref(), Some("kept"));
+    }
+
+    #[test]
+    fn event_detail_is_capped_utf8_safely_at_4_kib() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let mut payload = "a".repeat(MAX_EVENT_DETAIL_BYTES - 1);
+        payload.push('🚀'); // 4 bytes crossing the 4,096-byte boundary
+        payload.push_str("你好世界");
+
+        let ev = store
+            .record_event(
+                EventKind::Trigger,
+                None,
+                None,
+                None,
+                Some("utf8"),
+                None,
+                Some(&payload),
+                1_000,
+            )
+            .unwrap();
+        let returned = ev.detail.unwrap();
+        assert!(returned.len() <= MAX_EVENT_DETAIL_BYTES);
+        assert_eq!(returned.len(), MAX_EVENT_DETAIL_BYTES - 1);
+
+        let stored = store.events_after(0, &EventFilter::default(), 1).unwrap();
+        assert_eq!(stored[0].detail.as_deref(), Some(returned.as_str()));
+
+        // Pure CJK string crossing boundary stays valid UTF-8 and <= 4,096 bytes.
+        let cjk = "漢".repeat(2_000); // 6,000 bytes (3 bytes each)
+        let ev_cjk = store
+            .record_event(
+                EventKind::Trigger,
+                None,
+                None,
+                None,
+                Some("cjk"),
+                None,
+                Some(&cjk),
+                1_001,
+            )
+            .unwrap();
+        let cjk_detail = ev_cjk.detail.unwrap();
+        assert!(cjk_detail.len() <= MAX_EVENT_DETAIL_BYTES);
+        assert_eq!(cjk_detail.len() % 3, 0);
+        assert_eq!(cjk_detail.len(), (MAX_EVENT_DETAIL_BYTES / 3) * 3);
+    }
+
+    #[test]
+    fn prune_events_enforces_age_and_max_rows_and_advances_purged_before_seq() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let day_ms = i64::try_from(MILLIS_PER_DAY).unwrap();
+        let now = 100 * day_ms;
+
+        // 2 old events (40 days old), 4 recent events.
+        let mut seqs = Vec::new();
+        for age_days in [45_i64, 35, 10, 5, 2, 1] {
+            let ev = store
+                .record_event(
+                    EventKind::Trigger,
+                    None,
+                    None,
+                    None,
+                    Some("prune"),
+                    None,
+                    Some("item"),
+                    now - age_days * day_ms,
+                )
+                .unwrap();
+            seqs.push(ev.seq);
+        }
+
+        // Disabling both bounds prunes nothing.
+        let noop = store.prune_events(now, 0, 0).unwrap();
+        assert_eq!(noop.deleted, 0);
+        assert_eq!(noop.purged_before_seq, 0);
+
+        // Age pruning removes the 2 events older than 30 days.
+        let age_out = store.prune_events(now, 30, 0).unwrap();
+        assert_eq!(age_out.deleted, 2);
+        assert_eq!(age_out.purged_before_seq, seqs[1]);
+        assert_eq!(store.purged_before_seq().unwrap(), seqs[1]);
+        assert_eq!(store.earliest_event_seq().unwrap(), Some(seqs[2]));
+
+        // Row-count pruning trims down to the 2 newest rows.
+        let count_out = store.prune_events(now, 0, 2).unwrap();
+        assert_eq!(count_out.deleted, 2);
+        assert_eq!(count_out.purged_before_seq, seqs[3]);
+        assert_eq!(store.earliest_event_seq().unwrap(), Some(seqs[4]));
+
+        // Combined pruning keeps the stricter bound (max_rows=1 removes seqs[4]).
+        let combined = store.prune_events(now, 30, 1).unwrap();
+        assert_eq!(combined.deleted, 1);
+        assert_eq!(combined.purged_before_seq, seqs[4]);
+        let remaining = store.events_after(0, &EventFilter::default(), 10).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].seq, seqs[5]);
+    }
+
+    #[test]
+    fn lazy_prune_runs_on_500th_event_using_settings_policy() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        store.set_setting(EVENTS_MAX_ROWS_KEY, "20", 1_000).unwrap();
+        assert_eq!(
+            store.event_retention_policy().unwrap(),
+            (DEFAULT_EVENT_RETENTION_DAYS, 20)
+        );
+
+        for i in 1..=500_i64 {
+            let _: SpoolEvent = store
+                .record_event(
+                    EventKind::Trigger,
+                    None,
+                    None,
+                    None,
+                    Some("lazy"),
+                    None,
+                    Some("tick"),
+                    1_000 + i,
+                )
+                .unwrap();
+        }
+
+        let remaining = store
+            .events_after(0, &EventFilter::default(), 1_000)
+            .unwrap();
+        assert_eq!(remaining.len(), 20);
+        assert_eq!(remaining[0].seq, 481);
+        assert_eq!(remaining[19].seq, 500);
+        assert!(store.purged_before_seq().unwrap() >= 480);
     }
 
     #[test]

@@ -48,6 +48,7 @@ use crate::ops::{
 use crate::paths::SpoolPaths;
 
 const MAX_STDIN_INGEST_BYTES: u64 = 16 * 1024 * 1024;
+const DEFAULT_EVENTS_LIST_LIMIT: usize = 50;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -175,11 +176,11 @@ enum Command {
         #[arg(long)]
         output: Option<PathBuf>,
     },
-    /// Query, follow, or clear the durable event log.
+    /// Query, follow, prune, or clear the durable event log.
     Events {
-        /// Maximum events to return when listing.
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
+        /// Maximum events to return when listing (default: 50).
+        #[arg(long)]
+        limit: Option<usize>,
         /// Return or follow events strictly after this sequence cursor (ascending).
         #[arg(long)]
         after_seq: Option<i64>,
@@ -204,6 +205,15 @@ enum Command {
         /// Follow indefinitely until EOF or SIGPIPE (incompatible with `--timeout-sec` and `--json`).
         #[arg(long)]
         forever: bool,
+        /// Prune expired or excess stored events according to the retention policy.
+        #[arg(long)]
+        prune: bool,
+        /// Age retention window in days for `--prune` (`0` disables age pruning).
+        #[arg(long)]
+        retention_days: Option<u64>,
+        /// Maximum retained event rows for `--prune` (`0` disables count pruning).
+        #[arg(long)]
+        max_rows: Option<usize>,
         /// Clear all stored events and advance the purge cursor.
         #[arg(long)]
         clear: bool,
@@ -628,6 +638,50 @@ fn format_event_tsv(event: &SpoolEvent) -> String {
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors Command::Events CLI flag set for mutual-exclusion validation"
+)]
+fn validate_events_prune_flags(
+    prune: bool,
+    retention_days: Option<u64>,
+    max_rows: Option<usize>,
+    clear: bool,
+    follow: bool,
+    forever: bool,
+    timeout_sec: Option<u64>,
+    after_seq: Option<i64>,
+    kind: Option<&str>,
+    source: Option<&str>,
+    job: Option<&str>,
+    media: Option<&str>,
+    limit: Option<usize>,
+) -> Result<(), OpsError> {
+    if !prune && (retention_days.is_some() || max_rows.is_some()) {
+        return Err(OpsError::InvalidArgument(
+            "--retention-days and --max-rows require --prune".to_owned(),
+        ));
+    }
+    if prune
+        && (clear
+            || follow
+            || forever
+            || timeout_sec.is_some()
+            || after_seq.is_some()
+            || kind.is_some()
+            || source.is_some()
+            || job.is_some()
+            || media.is_some()
+            || limit.is_some())
+    {
+        return Err(OpsError::InvalidArgument(
+            "--prune cannot be combined with --clear, --follow, --forever, --timeout-sec, --after-seq, --kind, --source, --job, --media, or --limit"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
     match &cli.command {
         Command::Probe {
@@ -919,8 +973,53 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
             follow,
             timeout_sec,
             forever,
+            prune,
+            retention_days,
+            max_rows,
             clear,
         } => {
+            validate_events_prune_flags(
+                *prune,
+                *retention_days,
+                *max_rows,
+                *clear,
+                *follow,
+                *forever,
+                *timeout_sec,
+                *after_seq,
+                kind.as_deref(),
+                source.as_deref(),
+                job.as_deref(),
+                media.as_deref(),
+                *limit,
+            )?;
+
+            if *prune {
+                let outcome = ops.events_prune(*retention_days, *max_rows)?;
+                if cli.json {
+                    write_json_output(&serde_json::json!({
+                        "pruned": outcome.deleted,
+                        "purged_before_seq": outcome.purged_before_seq,
+                        "retention_days": outcome.retention_days,
+                        "max_rows": outcome.max_rows,
+                    }))?;
+                } else {
+                    let noun = if outcome.deleted == 1 {
+                        "event"
+                    } else {
+                        "events"
+                    };
+                    write_line(&format!(
+                        "pruned {} {noun} (purged_before_seq={}, retention_days={}, max_rows={})",
+                        outcome.deleted,
+                        outcome.purged_before_seq,
+                        outcome.retention_days,
+                        outcome.max_rows
+                    ))?;
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+
             if *clear {
                 if after_seq.is_some()
                     || kind.is_some()
@@ -1007,7 +1106,11 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
                 };
             }
 
-            let events = ops.events_list(*after_seq, &filter, *limit)?;
+            let events = ops.events_list(
+                *after_seq,
+                &filter,
+                limit.unwrap_or(DEFAULT_EVENTS_LIST_LIMIT),
+            )?;
             if cli.json {
                 write_json_output(&events)?;
             } else if events.is_empty() {
@@ -1578,5 +1681,222 @@ mod tests {
         let trigger =
             Cli::try_parse_from(["spool", "trigger", "--source", "ci", "--detail", "ok"]).unwrap();
         assert!(matches!(trigger.command, Command::Trigger { .. }));
+    }
+
+    #[test]
+    fn cli_events_prune_flag_validation() {
+        let parsed = Cli::try_parse_from([
+            "spool",
+            "events",
+            "--prune",
+            "--retention-days",
+            "7",
+            "--max-rows",
+            "1000",
+        ])
+        .unwrap();
+        let Command::Events {
+            limit,
+            after_seq,
+            kind,
+            source,
+            job,
+            media,
+            follow,
+            timeout_sec,
+            forever,
+            prune,
+            retention_days,
+            max_rows,
+            clear,
+        } = parsed.command
+        else {
+            panic!("expected Events command, got {:?}", parsed.command);
+        };
+        assert!(prune);
+        assert_eq!(retention_days, Some(7));
+        assert_eq!(max_rows, Some(1_000));
+        validate_events_prune_flags(
+            prune,
+            retention_days,
+            max_rows,
+            clear,
+            follow,
+            forever,
+            timeout_sec,
+            after_seq,
+            kind.as_deref(),
+            source.as_deref(),
+            job.as_deref(),
+            media.as_deref(),
+            limit,
+        )
+        .unwrap();
+
+        // --retention-days / --max-rows require --prune.
+        assert!(
+            validate_events_prune_flags(
+                false,
+                Some(7),
+                None,
+                false,
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            validate_events_prune_flags(
+                false,
+                None,
+                Some(50),
+                false,
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None
+            )
+            .is_err()
+        );
+
+        // --prune rejects combining with --clear, --follow, --forever, --after-seq, filters, or --limit.
+        assert!(
+            validate_events_prune_flags(
+                true, None, None, true, false, false, None, None, None, None, None, None, None
+            )
+            .is_err()
+        );
+        assert!(
+            validate_events_prune_flags(
+                true, None, None, false, true, false, None, None, None, None, None, None, None
+            )
+            .is_err()
+        );
+        assert!(
+            validate_events_prune_flags(
+                true, None, None, false, false, true, None, None, None, None, None, None, None
+            )
+            .is_err()
+        );
+        assert!(
+            validate_events_prune_flags(
+                true,
+                None,
+                None,
+                false,
+                false,
+                false,
+                None,
+                Some(10),
+                None,
+                None,
+                None,
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            validate_events_prune_flags(
+                true,
+                None,
+                None,
+                false,
+                false,
+                false,
+                None,
+                None,
+                Some("trigger"),
+                None,
+                None,
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            validate_events_prune_flags(
+                true,
+                None,
+                None,
+                false,
+                false,
+                false,
+                None,
+                None,
+                None,
+                Some("cli"),
+                None,
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            validate_events_prune_flags(
+                true,
+                None,
+                None,
+                false,
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                Some("job-1"),
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            validate_events_prune_flags(
+                true,
+                None,
+                None,
+                false,
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("media-1"),
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            validate_events_prune_flags(
+                true,
+                None,
+                None,
+                false,
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(10)
+            )
+            .is_err()
+        );
     }
 }

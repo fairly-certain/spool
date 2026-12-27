@@ -58,7 +58,7 @@ Spool owns the download queue, SQLite WAL + FTS5 library, cleaned transcripts, t
 
 ### Reactive events & external listeners
 
-Spool writes a durable, monotonic event log (`events` table with a persistent 53-bit `boot_epoch` cursor) atomically alongside every job, media, transcript, clip, and subscription mutation, and streams live push frames over `spool.sock` (falling back to `PRAGMA data_version` polling when the desktop app is closed). External tools, agents, or local Whisper/Hex/LLM workers can react cleanly without polling loops:
+Spool writes a durable, monotonic event log (`events` table with a persistent 53-bit `boot_epoch` cursor) atomically alongside every job, media, transcript, clip, and subscription mutation, and streams live push frames over `spool.sock` (falling back to `PRAGMA data_version` polling when the desktop app is closed). Stored events are automatically pruned after 30 days or 50,000 rows (configurable via `events.retention_days` and `events.max_rows`, or run on demand with `spool events --prune`), and event `detail` metadata is capped UTF-8-safely at 4 KiB. External tools, agents, or local Whisper/Hex/LLM workers can react cleanly without polling loops:
 
 ```sh
 spool wait --after-seq 0 --kind media_added,transcript_missing --timeout-sec 45 --json

@@ -1280,6 +1280,10 @@ fn run_worker(
         }
     }
 
+    if let Err(err) = store.prune_events_default(now_ms()) {
+        eprintln!("spool-desktop: failed to prune durable events on startup: {err}");
+    }
+
     if let Ok(latest_seq) = store.latest_event_seq() {
         push_hub.sync_initial_seq(latest_seq);
     }
@@ -3369,12 +3373,22 @@ fn push_json_opt_str_field(out: &mut String, key: &str, value: Option<&str>) {
     }
 }
 
+const MAX_TRANSCRIPT_MISSING_REASON_CHARS: usize = 512;
+
+fn truncate_chars(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((idx, _)) => text.get(..idx).unwrap_or(text),
+        None => text,
+    }
+}
+
 fn encode_transcript_missing_detail(
     file_path: &str,
     url: &str,
     language: &str,
     reason: &str,
 ) -> String {
+    let reason = truncate_chars(reason, MAX_TRANSCRIPT_MISSING_REASON_CHARS);
     let mut out =
         String::with_capacity(file_path.len() + url.len() + language.len() + reason.len() + 64);
     out.push_str("{\"file_path\":");
