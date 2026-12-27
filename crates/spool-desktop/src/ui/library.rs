@@ -28,6 +28,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             .placeholder("Search title or transcript...")
             .width(Some(METRICS.search_w))
             .on_edit(|s: &mut AppState| &mut s.search_query)
+            .on_change(|s: &mut AppState, _tx: &mut Tx| s.ensure_selection())
             .build(p.k)
             .key("library-search-input"),
     );
@@ -95,11 +96,13 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             let selected = state.selected_media_id == Some(item.id);
             let hovered = state.hovered_media_id == Some(item.id);
             let expanded = state.expanded_media_id == Some(item.id);
-            let transcript_text = state
-                .transcripts
+            let meta = state.media_meta.get(&item.id);
+            let has_transcript = meta.is_some_and(|m| m.has_transcript);
+            let clip_count = meta.map_or(0, |m| m.clip_count);
+            let transcript_snippet = state
+                .media_details
                 .get(&item.id)
-                .map(|tr| tr.plain_text.clone());
-            let clip_count = state.clips.get(&item.id).map_or(0, Vec::len);
+                .and_then(|d| d.transcript_snippet.as_deref());
             let thumb = state.thumbnail(item.thumbnail_path.as_deref());
             rows = rows.child(media_row(
                 item,
@@ -107,7 +110,8 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 selected,
                 hovered,
                 expanded,
-                transcript_text,
+                has_transcript,
+                transcript_snippet,
                 clip_count,
                 p,
             ));
@@ -131,7 +135,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "media card builder receives item record, thumbnail, interaction flags, transcript snippet, clip count, and theme"
+    reason = "media card builder receives item record, thumbnail, interaction flags, transcript summary, clip count, and theme"
 )]
 fn media_row(
     item: &MediaRecord,
@@ -139,12 +143,12 @@ fn media_row(
     selected: bool,
     hovered: bool,
     expanded: bool,
-    transcript_text: Option<String>,
+    has_transcript: bool,
+    transcript_snippet: Option<&str>,
     clip_count: usize,
     p: Paint,
 ) -> El {
     let media_id = item.id;
-    let has_transcript = transcript_text.is_some();
     let show_actions = hovered || selected || expanded;
     let bg = if selected {
         p.bg_elevated()
@@ -221,7 +225,6 @@ fn media_row(
 
     let path_for_dbl = item.file_path.clone();
     let path_for_menu = item.file_path.clone();
-    let tr_for_details = transcript_text.clone();
 
     let mut card = col()
         .key(format!("media-row-{media_id}"))
@@ -245,22 +248,22 @@ fn media_row(
             if s.selected_media_id == Some(media_id) {
                 s.toggle_media_expanded(media_id);
             } else {
-                s.selected_media_id = Some(media_id);
+                s.select_media(media_id);
             }
         })
         .on_double_press(move |s: &mut AppState| {
-            s.selected_media_id = Some(media_id);
+            s.select_media(media_id);
             s.open_path(path_for_dbl.clone());
         })
         .on_secondary_press(move |s: &mut AppState, at, tx: &mut Tx| {
-            s.selected_media_id = Some(media_id);
+            s.select_media(media_id);
             let mut menu = PopupMenu::new()
                 .item(PopupItem::new("open", "Open"))
                 .item(PopupItem::new("reveal", REVEAL_LABEL))
                 .item(PopupItem::new("copy-path", "Copy Path"))
                 .item(PopupItem::new("inspector", "Open Transcript / Inspector"))
                 .item(PopupItem::new("fetch-transcript", "Fetch Transcript"));
-            if transcript_text.is_some() {
+            if has_transcript {
                 menu = menu.item(PopupItem::new("copy-transcript", "Copy Transcript"));
             }
             menu = menu
@@ -268,7 +271,6 @@ fn media_row(
                 .item(PopupItem::new("delete", "Delete from Library"));
 
             let path_pick = path_for_menu.clone();
-            let tr_pick = transcript_text.clone();
             tx.popup_menu(
                 menu,
                 at,
@@ -281,12 +283,7 @@ fn media_row(
                     }
                     Some("inspector") => st.open_inspector_for_media(media_id),
                     Some("fetch-transcript") => st.fetch_transcript_for(media_id),
-                    Some("copy-transcript") => {
-                        if let Some(tr) = &tr_pick {
-                            tx.copy(tr);
-                            st.notice = Some("Transcript copied to clipboard.".to_owned());
-                        }
-                    }
+                    Some("copy-transcript") => st.copy_transcript(media_id, tx),
                     Some("delete") => st.delete_media(media_id),
                     _ => {}
                 },
@@ -300,7 +297,8 @@ fn media_row(
             .child(media_details(
                 item,
                 clip_count,
-                tr_for_details.as_deref(),
+                has_transcript,
+                transcript_snippet,
                 p,
             ));
     }
@@ -389,7 +387,8 @@ fn media_action_buttons(item: &MediaRecord, expanded: bool, p: Paint) -> El {
 fn media_details(
     item: &MediaRecord,
     clip_count: usize,
-    transcript_text: Option<&str>,
+    has_transcript: bool,
+    transcript_snippet: Option<&str>,
     p: Paint,
 ) -> El {
     let mut details = col()
@@ -402,9 +401,10 @@ fn media_details(
         details = details.child(detail_kv("Clips", &clip_count.to_string(), false, p));
     }
 
-    if let Some(tr) = transcript_text {
-        let snippet = tr.chars().take(180).collect::<String>();
-        details = details.child(detail_kv("Transcript", &snippet, false, p));
+    if let Some(snippet) = transcript_snippet {
+        details = details.child(detail_kv("Transcript", snippet, false, p));
+    } else if has_transcript {
+        details = details.child(detail_kv("Transcript", "Loading...", false, p));
     }
 
     details

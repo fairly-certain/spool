@@ -354,3 +354,18 @@ pub(crate) fn format_duration(seconds: u64) -> String {
 pub(crate) fn format_timestamp_ms(ms: u64) -> String {
     format_duration(ms / 1_000)
 }
+
+/// Formats a past timestamp relative to `now_ms` (e.g. `"Just now"`, `"5m ago"`, `"2h ago"`, `"3d ago"`).
+#[must_use]
+pub(crate) fn format_relative_time(timestamp_ms: i64, now_ms: i64) -> String {
+    let delta_secs = now_ms.saturating_sub(timestamp_ms).max(0) / 1_000;
+    if delta_secs < 60 {
+        "Just now".to_owned()
+    } else if delta_secs < 3_600 {
+        format!("{}m ago", delta_secs / 60)
+    } else if delta_secs < 86_400 {
+        format!("{}h ago", delta_secs / 3_600)
+    } else {
+        format!("{}d ago", delta_secs / 86_400)
+    }
+}

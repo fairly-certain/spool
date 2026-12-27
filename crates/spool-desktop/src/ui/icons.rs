@@ -122,7 +122,10 @@ pub(crate) static RSS: Icon = Icon {
     body: r#"<circle cx="4" cy="12" r="1.25" fill="currentColor"/><path d="M3 7.5A5.5 5.5 0 0 1 8.5 13M3 3A10 10 0 0 1 13 13" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" fill="none"/>"#,
 };
 
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "INFO icon is kept in the icon set for status callouts and inline help"
+)]
 pub(crate) static INFO: Icon = Icon {
     name: "sp-info",
     view: 16.0,

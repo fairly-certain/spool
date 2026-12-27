@@ -11,7 +11,10 @@ use rune::{Color, TextStyle};
 use rune_kit::{Kit, StateColors};
 
 /// 4 pt spatial scale and named structural dimensions.
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "Metrics defines the full spatial scale shared across desktop views and future controls"
+)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Metrics {
     pub(crate) sidebar_w: f32,

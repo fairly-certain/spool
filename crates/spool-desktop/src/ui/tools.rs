@@ -4,9 +4,11 @@ use rune::{El, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Placement, Select, SelectAppearance};
 use spool_protocol::ToolStatus;
 
-use crate::state::{AppState, COOKIES_OPTIONS};
+use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::{icons, scroll_pane, status_pill};
+
+const COOKIES_LABELS: &[&str] = &["No cookies", "Brave", "Chrome", "Firefox", "Safari", "Edge"];
 
 pub(crate) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
     let header = row()
@@ -157,8 +159,7 @@ fn tool_row(tool: &ToolStatus, p: Paint) -> El {
 }
 
 fn cookies_card(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
-    let cookie_labels: Vec<&str> = COOKIES_OPTIONS.iter().map(|(_, label)| *label).collect();
-    let cookies_select = Select::new("tools-cookies-select", &cookie_labels)
+    let cookies_select = Select::new("tools-cookies-select", COOKIES_LABELS)
         .appearance(SelectAppearance::Field)
         .placement(Placement::BottomEnd)
         .width(METRICS.cookies_select_w)

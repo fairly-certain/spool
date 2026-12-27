@@ -6,7 +6,7 @@ use spool_protocol::SubscriptionRecord;
 
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
-use crate::ui::{icons, pill, scroll_pane};
+use crate::ui::{format_relative_time, icons, pill, scroll_pane};
 
 pub(crate) fn view(state: &AppState, p: Paint) -> El {
     let header = row()
@@ -92,7 +92,13 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         for sub in &state.subscriptions {
             let selected = state.selected_subscription_id == Some(sub.id);
             let hovered = state.hovered_subscription_id == Some(sub.id);
-            rows = rows.child(subscription_row(sub, selected, hovered, p));
+            rows = rows.child(subscription_row(
+                sub,
+                state.snapshot_now_ms,
+                selected,
+                hovered,
+                p,
+            ));
         }
     }
 
@@ -112,7 +118,13 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         ))
 }
 
-fn subscription_row(sub: &SubscriptionRecord, selected: bool, hovered: bool, p: Paint) -> El {
+fn subscription_row(
+    sub: &SubscriptionRecord,
+    now_ms: Option<i64>,
+    selected: bool,
+    hovered: bool,
+    p: Paint,
+) -> El {
     let sub_id = sub.id;
     let show_actions = hovered || selected;
     let bg = if selected {
@@ -128,9 +140,10 @@ fn subscription_row(sub: &SubscriptionRecord, selected: bool, hovered: bool, p: 
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .unwrap_or(&sub.url);
-    let last_checked = match sub.last_checked_ms {
-        Some(ms) => format_last_checked(ms),
-        None => "Never checked".to_owned(),
+    let last_checked = match (sub.last_checked_ms, now_ms) {
+        (Some(ms), Some(now)) => format!("Checked {}", format_relative_time(ms, now)),
+        (Some(_), None) => "Checked".to_owned(),
+        (None, _) => "Never".to_owned(),
     };
 
     let url_for_menu = sub.url.clone();
@@ -217,9 +230,4 @@ fn subscription_row(sub: &SubscriptionRecord, selected: bool, hovered: bool, p: 
             );
         })
         .child(content)
-}
-
-fn format_last_checked(ms: i64) -> String {
-    let secs = (ms / 1_000).max(0);
-    format!("Checked (unix {secs})")
 }

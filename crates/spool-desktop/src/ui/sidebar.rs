@@ -20,9 +20,7 @@ fn section_icon(section: Section) -> &'static Icon {
 }
 
 pub(crate) fn view(state: &AppState, dark: bool, p: Paint) -> El {
-    let active_count = state.count_active_jobs();
-    let completed_count = state.count_completed_jobs();
-    let failed_count = state.count_failed_jobs();
+    let counts = state.sidebar_counts();
     let tools_healthy = state.tools_all_healthy();
 
     let nav_items = col()
@@ -32,43 +30,48 @@ pub(crate) fn view(state: &AppState, dark: bool, p: Paint) -> El {
         .child(nav_row(
             Section::QueueActive,
             state.section == Section::QueueActive,
-            (active_count > 0)
-                .then(|| count_pill(&active_count.to_string(), Some(p.info_colors()), p)),
+            (counts.active_jobs > 0)
+                .then(|| count_pill(&counts.active_jobs.to_string(), Some(p.info_colors()), p)),
             p,
         ))
         .child(nav_row(
             Section::QueueCompleted,
             state.section == Section::QueueCompleted,
-            (completed_count > 0)
-                .then(|| count_pill(&completed_count.to_string(), Some(p.success_colors()), p)),
+            (counts.completed_jobs > 0).then(|| {
+                count_pill(
+                    &counts.completed_jobs.to_string(),
+                    Some(p.success_colors()),
+                    p,
+                )
+            }),
             p,
         ))
         .child(nav_row(
             Section::QueueFailed,
             state.section == Section::QueueFailed,
-            (failed_count > 0)
-                .then(|| count_pill(&failed_count.to_string(), Some(p.danger_colors()), p)),
+            (counts.failed_jobs > 0)
+                .then(|| count_pill(&counts.failed_jobs.to_string(), Some(p.danger_colors()), p)),
             p,
         ))
         .child(group_label("Library", p))
         .child(nav_row(
             Section::LibraryAll,
             state.section == Section::LibraryAll,
-            (!state.media.is_empty()).then(|| count_pill(&state.media.len().to_string(), None, p)),
+            (counts.media_count > 0).then(|| count_pill(&counts.media_count.to_string(), None, p)),
             p,
         ))
         .child(nav_row(
             Section::LibraryTranscripts,
             state.section == Section::LibraryTranscripts,
-            (!state.transcripts.is_empty())
-                .then(|| count_pill(&state.transcripts.len().to_string(), None, p)),
+            (counts.transcript_count > 0)
+                .then(|| count_pill(&counts.transcript_count.to_string(), None, p)),
             p,
         ))
         .child(nav_row(
             Section::Subscriptions,
             state.section == Section::Subscriptions,
-            (!state.subscriptions.is_empty())
-                .then(|| count_pill(&state.subscriptions.len().to_string(), None, p)),
+            (counts.subscriptions_count > 0)
+                .then(|| count_pill(&counts.subscriptions_count.to_string(), None, p)),
             p,
         ))
         .child(group_label("System", p))

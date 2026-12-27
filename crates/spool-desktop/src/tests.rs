@@ -1,12 +1,16 @@
 //! Unit tests for `spool-desktop` fixture scenes, filtering, selection, and preset pairing.
 
+use std::collections::HashMap;
+
 use spool_protocol::{
-    BrowserCookies, JobState, OutputFormat, Preset, SubscriptionId, SubscriptionRecord, ToolKind,
-    VideoQuality,
+    BrowserCookies, JobState, OutputFormat, Preset, ProgressEvent, SubscriptionId,
+    SubscriptionRecord, ToolKind, TranscriptRecord, VideoQuality,
 };
 
+use crate::backend::{BackendEvent, StoreSnapshot};
 use crate::fixtures::{scene_doctor_degraded, scene_library_transcript, scene_queue_active};
-use crate::state::Section;
+use crate::state::{MediaDetails, Section, TRANSCRIPT_SNIPPET_CHARS};
+use crate::ui::{format_duration, format_relative_time};
 
 #[test]
 fn queue_active_fixture_has_expected_counts_and_selection() {
@@ -47,9 +51,20 @@ fn library_transcript_fixture_filters_by_section_and_search() {
 
     let first_id = state.media[0].id;
     assert_eq!(state.selected_media_id, Some(first_id));
-    assert_eq!(state.clips.get(&first_id).map(Vec::len), Some(2));
     assert_eq!(
-        state.transcripts.get(&first_id).map(|t| t.segments.len()),
+        state.media_meta.get(&first_id).map(|m| m.clip_count),
+        Some(2)
+    );
+    assert_eq!(
+        state.media_details.get(&first_id).map(|d| d.clips.len()),
+        Some(2)
+    );
+    assert_eq!(
+        state
+            .media_details
+            .get(&first_id)
+            .and_then(|d| d.transcript.as_ref())
+            .map(|t| t.segments.len()),
         Some(3)
     );
 
@@ -259,4 +274,123 @@ fn subscriptions_section_selection_and_delete() {
     state.delete_subscription(first_id);
     assert_eq!(state.subscriptions.len(), 1);
     assert_eq!(state.selected_subscription_id, Some(second_id));
+}
+
+#[test]
+fn snapshot_seq_drops_stale_events_and_prunes_stale_state() {
+    let mut state = scene_queue_active();
+    let active_id = state.jobs[0].id;
+    let completed_id = state.jobs[2].id;
+    state.hovered_job_id = Some(active_id);
+    state.expanded_job_id = Some(active_id);
+
+    let fresh = StoreSnapshot {
+        seq: 5,
+        loaded_at_ms: 100_000,
+        jobs: vec![state.jobs[2].clone()],
+        media: Vec::new(),
+        media_meta: HashMap::new(),
+        subscriptions: Vec::new(),
+        tools: Vec::new(),
+        thumbnails: HashMap::new(),
+    };
+    state.apply_backend_event(BackendEvent::Loaded(fresh), None);
+    assert_eq!(state.last_snapshot_seq, 5);
+    assert_eq!(state.snapshot_now_ms, Some(100_000));
+    assert_eq!(state.jobs.len(), 1);
+    assert!(state.progress.is_empty());
+    assert!(state.hovered_job_id.is_none());
+    assert!(state.expanded_job_id.is_none());
+
+    // Older snapshot must be ignored.
+    let stale = StoreSnapshot {
+        seq: 4,
+        loaded_at_ms: 50_000,
+        jobs: Vec::new(),
+        media: Vec::new(),
+        media_meta: HashMap::new(),
+        subscriptions: Vec::new(),
+        tools: Vec::new(),
+        thumbnails: HashMap::new(),
+    };
+    state.apply_backend_event(BackendEvent::Loaded(stale), None);
+    assert_eq!(state.last_snapshot_seq, 5);
+    assert_eq!(state.jobs.len(), 1);
+
+    // Trailing progress for completed job must be ignored.
+    state.apply_backend_event(
+        BackendEvent::Progress(ProgressEvent {
+            job_id: completed_id,
+            state: JobState::Downloading,
+            percent: Some(99),
+            bytes_downloaded: 100,
+            total_bytes: Some(101),
+            speed_bytes_per_sec: Some(50),
+            eta_seconds: Some(1),
+            message: None,
+        }),
+        None,
+    );
+    assert!(state.progress.is_empty());
+}
+
+#[test]
+fn synchronous_validation_preserves_invalid_form_inputs() {
+    let mut state = scene_library_transcript();
+
+    state.url_input = rune::TextEdit::new("not-a-valid-url");
+    state.submit_grab();
+    assert!(state.error.is_some());
+    assert_eq!(state.url_input.text, "not-a-valid-url");
+
+    state.subscription_url_input = rune::TextEdit::new("file:///etc/passwd");
+    state.submit_add_subscription();
+    assert!(state.error.is_some());
+    assert_eq!(state.subscription_url_input.text, "file:///etc/passwd");
+
+    state.clip_from_input = rune::TextEdit::new("0:45");
+    state.clip_to_input = rune::TextEdit::new("0:10");
+    state.submit_clip_selected();
+    assert!(state.error.is_some());
+    assert_eq!(state.clip_from_input.text, "0:45");
+    assert_eq!(state.clip_to_input.text, "0:10");
+
+    state.clip_from_input = rune::TextEdit::new("bad");
+    state.clip_to_input = rune::TextEdit::new("0:30");
+    state.submit_clip_selected();
+    assert!(state.error.is_some());
+    assert_eq!(state.clip_from_input.text, "bad");
+}
+
+#[test]
+fn media_details_precomputes_bounded_transcript_snippet() {
+    let long_text = "a".repeat(TRANSCRIPT_SNIPPET_CHARS + 50);
+    let tr = TranscriptRecord {
+        media_id: scene_library_transcript().media[0].id,
+        language: "en".to_owned(),
+        plain_text: long_text,
+        segments: Vec::new(),
+        created_at_ms: 1_000,
+    };
+    let details = MediaDetails::from_parts(Some(tr), Vec::new());
+    let snippet = details.transcript_snippet.as_deref().unwrap();
+    assert_eq!(snippet.chars().count(), TRANSCRIPT_SNIPPET_CHARS + 1);
+    assert!(snippet.ends_with('…'));
+}
+
+#[test]
+fn formatting_helpers_and_single_pass_sidebar_counts() {
+    assert_eq!(format_duration(18), "00:18");
+    assert_eq!(format_duration(3_665), "1:01:05");
+
+    let now = 10_000_000;
+    assert_eq!(format_relative_time(now - 5_000, now), "Just now");
+    assert_eq!(format_relative_time(now - 5 * 60_000, now), "5m ago");
+    assert_eq!(format_relative_time(now - 2 * 3_600_000, now), "2h ago");
+    assert_eq!(format_relative_time(now - 3 * 86_400_000, now), "3d ago");
+
+    let lib = scene_library_transcript();
+    let counts = lib.sidebar_counts();
+    assert_eq!(counts.media_count, 3);
+    assert_eq!(counts.transcript_count, 2);
 }

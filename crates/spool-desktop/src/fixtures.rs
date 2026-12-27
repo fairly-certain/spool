@@ -6,11 +6,12 @@ use std::sync::Arc;
 
 use rune::{Image, ImageCache};
 use spool_protocol::{
-    ClipId, ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord, Preset, ProgressEvent,
-    ToolKind, ToolStatus, TranscriptRecord, TranscriptSegment,
+    BrowserCookies, ClipId, ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord,
+    MediaSummaryMeta, OutputFormat, Preset, ProgressEvent, ToolKind, ToolStatus, TranscriptRecord,
+    TranscriptSegment, VideoQuality,
 };
 
-use crate::state::{AppState, Section};
+use crate::state::{AppState, MediaDetails, Section};
 
 fn synthetic_thumb(
     cache: &ImageCache,
@@ -132,6 +133,9 @@ pub(crate) fn scene_queue_active() -> AppState {
             id: downloading_id,
             url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_owned(),
             preset: Preset::Video1080p,
+            quality: Some(VideoQuality::Fhd1080p),
+            output_format: Some(OutputFormat::Mp4),
+            cookies: BrowserCookies::None,
             state: JobState::Downloading,
             source_agent: Some("claude".to_owned()),
             media_id: None,
@@ -148,6 +152,9 @@ pub(crate) fn scene_queue_active() -> AppState {
             id: queued_id,
             url: "https://vimeo.com/76979871".to_owned(),
             preset: Preset::Audio,
+            quality: Some(VideoQuality::AudioOnly),
+            output_format: Some(OutputFormat::M4a),
+            cookies: BrowserCookies::None,
             state: JobState::Queued,
             source_agent: None,
             media_id: None,
@@ -164,6 +171,9 @@ pub(crate) fn scene_queue_active() -> AppState {
             id: completed_id,
             url: "https://www.youtube.com/watch?v=jNQXAC9IVRw".to_owned(),
             preset: Preset::Best,
+            quality: Some(VideoQuality::Best),
+            output_format: Some(OutputFormat::Mp4),
+            cookies: BrowserCookies::None,
             state: JobState::Completed,
             source_agent: Some("claude".to_owned()),
             media_id: None,
@@ -280,68 +290,93 @@ pub(crate) fn scene_library_transcript() -> AppState {
         },
     ];
 
-    state.transcripts.insert(
-        first_id,
-        TranscriptRecord {
-            media_id: first_id,
-            language: "en".to_owned(),
-            plain_text: "Spool keeps downloads, cleaned transcripts, and clips in one SQLite database. Every command works identically from the CLI, MCP server, and native desktop app. Because ffmpeg and yt-dlp run inside bounded subprocesses, failures surface cleanly with stderr.".to_owned(),
-            segments: vec![
-                TranscriptSegment {
-                    start_ms: 12_000,
-                    end_ms: 28_000,
-                    text: "Spool keeps downloads, cleaned transcripts, and clips in one SQLite database.".to_owned(),
-                },
-                TranscriptSegment {
-                    start_ms: 28_000,
-                    end_ms: 46_000,
-                    text: "Every command works identically from the CLI, MCP server, and native desktop app.".to_owned(),
-                },
-                TranscriptSegment {
-                    start_ms: 46_000,
-                    end_ms: 68_000,
-                    text: "Because ffmpeg and yt-dlp run inside bounded subprocesses, failures surface cleanly with stderr.".to_owned(),
-                },
-            ],
-            created_at_ms: 1_766_690_050_000,
-        },
-    );
-
-    state.transcripts.insert(
-        second_id,
-        TranscriptRecord {
-            media_id: second_id,
-            language: "en".to_owned(),
-            plain_text: "Enable WAL mode and busy timeouts before sharing a database across CLI and desktop processes.".to_owned(),
-            segments: vec![TranscriptSegment {
-                start_ms: 5_000,
-                end_ms: 21_000,
-                text: "Enable WAL mode and busy timeouts before sharing a database across CLI and desktop processes.".to_owned(),
-            }],
-            created_at_ms: 1_766_680_050_000,
-        },
-    );
-
-    state.clips.insert(
-        first_id,
-        vec![
-            ClipRecord {
-                id: ClipId::new(),
-                media_id: first_id,
-                start_seconds: 12,
-                end_seconds: 46,
-                file_path: "/Users/micheal/Movies/Spool/clips/sqlite-overview.mp4".to_owned(),
-                created_at_ms: 1_766_691_000_000,
+    let first_transcript = TranscriptRecord {
+        media_id: first_id,
+        language: "en".to_owned(),
+        plain_text: "Spool keeps downloads, cleaned transcripts, and clips in one SQLite database. Every command works identically from the CLI, MCP server, and native desktop app. Because ffmpeg and yt-dlp run inside bounded subprocesses, failures surface cleanly with stderr.".to_owned(),
+        segments: vec![
+            TranscriptSegment {
+                start_ms: 12_000,
+                end_ms: 28_000,
+                text: "Spool keeps downloads, cleaned transcripts, and clips in one SQLite database.".to_owned(),
             },
-            ClipRecord {
-                id: ClipId::new(),
-                media_id: first_id,
-                start_seconds: 46,
-                end_seconds: 68,
-                file_path: "/Users/micheal/Movies/Spool/clips/bounded-subprocesses.mp4".to_owned(),
-                created_at_ms: 1_766_691_100_000,
+            TranscriptSegment {
+                start_ms: 28_000,
+                end_ms: 46_000,
+                text: "Every command works identically from the CLI, MCP server, and native desktop app.".to_owned(),
+            },
+            TranscriptSegment {
+                start_ms: 46_000,
+                end_ms: 68_000,
+                text: "Because ffmpeg and yt-dlp run inside bounded subprocesses, failures surface cleanly with stderr.".to_owned(),
             },
         ],
+        created_at_ms: 1_766_690_050_000,
+    };
+
+    let second_transcript = TranscriptRecord {
+        media_id: second_id,
+        language: "en".to_owned(),
+        plain_text: "Enable WAL mode and busy timeouts before sharing a database across CLI and desktop processes.".to_owned(),
+        segments: vec![TranscriptSegment {
+            start_ms: 5_000,
+            end_ms: 21_000,
+            text: "Enable WAL mode and busy timeouts before sharing a database across CLI and desktop processes.".to_owned(),
+        }],
+        created_at_ms: 1_766_680_050_000,
+    };
+
+    let first_clips = vec![
+        ClipRecord {
+            id: ClipId::new(),
+            media_id: first_id,
+            start_seconds: 12,
+            end_seconds: 46,
+            file_path: "/Users/micheal/Movies/Spool/clips/sqlite-overview.mp4".to_owned(),
+            created_at_ms: 1_766_691_000_000,
+        },
+        ClipRecord {
+            id: ClipId::new(),
+            media_id: first_id,
+            start_seconds: 46,
+            end_seconds: 68,
+            file_path: "/Users/micheal/Movies/Spool/clips/bounded-subprocesses.mp4".to_owned(),
+            created_at_ms: 1_766_691_100_000,
+        },
+    ];
+
+    state.media_meta.insert(
+        first_id,
+        MediaSummaryMeta {
+            media_id: first_id,
+            has_transcript: true,
+            clip_count: first_clips.len(),
+        },
+    );
+    state.media_meta.insert(
+        second_id,
+        MediaSummaryMeta {
+            media_id: second_id,
+            has_transcript: true,
+            clip_count: 0,
+        },
+    );
+    state.media_meta.insert(
+        third_id,
+        MediaSummaryMeta {
+            media_id: third_id,
+            has_transcript: false,
+            clip_count: 0,
+        },
+    );
+
+    state.media_details.insert(
+        first_id,
+        MediaDetails::from_parts(Some(first_transcript), first_clips),
+    );
+    state.media_details.insert(
+        second_id,
+        MediaDetails::from_parts(Some(second_transcript), Vec::new()),
     );
 
     state.selected_media_id = Some(first_id);

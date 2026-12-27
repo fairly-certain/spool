@@ -30,9 +30,12 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         }
         Section::LibraryAll | Section::LibraryTranscripts => {
             if let Some(media) = state.selected_media() {
-                let transcript = state.transcripts.get(&media.id);
-                let clips = state.clips.get(&media.id).map(Vec::as_slice).unwrap_or(&[]);
-                media_inspector(state, media, transcript, clips, p)
+                let meta = state.media_meta.get(&media.id);
+                let has_transcript = meta.is_some_and(|m| m.has_transcript);
+                let details = state.media_details.get(&media.id);
+                let transcript = details.and_then(|d| d.transcript.as_ref());
+                let clips = details.map_or(&[][..], |d| d.clips.as_slice());
+                media_inspector(state, media, has_transcript, transcript, clips, p)
             } else {
                 empty_inspector("Select a media item to view its transcript and clips.", p)
             }
@@ -111,7 +114,7 @@ fn job_inspector(
                 content = content.child(kv_row("Speed", &format_speed(speed), false, p));
             }
             if let Some(eta) = ev.eta_seconds {
-                content = content.child(kv_row("ETA", &format!("{eta}s"), false, p));
+                content = content.child(kv_row("ETA", &format_duration(eta), false, p));
             }
         }
         if let Some(msg) = &ev.message {
@@ -204,6 +207,7 @@ fn job_inspector(
 fn media_inspector(
     state: &AppState,
     media: &MediaRecord,
+    has_transcript: bool,
     transcript: Option<&TranscriptRecord>,
     clips: &[ClipRecord],
     p: Paint,
@@ -335,6 +339,7 @@ fn media_inspector(
                     .placeholder("0:10")
                     .width(Some(METRICS.clip_input_w))
                     .on_edit(|s: &mut AppState| &mut s.clip_from_input)
+                    .on_submit(|s: &mut AppState, _tx: &mut Tx| s.submit_clip_selected())
                     .build(p.k)
                     .key("inspector-clip-from"),
             )
@@ -344,6 +349,7 @@ fn media_inspector(
                     .placeholder("0:45")
                     .width(Some(METRICS.clip_input_w))
                     .on_edit(|s: &mut AppState| &mut s.clip_to_input)
+                    .on_submit(|s: &mut AppState, _tx: &mut Tx| s.submit_clip_selected())
                     .build(p.k)
                     .key("inspector-clip-to"),
             )
@@ -365,15 +371,14 @@ fn media_inspector(
             .color(p.text())
             .grow(1.0),
     );
-    if let Some(tr) = transcript {
-        let tr_text = tr.plain_text.clone();
+    if has_transcript || transcript.is_some() {
+        let media_id = media.id;
         tr_header = tr_header
             .child(
                 Button::new("Copy")
                     .variant(ButtonVariant::Ghost)
                     .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        tx.copy(&tr_text);
-                        s.notice = Some("Transcript copied to clipboard.".to_owned());
+                        s.copy_transcript(media_id, tx);
                     })
                     .build(p.k)
                     .key("inspector-copy-transcript"),
@@ -413,6 +418,12 @@ fn media_inspector(
                     ),
             );
         }
+    } else if has_transcript {
+        tr_box = tr_box.child(
+            text("Loading transcript...")
+                .font(p.k.ty.small)
+                .color(p.muted()),
+        );
     } else {
         tr_box = tr_box
             .child(

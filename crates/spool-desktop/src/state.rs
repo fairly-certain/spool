@@ -1,15 +1,21 @@
 //! Application state, navigation sections, filtering, and backend command dispatch.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rune::{ColorScheme, Image, TextEdit};
+use spool_core::{parse_timestamp_seconds, validate_clip_range, validate_media_url};
 use spool_protocol::{
-    BrowserCookies, ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord, OutputFormat,
-    Preset, ProgressEvent, SubscriptionId, SubscriptionRecord, ToolStatus, TranscriptRecord,
-    VideoQuality,
+    BrowserCookies, ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord, MediaSummaryMeta,
+    OutputFormat, Preset, ProgressEvent, SubscriptionId, SubscriptionRecord, ToolStatus,
+    TranscriptRecord, VideoQuality,
 };
 
-use crate::backend::{BackendCommand, BackendEvent, BackendHandle};
+use crate::backend::{
+    BackendCommand, BackendEvent, BackendHandle, SETTING_APPEARANCE, SETTING_COOKIES,
+    SETTING_FORMAT, SETTING_QUALITY,
+};
+
+pub(crate) const TRANSCRIPT_SNIPPET_CHARS: usize = 240;
 
 /// Top-level sidebar navigation section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -83,6 +89,44 @@ pub(crate) const COOKIES_OPTIONS: [(BrowserCookies, &str); 6] = [
     (BrowserCookies::Edge, "Edge"),
 ];
 
+/// Lazily loaded transcript, pre-computed snippet, and clips for a single media item.
+#[derive(Debug, Clone)]
+pub(crate) struct MediaDetails {
+    pub(crate) transcript: Option<TranscriptRecord>,
+    pub(crate) transcript_snippet: Option<String>,
+    pub(crate) clips: Vec<ClipRecord>,
+}
+
+impl MediaDetails {
+    #[must_use]
+    pub(crate) fn from_parts(transcript: Option<TranscriptRecord>, clips: Vec<ClipRecord>) -> Self {
+        let transcript_snippet = transcript.as_ref().map(|tr| {
+            let mut chars = tr.plain_text.chars();
+            let mut snippet: String = chars.by_ref().take(TRANSCRIPT_SNIPPET_CHARS).collect();
+            if chars.next().is_some() {
+                snippet.push('…');
+            }
+            snippet
+        });
+        Self {
+            transcript,
+            transcript_snippet,
+            clips,
+        }
+    }
+}
+
+/// Aggregated sidebar badge counts computed in a single pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SidebarCounts {
+    pub(crate) active_jobs: usize,
+    pub(crate) completed_jobs: usize,
+    pub(crate) failed_jobs: usize,
+    pub(crate) media_count: usize,
+    pub(crate) transcript_count: usize,
+    pub(crate) subscriptions_count: usize,
+}
+
 /// Full desktop UI state.
 #[derive(Debug)]
 pub(crate) struct AppState {
@@ -102,9 +146,10 @@ pub(crate) struct AppState {
     pub(crate) clip_to_input: TextEdit,
     pub(crate) jobs: Vec<JobRecord>,
     pub(crate) media: Vec<MediaRecord>,
+    pub(crate) media_meta: HashMap<MediaId, MediaSummaryMeta>,
+    pub(crate) media_details: HashMap<MediaId, MediaDetails>,
+    pending_media_details: HashSet<MediaId>,
     pub(crate) subscriptions: Vec<SubscriptionRecord>,
-    pub(crate) transcripts: HashMap<MediaId, TranscriptRecord>,
-    pub(crate) clips: HashMap<MediaId, Vec<ClipRecord>>,
     pub(crate) tools: Vec<ToolStatus>,
     pub(crate) progress: HashMap<JobId, ProgressEvent>,
     pub(crate) thumbnails: HashMap<String, Image>,
@@ -119,6 +164,8 @@ pub(crate) struct AppState {
     pub(crate) appearance: ColorScheme,
     pub(crate) notice: Option<String>,
     pub(crate) error: Option<String>,
+    pub(crate) last_snapshot_seq: u64,
+    pub(crate) snapshot_now_ms: Option<i64>,
     backend: Option<BackendHandle>,
 }
 
@@ -141,9 +188,10 @@ impl Default for AppState {
             clip_to_input: TextEdit::default(),
             jobs: Vec::new(),
             media: Vec::new(),
+            media_meta: HashMap::new(),
+            media_details: HashMap::new(),
+            pending_media_details: HashSet::new(),
             subscriptions: Vec::new(),
-            transcripts: HashMap::new(),
-            clips: HashMap::new(),
             tools: Vec::new(),
             progress: HashMap::new(),
             thumbnails: HashMap::new(),
@@ -158,6 +206,8 @@ impl Default for AppState {
             appearance: ColorScheme::System,
             notice: None,
             error: None,
+            last_snapshot_seq: 0,
+            snapshot_now_ms: None,
             backend: None,
         }
     }
@@ -180,8 +230,150 @@ impl AppState {
         }
     }
 
+    /// Applies a single backend event (separated for unit testing).
+    pub(crate) fn apply_backend_event(&mut self, event: BackendEvent, tx: Option<&mut rune::Tx>) {
+        match event {
+            BackendEvent::SettingsLoaded(settings) => {
+                if let Some(cookies) = settings.cookies {
+                    self.selected_cookies = cookies;
+                }
+                if let Some(quality) = settings.quality {
+                    self.selected_quality = quality;
+                }
+                if let Some(format) = settings.format {
+                    self.selected_format = format;
+                }
+                if let Some(appearance) = settings.appearance {
+                    self.appearance = appearance;
+                }
+                self.sync_preset();
+            }
+            BackendEvent::Loaded(snapshot) => {
+                if snapshot.seq < self.last_snapshot_seq {
+                    return;
+                }
+                self.last_snapshot_seq = snapshot.seq;
+                self.snapshot_now_ms = Some(snapshot.loaded_at_ms);
+
+                // Track media IDs whose summary metadata changed so cached details refresh.
+                let changed_media: Vec<MediaId> = self
+                    .media_details
+                    .keys()
+                    .copied()
+                    .filter(|id| self.media_meta.get(id) != snapshot.media_meta.get(id))
+                    .collect();
+
+                self.jobs = snapshot.jobs;
+                self.media = snapshot.media;
+                self.media_meta = snapshot.media_meta;
+                self.subscriptions = snapshot.subscriptions;
+                self.thumbnails = snapshot.thumbnails;
+                if !snapshot.tools.is_empty() {
+                    self.tools = snapshot.tools;
+                }
+
+                // Prune progress for any job that is no longer in-flight or was removed.
+                let in_flight: HashSet<JobId> = self
+                    .jobs
+                    .iter()
+                    .filter(|job| is_in_flight_job(job.state))
+                    .map(|job| job.id)
+                    .collect();
+                self.progress.retain(|job_id, _| in_flight.contains(job_id));
+
+                // Prune stale IDs across hover, expansion, and lazy detail caches.
+                let job_ids: HashSet<JobId> = self.jobs.iter().map(|j| j.id).collect();
+                if self
+                    .expanded_job_id
+                    .is_some_and(|id| !job_ids.contains(&id))
+                {
+                    self.expanded_job_id = None;
+                }
+                if self.hovered_job_id.is_some_and(|id| !job_ids.contains(&id)) {
+                    self.hovered_job_id = None;
+                }
+
+                let media_ids: HashSet<MediaId> = self.media.iter().map(|m| m.id).collect();
+                if self
+                    .expanded_media_id
+                    .is_some_and(|id| !media_ids.contains(&id))
+                {
+                    self.expanded_media_id = None;
+                }
+                if self
+                    .hovered_media_id
+                    .is_some_and(|id| !media_ids.contains(&id))
+                {
+                    self.hovered_media_id = None;
+                }
+                self.media_details.retain(|id, _| media_ids.contains(id));
+                self.pending_media_details
+                    .retain(|id| media_ids.contains(id));
+                for id in changed_media {
+                    self.media_details.remove(&id);
+                    self.pending_media_details.remove(&id);
+                }
+
+                let sub_ids: HashSet<SubscriptionId> =
+                    self.subscriptions.iter().map(|s| s.id).collect();
+                if self
+                    .hovered_subscription_id
+                    .is_some_and(|id| !sub_ids.contains(&id))
+                {
+                    self.hovered_subscription_id = None;
+                }
+
+                self.ensure_selection();
+                if let Some(expanded_id) = self.expanded_media_id {
+                    self.request_media_details_if_missing(expanded_id);
+                }
+            }
+            BackendEvent::MediaDetailsLoaded {
+                media_id,
+                transcript,
+                clips,
+            } => {
+                self.pending_media_details.remove(&media_id);
+                if self.media.iter().any(|item| item.id == media_id) {
+                    self.media_details
+                        .insert(media_id, MediaDetails::from_parts(transcript, clips));
+                }
+            }
+            BackendEvent::ClipboardCopy { text, notice } => {
+                if let Some(tx) = tx {
+                    tx.copy(&text);
+                }
+                self.notice = Some(notice);
+                self.error = None;
+            }
+            BackendEvent::ToolsUpdated(tools) => {
+                self.tools = tools;
+            }
+            BackendEvent::Progress(ev) => {
+                // Ignore trailing progress events for paused or terminal jobs.
+                if self
+                    .jobs
+                    .iter()
+                    .find(|job| job.id == ev.job_id)
+                    .is_some_and(|job| !is_in_flight_job(job.state))
+                {
+                    return;
+                }
+                self.progress.insert(ev.job_id, ev);
+            }
+            BackendEvent::Notice(msg) => {
+                self.notice = Some(msg);
+                self.error = None;
+            }
+            BackendEvent::Error(err) => {
+                self.error = Some(err);
+                self.notice = None;
+            }
+        }
+    }
+
     /// Drains any pending backend events without blocking the UI thread.
-    pub(crate) fn poll_backend(&mut self, _clock_s: f64, _tx: &mut rune::Tx) -> bool {
+    pub(crate) fn poll_backend(&mut self, _clock_s: f64, tx: &mut rune::Tx) -> bool {
         let mut events = Vec::new();
         if let Some(backend) = &self.backend {
             while let Some(event) = backend.try_recv() {
@@ -192,51 +384,45 @@ impl AppState {
             return false;
         }
         for event in events {
-            match event {
-                BackendEvent::Loaded(snapshot) => {
-                    self.jobs = snapshot.jobs;
-                    self.media = snapshot.media;
-                    self.subscriptions = snapshot.subscriptions;
-                    self.transcripts = snapshot.transcripts;
-                    self.clips = snapshot.clips;
-                    self.thumbnails = snapshot.thumbnails;
-                    if !snapshot.tools.is_empty() {
-                        self.tools = snapshot.tools;
-                    }
-                    // Keep progress entries for active & paused jobs; prune terminal or removed ones.
-                    self.progress.retain(|job_id, _| {
-                        self.jobs
-                            .iter()
-                            .any(|job| job.id == *job_id && !job.state.is_terminal())
-                    });
-                    self.ensure_selection();
-                }
-                BackendEvent::ToolsUpdated(tools) => {
-                    self.tools = tools;
-                }
-                BackendEvent::Progress(ev) => {
-                    self.progress.insert(ev.job_id, ev);
-                }
-                BackendEvent::Notice(msg) => {
-                    self.notice = Some(msg);
-                    self.error = None;
-                }
-                BackendEvent::Error(err) => {
-                    self.error = Some(err);
-                    self.notice = None;
-                }
-            }
+            self.apply_backend_event(event, Some(tx));
         }
         true
     }
 
-    /// Toggles between dark and light appearance.
+    fn save_setting(&self, key: &str, value: &str) {
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::SaveSetting {
+                key: key.to_owned(),
+                value: value.to_owned(),
+            });
+        }
+    }
+
+    fn request_media_details_if_missing(&mut self, media_id: MediaId) {
+        if self.media_details.contains_key(&media_id)
+            || self.pending_media_details.contains(&media_id)
+        {
+            return;
+        }
+        if let Some(backend) = &self.backend {
+            self.pending_media_details.insert(media_id);
+            backend.send(BackendCommand::LoadMediaDetails(media_id));
+        }
+    }
+
+    /// Toggles between dark and light appearance and persists the choice.
     pub(crate) fn toggle_theme(&mut self, currently_dark: bool) {
         self.appearance = if currently_dark {
             ColorScheme::Light
         } else {
             ColorScheme::Dark
         };
+        let value = match self.appearance {
+            ColorScheme::Dark => "dark",
+            ColorScheme::Light => "light",
+            ColorScheme::System => "system",
+        };
+        self.save_setting(SETTING_APPEARANCE, value);
     }
 
     /// Switches the active sidebar section, clears transient notices, and scopes selection.
@@ -260,6 +446,11 @@ impl AppState {
     /// Toggles the right inspector pane visibility.
     pub(crate) fn toggle_inspector(&mut self) {
         self.inspector_open = !self.inspector_open;
+        if self.inspector_open
+            && let Some(media_id) = self.selected_media_id
+        {
+            self.request_media_details_if_missing(media_id);
+        }
     }
 
     /// Toggles inline expansion for a job card.
@@ -271,19 +462,44 @@ impl AppState {
         }
     }
 
-    /// Toggles inline expansion for a media card.
+    /// Selects a media item and lazily loads its details if not cached.
+    pub(crate) fn select_media(&mut self, media_id: MediaId) {
+        self.selected_media_id = Some(media_id);
+        self.request_media_details_if_missing(media_id);
+    }
+
+    /// Toggles inline expansion for a media card and lazily loads its details when opening.
     pub(crate) fn toggle_media_expanded(&mut self, media_id: MediaId) {
         if self.expanded_media_id == Some(media_id) {
             self.expanded_media_id = None;
         } else {
             self.expanded_media_id = Some(media_id);
+            self.request_media_details_if_missing(media_id);
         }
     }
 
-    /// Selects a media item and opens the right inspector pane.
+    /// Selects a media item, opens the right inspector pane, and ensures details are loaded.
     pub(crate) fn open_inspector_for_media(&mut self, media_id: MediaId) {
         self.selected_media_id = Some(media_id);
         self.inspector_open = true;
+        self.request_media_details_if_missing(media_id);
+    }
+
+    /// Copies the transcript for `media_id`, falling back to a backend load if not yet cached.
+    pub(crate) fn copy_transcript(&mut self, media_id: MediaId, tx: &mut rune::Tx) {
+        if let Some(tr) = self
+            .media_details
+            .get(&media_id)
+            .and_then(|d| d.transcript.as_ref())
+        {
+            tx.copy(&tr.plain_text);
+            self.notice = Some("Transcript copied to clipboard.".to_owned());
+            self.error = None;
+        } else if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::CopyTranscript(media_id));
+        } else {
+            self.error = Some("Transcript is not loaded.".to_owned());
+        }
     }
 
     /// Looks up a pre-decoded thumbnail image by path.
@@ -292,9 +508,10 @@ impl AppState {
         path.and_then(|p| self.thumbnails.get(p))
     }
 
-    /// Sets the selected quality from index, pairs audio/video formats, and syncs `selected_preset`.
+    /// Sets the selected quality from index, pairs audio/video formats, syncs preset, and persists.
     pub(crate) fn set_quality_index(&mut self, idx: usize) {
         if let Some((quality, _)) = QUALITY_OPTIONS.get(idx) {
+            let prev_format = self.selected_format;
             self.selected_quality = *quality;
             if *quality == VideoQuality::AudioOnly && !self.selected_format.is_audio() {
                 self.selected_format = OutputFormat::M4a;
@@ -302,6 +519,10 @@ impl AppState {
                 self.selected_format = OutputFormat::Mp4;
             }
             self.sync_preset();
+            self.save_setting(SETTING_QUALITY, self.selected_quality.as_str());
+            if self.selected_format != prev_format {
+                self.save_setting(SETTING_FORMAT, self.selected_format.as_str());
+            }
         }
     }
 
@@ -329,9 +550,10 @@ impl AppState {
             .map_or("Best", |(_, label)| *label)
     }
 
-    /// Sets the selected output format from index, pairs audio/video quality, and syncs `selected_preset`.
+    /// Sets the selected output format from index, pairs audio/video quality, syncs preset, and persists.
     pub(crate) fn set_format_index(&mut self, idx: usize) {
         if let Some((format, _)) = FORMAT_OPTIONS.get(idx) {
+            let prev_quality = self.selected_quality;
             self.selected_format = *format;
             if format.is_audio() {
                 self.selected_quality = VideoQuality::AudioOnly;
@@ -339,6 +561,10 @@ impl AppState {
                 self.selected_quality = VideoQuality::Best;
             }
             self.sync_preset();
+            self.save_setting(SETTING_FORMAT, self.selected_format.as_str());
+            if self.selected_quality != prev_quality {
+                self.save_setting(SETTING_QUALITY, self.selected_quality.as_str());
+            }
         }
     }
 
@@ -366,10 +592,11 @@ impl AppState {
             .map_or("MP4", |(_, label)| *label)
     }
 
-    /// Sets the selected browser cookie source from index.
+    /// Sets the selected browser cookie source from index and persists it.
     pub(crate) fn set_cookies_index(&mut self, idx: usize) {
         if let Some((cookies, _)) = COOKIES_OPTIONS.get(idx) {
             self.selected_cookies = *cookies;
+            self.save_setting(SETTING_COOKIES, self.selected_cookies.as_str());
         }
     }
 
@@ -407,11 +634,17 @@ impl AppState {
         };
     }
 
-    /// Submits the current URL input, quality, and output format to the background worker.
+    /// Validates and submits the current URL input, quality, and output format.
     pub(crate) fn submit_grab(&mut self) {
         let trimmed = self.url_input.text.trim().to_owned();
         if trimmed.is_empty() {
             self.error = Some("Enter a URL to grab.".to_owned());
+            self.notice = None;
+            return;
+        }
+        if let Err(err) = validate_media_url(&trimmed) {
+            self.error = Some(format!("Invalid URL: {err}"));
+            self.notice = None;
             return;
         }
         self.error = None;
@@ -447,15 +680,10 @@ impl AppState {
         }
     }
 
-    /// Requests resuming the specified paused download via `yt-dlp --continue`.
+    /// Requests resuming the specified paused download using its stored options.
     pub(crate) fn resume_job(&mut self, job_id: JobId) {
         if let Some(backend) = &self.backend {
-            backend.send(BackendCommand::ResumeJob {
-                job_id,
-                quality: self.selected_quality,
-                output_format: self.selected_format,
-                cookies: self.selected_cookies,
-            });
+            backend.send(BackendCommand::ResumeJob(job_id));
         } else {
             self.notice = Some("Preview mode: resume not dispatched.".to_owned());
         }
@@ -484,13 +712,10 @@ impl AppState {
         }
     }
 
-    /// Requests retrying the specified failed or cancelled job.
+    /// Requests retrying the specified failed or cancelled job using its stored options.
     pub(crate) fn retry_job(&mut self, job_id: JobId) {
         if let Some(backend) = &self.backend {
-            backend.send(BackendCommand::RetryJob {
-                job_id,
-                cookies: self.selected_cookies,
-            });
+            backend.send(BackendCommand::RetryJob(job_id));
         } else {
             self.notice = Some("Preview mode: retry not dispatched.".to_owned());
         }
@@ -556,8 +781,9 @@ impl AppState {
             backend.send(BackendCommand::DeleteMedia(media_id));
         } else {
             self.media.retain(|item| item.id != media_id);
-            self.transcripts.remove(&media_id);
-            self.clips.remove(&media_id);
+            self.media_meta.remove(&media_id);
+            self.media_details.remove(&media_id);
+            self.pending_media_details.remove(&media_id);
             self.ensure_selection();
             self.notice = Some("Preview mode: removed item from library.".to_owned());
         }
@@ -578,11 +804,17 @@ impl AppState {
         }
     }
 
-    /// Adds a new channel or playlist subscription from `subscription_url_input`.
+    /// Validates and adds a new channel or playlist subscription from `subscription_url_input`.
     pub(crate) fn submit_add_subscription(&mut self) {
         let trimmed = self.subscription_url_input.text.trim().to_owned();
         if trimmed.is_empty() {
             self.error = Some("Enter a channel or playlist URL to follow.".to_owned());
+            self.notice = None;
+            return;
+        }
+        if let Err(err) = validate_media_url(&trimmed) {
+            self.error = Some(format!("Invalid subscription URL: {err}"));
+            self.notice = None;
             return;
         }
         self.error = None;
@@ -644,6 +876,29 @@ impl AppState {
         let to = self.clip_to_input.text.trim().to_owned();
         if from.is_empty() || to.is_empty() {
             self.error = Some("Enter both start and end timestamps to clip.".to_owned());
+            self.notice = None;
+            return;
+        }
+        let start_sec = match parse_timestamp_seconds(&from) {
+            Ok(s) => s,
+            Err(err) => {
+                self.error = Some(format!("Invalid start timestamp: {err}"));
+                self.notice = None;
+                return;
+            }
+        };
+        let end_sec = match parse_timestamp_seconds(&to) {
+            Ok(s) => s,
+            Err(err) => {
+                self.error = Some(format!("Invalid end timestamp: {err}"));
+                self.notice = None;
+                return;
+            }
+        };
+        let duration = self.selected_media().and_then(|m| m.duration_seconds);
+        if let Err(err) = validate_clip_range(start_sec, end_sec, duration) {
+            self.error = Some(format!("Invalid clip range: {err}"));
+            self.notice = None;
             return;
         }
         self.error = None;
@@ -758,7 +1013,10 @@ impl AppState {
             .iter()
             .filter(|item| {
                 if self.section == Section::LibraryTranscripts
-                    && !self.transcripts.contains_key(&item.id)
+                    && !self
+                        .media_meta
+                        .get(&item.id)
+                        .is_some_and(|meta| meta.has_transcript)
                 {
                     return false;
                 }
@@ -771,36 +1029,56 @@ impl AppState {
                     .as_deref()
                     .is_some_and(|u| u.to_ascii_lowercase().contains(&query));
                 let in_transcript = self
-                    .transcripts
+                    .media_details
                     .get(&item.id)
+                    .and_then(|d| d.transcript.as_ref())
                     .is_some_and(|tr| tr.plain_text.to_ascii_lowercase().contains(&query));
                 in_title || in_uploader || in_transcript
             })
             .collect()
     }
 
+    /// Computes all sidebar badge counts in a single pass over jobs and media metadata.
+    #[must_use]
+    pub(crate) fn sidebar_counts(&self) -> SidebarCounts {
+        let mut counts = SidebarCounts {
+            media_count: self.media.len(),
+            subscriptions_count: self.subscriptions.len(),
+            ..SidebarCounts::default()
+        };
+        for job in &self.jobs {
+            if is_active_job(job.state) {
+                counts.active_jobs += 1;
+            } else if job.state == JobState::Completed {
+                counts.completed_jobs += 1;
+            } else if matches!(job.state, JobState::Failed | JobState::Cancelled) {
+                counts.failed_jobs += 1;
+            }
+        }
+        for meta in self.media_meta.values() {
+            if meta.has_transcript {
+                counts.transcript_count += 1;
+            }
+        }
+        counts
+    }
+
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn count_active_jobs(&self) -> usize {
-        self.jobs
-            .iter()
-            .filter(|job| is_active_job(job.state))
-            .count()
+        self.sidebar_counts().active_jobs
     }
 
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn count_completed_jobs(&self) -> usize {
-        self.jobs
-            .iter()
-            .filter(|job| job.state == JobState::Completed)
-            .count()
+        self.sidebar_counts().completed_jobs
     }
 
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn count_failed_jobs(&self) -> usize {
-        self.jobs
-            .iter()
-            .filter(|job| matches!(job.state, JobState::Failed | JobState::Cancelled))
-            .count()
+        self.sidebar_counts().failed_jobs
     }
 
     #[must_use]
@@ -853,7 +1131,9 @@ impl AppState {
                     Some(idx) => idx.saturating_sub(1),
                     None => 0,
                 };
-                self.selected_media_id = Some(ids[next_idx]);
+                let next_id = ids[next_idx];
+                self.selected_media_id = Some(next_id);
+                self.request_media_details_if_missing(next_id);
             }
             Section::Subscriptions => {
                 let ids: Vec<SubscriptionId> = self.subscriptions.iter().map(|s| s.id).collect();
@@ -895,6 +1175,9 @@ impl AppState {
                 {
                     self.selected_media_id = visible_ids.first().copied();
                 }
+                if let Some(id) = self.selected_media_id {
+                    self.request_media_details_if_missing(id);
+                }
             }
             Section::Subscriptions => {
                 let visible_ids: Vec<SubscriptionId> =
@@ -920,5 +1203,13 @@ pub(crate) fn is_active_job(state: JobState) -> bool {
             | JobState::Downloading
             | JobState::PostProcessing
             | JobState::Paused
+    )
+}
+
+#[must_use]
+pub(crate) fn is_in_flight_job(state: JobState) -> bool {
+    matches!(
+        state,
+        JobState::Queued | JobState::Probing | JobState::Downloading | JobState::PostProcessing
     )
 }

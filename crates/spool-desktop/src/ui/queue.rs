@@ -206,7 +206,7 @@ fn job_row(
                 stats.push(format_speed(speed));
             }
             if let Some(eta) = ev.eta_seconds {
-                stats.push(format!("ETA {eta}s"));
+                stats.push(format!("ETA {}", format_duration(eta)));
             }
         }
         if let Some(msg) = &ev.message {

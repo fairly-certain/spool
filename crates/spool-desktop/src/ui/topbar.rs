@@ -3,14 +3,14 @@
 use rune::{El, Tx, row};
 use rune_kit::{Button, ButtonVariant, Placement, Select, SelectAppearance, TextInput};
 
-use crate::state::{AppState, FORMAT_OPTIONS, QUALITY_OPTIONS};
+use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 
-pub(crate) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
-    let quality_labels: Vec<&str> = QUALITY_OPTIONS.iter().map(|(_, label)| *label).collect();
-    let format_labels: Vec<&str> = FORMAT_OPTIONS.iter().map(|(_, label)| *label).collect();
+const QUALITY_LABELS: &[&str] = &["Best", "4K", "1080p", "720p", "480p", "Audio"];
+const FORMAT_LABELS: &[&str] = &["Auto", "MP4", "MKV", "WebM", "MP3", "M4A", "WAV", "FLAC"];
 
-    let quality_select = Select::new("topbar-quality-select", &quality_labels)
+pub(crate) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
+    let quality_select = Select::new("topbar-quality-select", QUALITY_LABELS)
         .appearance(SelectAppearance::Field)
         .placement(Placement::BottomEnd)
         .width(METRICS.quality_select_w)
@@ -31,7 +31,7 @@ pub(crate) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
         })
         .build(p.k, layer);
 
-    let format_select = Select::new("topbar-format-select", &format_labels)
+    let format_select = Select::new("topbar-format-select", FORMAT_LABELS)
         .appearance(SelectAppearance::Field)
         .placement(Placement::BottomEnd)
         .width(METRICS.format_select_w)
