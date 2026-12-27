@@ -14,14 +14,18 @@ use spool_protocol::{
 use thiserror::Error;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+const USER_SCHEMA_VERSION: i32 = 2;
+
+const PER_CONN_PRAGMAS: &str = "
+PRAGMA foreign_keys = ON;
+PRAGMA synchronous = NORMAL;
+PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -8192;
+PRAGMA mmap_size = 33554432;
+";
 
 const SCHEMA_SQL: &str = "
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-PRAGMA cache_size = -4096;
-PRAGMA mmap_size = 33554432;
-
 CREATE TABLE IF NOT EXISTS schema_version (
     version INTEGER PRIMARY KEY NOT NULL
 );
@@ -142,11 +146,13 @@ CREATE TABLE IF NOT EXISTS settings (
     updated_at_ms INTEGER NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_jobs_state_created ON jobs(state, created_at_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_url ON jobs(url);
 CREATE INDEX IF NOT EXISTS idx_media_url ON media_items(url);
 CREATE INDEX IF NOT EXISTS idx_media_created ON media_items(created_at_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_clips_media ON clips(media_id, start_seconds);
+CREATE INDEX IF NOT EXISTS idx_transcripts_media_created ON transcripts(media_id, created_at_ms DESC, rowid DESC);
 ";
 
 /// Persistence errors returned by `spool-store`.
@@ -193,19 +199,26 @@ impl SpoolStore {
 
     fn init(conn: Connection) -> Result<Self, StoreError> {
         conn.busy_timeout(Duration::from_secs(5))?;
-        conn.execute_batch(SCHEMA_SQL)?;
-        ensure_column(&conn, "jobs", "title", "TEXT")?;
-        ensure_column(&conn, "jobs", "uploader", "TEXT")?;
-        ensure_column(&conn, "jobs", "duration_seconds", "INTEGER")?;
-        ensure_column(&conn, "jobs", "thumbnail_path", "TEXT")?;
-        ensure_column(&conn, "jobs", "quality", "TEXT")?;
-        ensure_column(&conn, "jobs", "output_format", "TEXT")?;
-        ensure_column(&conn, "jobs", "cookies", "TEXT")?;
-        ensure_column(&conn, "media_items", "thumbnail_path", "TEXT")?;
-        conn.execute(
-            "INSERT OR IGNORE INTO schema_version (version) VALUES (?1)",
-            [SCHEMA_VERSION],
-        )?;
+        conn.execute_batch(PER_CONN_PRAGMAS)?;
+
+        let user_version: i32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+        if user_version < USER_SCHEMA_VERSION {
+            conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+            conn.execute_batch(SCHEMA_SQL)?;
+            ensure_column(&conn, "jobs", "title", "TEXT")?;
+            ensure_column(&conn, "jobs", "uploader", "TEXT")?;
+            ensure_column(&conn, "jobs", "duration_seconds", "INTEGER")?;
+            ensure_column(&conn, "jobs", "thumbnail_path", "TEXT")?;
+            ensure_column(&conn, "jobs", "quality", "TEXT")?;
+            ensure_column(&conn, "jobs", "output_format", "TEXT")?;
+            ensure_column(&conn, "jobs", "cookies", "TEXT")?;
+            ensure_column(&conn, "media_items", "thumbnail_path", "TEXT")?;
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_version (version) VALUES (?1)",
+                [SCHEMA_VERSION],
+            )?;
+            conn.execute_batch(&format!("PRAGMA user_version = {USER_SCHEMA_VERSION};"))?;
+        }
         Ok(Self { conn })
     }
 
@@ -229,33 +242,33 @@ impl SpoolStore {
 
     /// Inserts a new job row.
     pub fn insert_job(&self, job: &JobRecord) -> Result<(), StoreError> {
-        self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "INSERT INTO jobs (
                 id, url, preset, quality, output_format, cookies,
                 state, source_agent, media_id, output_path, error,
                 title, uploader, duration_seconds, thumbnail_path,
                 created_at_ms, updated_at_ms
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-            params![
-                job.id.to_string(),
-                job.url,
-                job.preset.as_str(),
-                job.quality.map(VideoQuality::as_str),
-                job.output_format.map(OutputFormat::as_str),
-                job.cookies.as_str(),
-                job.state.as_str(),
-                job.source_agent,
-                job.media_id.map(|id| id.to_string()),
-                job.output_path,
-                job.error,
-                job.title,
-                job.uploader,
-                job.duration_seconds.map(u64_to_i64),
-                job.thumbnail_path,
-                job.created_at_ms,
-                job.updated_at_ms,
-            ],
         )?;
+        stmt.execute(params![
+            job.id.to_string(),
+            job.url,
+            job.preset.as_str(),
+            job.quality.map(VideoQuality::as_str),
+            job.output_format.map(OutputFormat::as_str),
+            job.cookies.as_str(),
+            job.state.as_str(),
+            job.source_agent,
+            job.media_id.map(|id| id.to_string()),
+            job.output_path,
+            job.error,
+            job.title,
+            job.uploader,
+            job.duration_seconds.map(u64_to_i64),
+            job.thumbnail_path,
+            job.created_at_ms,
+            job.updated_at_ms,
+        ])?;
         Ok(())
     }
 
@@ -296,7 +309,7 @@ impl SpoolStore {
 
     /// Fetches a single job by ID, if it exists.
     pub fn get_job(&self, id: JobId) -> Result<Option<JobRecord>, StoreError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, url, preset, quality, output_format, cookies,
                     state, source_agent, media_id, output_path, error,
                     title, uploader, duration_seconds, thumbnail_path,
@@ -317,11 +330,14 @@ impl SpoolStore {
         state_filter: Option<JobState>,
         limit: usize,
     ) -> Result<Vec<JobRecord>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let limit_i64 = usize_to_i64(limit);
         let mut results = Vec::new();
         match state_filter {
             Some(state) => {
-                let mut stmt = self.conn.prepare(
+                let mut stmt = self.conn.prepare_cached(
                     "SELECT id, url, preset, quality, output_format, cookies,
                             state, source_agent, media_id, output_path, error,
                             title, uploader, duration_seconds, thumbnail_path,
@@ -337,7 +353,7 @@ impl SpoolStore {
                 }
             }
             None => {
-                let mut stmt = self.conn.prepare(
+                let mut stmt = self.conn.prepare_cached(
                     "SELECT id, url, preset, quality, output_format, cookies,
                             state, source_agent, media_id, output_path, error,
                             title, uploader, duration_seconds, thumbnail_path,
@@ -515,25 +531,23 @@ impl SpoolStore {
 
     /// Reads a persisted string setting by key, if present.
     pub fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
-        let value = self
+        let mut stmt = self
             .conn
-            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
-                row.get(0)
-            })
-            .optional()?;
+            .prepare_cached("SELECT value FROM settings WHERE key = ?1")?;
+        let value = stmt.query_row([key], |row| row.get(0)).optional()?;
         Ok(value)
     }
 
     /// Inserts or updates a persisted string setting.
     pub fn set_setting(&self, key: &str, value: &str, now_ms: i64) -> Result<(), StoreError> {
-        self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "INSERT INTO settings (key, value, updated_at_ms)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(key) DO UPDATE SET
                  value = excluded.value,
                  updated_at_ms = excluded.updated_at_ms",
-            params![key, value, now_ms],
         )?;
+        stmt.execute(params![key, value, now_ms])?;
         Ok(())
     }
 
@@ -562,7 +576,7 @@ impl SpoolStore {
 
     /// Fetches a media item by ID, if it exists.
     pub fn get_media(&self, id: MediaId) -> Result<Option<MediaRecord>, StoreError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, url, title, uploader, duration_seconds, file_path, codec, size_bytes,
                     thumbnail_path, created_at_ms
              FROM media_items
@@ -577,7 +591,10 @@ impl SpoolStore {
 
     /// Lists library media items ordered from newest to oldest.
     pub fn list_media(&self, limit: usize) -> Result<Vec<MediaRecord>, StoreError> {
-        let mut stmt = self.conn.prepare(
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, url, title, uploader, duration_seconds, file_path, codec, size_bytes,
                     thumbnail_path, created_at_ms
              FROM media_items
@@ -592,34 +609,90 @@ impl SpoolStore {
         Ok(results)
     }
 
-    /// Returns batched transcript-availability and clip-count summaries for all media items
-    /// in a single SQL query (avoiding N+1 lookups).
+    /// Returns `(total_media_count, media_with_transcript_count)` in a single SQL query.
+    pub fn library_counts(&self) -> Result<(usize, usize), StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT
+                 (SELECT COUNT(*) FROM media_items),
+                 (SELECT COUNT(DISTINCT media_id) FROM transcripts)",
+        )?;
+        let (total_raw, with_transcript_raw): (i64, i64) =
+            stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let total =
+            usize::try_from(i64_to_u64("media_items.count", total_raw)?).unwrap_or(usize::MAX);
+        let with_transcript =
+            usize::try_from(i64_to_u64("transcripts.media_count", with_transcript_raw)?)
+                .unwrap_or(usize::MAX);
+        Ok((total, with_transcript))
+    }
+
+    /// Returns batched transcript-availability, update timestamp, and clip-count summaries
+    /// for all media items using aggregated `LEFT JOIN` subqueries.
     pub fn list_media_meta(&self) -> Result<Vec<MediaSummaryMeta>, StoreError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT m.id,
-                    EXISTS(SELECT 1 FROM transcripts t WHERE t.media_id = m.id) AS has_transcript,
-                    (SELECT COUNT(*) FROM clips c WHERE c.media_id = m.id) AS clip_count
+                    COALESCE(t.has_transcript, 0) AS has_transcript,
+                    COALESCE(c.clip_count, 0) AS clip_count,
+                    t.transcript_updated_at_ms
              FROM media_items m
+             LEFT JOIN (
+                 SELECT media_id,
+                        1 AS has_transcript,
+                        MAX(created_at_ms) AS transcript_updated_at_ms
+                 FROM transcripts
+                 GROUP BY media_id
+             ) t ON t.media_id = m.id
+             LEFT JOIN (
+                 SELECT media_id,
+                        COUNT(*) AS clip_count
+                 FROM clips
+                 GROUP BY media_id
+             ) c ON c.media_id = m.id
              ORDER BY m.created_at_ms DESC, m.rowid DESC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            let media_id_raw: String = row.get(0)?;
-            let has_transcript_raw: i64 = row.get(1)?;
-            let clip_count_raw: i64 = row.get(2)?;
-            Ok((media_id_raw, has_transcript_raw, clip_count_raw))
-        })?;
-        let mut results = Vec::new();
-        for row in rows {
-            let (media_id_raw, has_transcript_raw, clip_count_raw) = row?;
-            let clip_count_u64 = i64_to_u64("clips.count", clip_count_raw)?;
-            let clip_count = usize::try_from(clip_count_u64).unwrap_or(usize::MAX);
-            results.push(MediaSummaryMeta {
-                media_id: parse_media_id(&media_id_raw)?,
-                has_transcript: has_transcript_raw != 0,
-                clip_count,
-            });
+        read_media_meta_rows(&mut stmt, [])
+    }
+
+    /// Returns batched transcript-availability, update timestamp, and clip-count summaries
+    /// for only the requested `media_ids`.
+    pub fn list_media_meta_for_ids(
+        &self,
+        media_ids: &[MediaId],
+    ) -> Result<Vec<MediaSummaryMeta>, StoreError> {
+        if media_ids.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(results)
+        let id_strings: Vec<String> = media_ids.iter().map(ToString::to_string).collect();
+        let placeholders = (1..=id_strings.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT m.id,
+                    COALESCE(t.has_transcript, 0) AS has_transcript,
+                    COALESCE(c.clip_count, 0) AS clip_count,
+                    t.transcript_updated_at_ms
+             FROM media_items m
+             LEFT JOIN (
+                 SELECT media_id,
+                        1 AS has_transcript,
+                        MAX(created_at_ms) AS transcript_updated_at_ms
+                 FROM transcripts
+                 WHERE media_id IN ({placeholders})
+                 GROUP BY media_id
+             ) t ON t.media_id = m.id
+             LEFT JOIN (
+                 SELECT media_id,
+                        COUNT(*) AS clip_count
+                 FROM clips
+                 WHERE media_id IN ({placeholders})
+                 GROUP BY media_id
+             ) c ON c.media_id = m.id
+             WHERE m.id IN ({placeholders})
+             ORDER BY m.created_at_ms DESC, m.rowid DESC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        read_media_meta_rows(&mut stmt, rusqlite::params_from_iter(id_strings))
     }
 
     /// Deletes a media item and cascades to its transcripts, FTS5 entries, and clips.
@@ -652,7 +725,7 @@ impl SpoolStore {
 
     /// Lists clips belonging to a media item ordered by start time.
     pub fn list_clips(&self, media_id: MediaId) -> Result<Vec<ClipRecord>, StoreError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, media_id, start_seconds, end_seconds, file_path, created_at_ms
              FROM clips
              WHERE media_id = ?1
@@ -694,32 +767,46 @@ impl SpoolStore {
         language: Option<&str>,
     ) -> Result<Option<TranscriptRecord>, StoreError> {
         let row = match language {
-            Some(lang) => self
-                .conn
-                .query_row(
+            Some(lang) => {
+                let mut stmt = self.conn.prepare_cached(
                     "SELECT media_id, language, plain_text, segments_json, created_at_ms
                      FROM transcripts
                      WHERE media_id = ?1 AND language = ?2",
-                    params![media_id.to_string(), lang],
-                    read_transcript_row,
-                )
-                .optional()?
-                .transpose()?,
-            None => self
-                .conn
-                .query_row(
+                )?;
+                stmt.query_row(params![media_id.to_string(), lang], read_transcript_row)
+                    .optional()?
+                    .transpose()?
+            }
+            None => {
+                let mut stmt = self.conn.prepare_cached(
                     "SELECT media_id, language, plain_text, segments_json, created_at_ms
                      FROM transcripts
                      WHERE media_id = ?1
                      ORDER BY created_at_ms DESC, rowid DESC
                      LIMIT 1",
-                    [media_id.to_string()],
-                    read_transcript_row,
-                )
-                .optional()?
-                .transpose()?,
+                )?;
+                stmt.query_row([media_id.to_string()], read_transcript_row)
+                    .optional()?
+                    .transpose()?
+            }
         };
         Ok(row)
+    }
+
+    /// Returns the language of the most recently saved transcript for a media item without
+    /// loading or parsing `segments_json`.
+    pub fn get_transcript_language(&self, media_id: MediaId) -> Result<Option<String>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT language
+             FROM transcripts
+             WHERE media_id = ?1
+             ORDER BY created_at_ms DESC, rowid DESC
+             LIMIT 1",
+        )?;
+        let lang = stmt
+            .query_row([media_id.to_string()], |row| row.get(0))
+            .optional()?;
+        Ok(lang)
     }
 
     /// Performs a safe, ranked FTS5 search over cached transcripts.
@@ -731,10 +818,13 @@ impl SpoolStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<TranscriptSearchHit>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let Some(match_query) = sanitize_fts_query(query) else {
             return Ok(Vec::new());
         };
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT t.media_id, m.title, t.language,
                     snippet(transcripts_fts, 0, '[', ']', '...', 12) AS snippet
              FROM transcripts_fts
@@ -770,7 +860,7 @@ impl SpoolStore {
         status: &ToolStatus,
         checked_at_ms: i64,
     ) -> Result<(), StoreError> {
-        self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "INSERT INTO tool_checks (tool, available, version, path, error, checked_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(tool) DO UPDATE SET
@@ -779,15 +869,56 @@ impl SpoolStore {
                  path = excluded.path,
                  error = excluded.error,
                  checked_at_ms = excluded.checked_at_ms",
-            params![
-                status.tool.as_str(),
-                i64::from(status.available),
-                status.version,
-                status.path,
-                status.error,
-                checked_at_ms,
-            ],
         )?;
+        stmt.execute(params![
+            status.tool.as_str(),
+            i64::from(status.available),
+            status.version,
+            status.path,
+            status.error,
+            checked_at_ms,
+        ])?;
+        Ok(())
+    }
+
+    /// Inserts or replaces a batch of tool health check snapshots inside a single
+    /// `BEGIN IMMEDIATE` transaction.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(store-clock): batch tool status persistence stamps check time inside the transaction"
+    )]
+    pub fn record_tool_statuses(&self, statuses: &[ToolStatus]) -> Result<(), StoreError> {
+        if statuses.is_empty() {
+            return Ok(());
+        }
+        let checked_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO tool_checks (tool, available, version, path, error, checked_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(tool) DO UPDATE SET
+                     available = excluded.available,
+                     version = excluded.version,
+                     path = excluded.path,
+                     error = excluded.error,
+                     checked_at_ms = excluded.checked_at_ms",
+            )?;
+            for status in statuses {
+                stmt.execute(params![
+                    status.tool.as_str(),
+                    i64::from(status.available),
+                    status.version,
+                    status.path,
+                    status.error,
+                    checked_at_ms,
+                ])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -824,7 +955,10 @@ impl SpoolStore {
 
     /// Lists agent audit entries ordered from newest to oldest.
     pub fn list_agent_audit(&self, limit: usize) -> Result<Vec<AgentAuditEntry>, StoreError> {
-        let mut stmt = self.conn.prepare(
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, agent_name, action, target, created_at_ms
              FROM agent_audit
              ORDER BY id DESC
@@ -865,7 +999,7 @@ impl SpoolStore {
 
     /// Lists all subscriptions ordered from newest to oldest.
     pub fn list_subscriptions(&self) -> Result<Vec<SubscriptionRecord>, StoreError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, url, title, preset, last_checked_ms, created_at_ms
              FROM subscriptions
              ORDER BY created_at_ms DESC, rowid DESC",
@@ -913,6 +1047,37 @@ impl SpoolStore {
         )?;
         Ok(exists != 0)
     }
+}
+
+fn read_media_meta_rows<P: rusqlite::Params>(
+    stmt: &mut rusqlite::Statement<'_>,
+    params: P,
+) -> Result<Vec<MediaSummaryMeta>, StoreError> {
+    let rows = stmt.query_map(params, |row| {
+        let media_id_raw: String = row.get(0)?;
+        let has_transcript_raw: i64 = row.get(1)?;
+        let clip_count_raw: i64 = row.get(2)?;
+        let transcript_updated_at_ms: Option<i64> = row.get(3)?;
+        Ok((
+            media_id_raw,
+            has_transcript_raw,
+            clip_count_raw,
+            transcript_updated_at_ms,
+        ))
+    })?;
+    let mut results = Vec::new();
+    for row in rows {
+        let (media_id_raw, has_transcript_raw, clip_count_raw, transcript_updated_at_ms) = row?;
+        let clip_count_u64 = i64_to_u64("clips.count", clip_count_raw)?;
+        let clip_count = usize::try_from(clip_count_u64).unwrap_or(usize::MAX);
+        results.push(MediaSummaryMeta {
+            media_id: parse_media_id(&media_id_raw)?,
+            has_transcript: has_transcript_raw != 0,
+            clip_count,
+            transcript_updated_at_ms,
+        });
+    }
+    Ok(results)
 }
 
 fn ensure_column(
@@ -1802,14 +1967,217 @@ mod tests {
                     media_id: m2.id,
                     has_transcript: false,
                     clip_count: 0,
+                    transcript_updated_at_ms: None,
                 },
                 MediaSummaryMeta {
                     media_id: m1.id,
                     has_transcript: true,
                     clip_count: 2,
+                    transcript_updated_at_ms: Some(110),
                 },
             ]
         );
+    }
+
+    #[test]
+    fn list_media_meta_for_ids_and_transcript_language_and_counts() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let m1 = sample_media("Alpha", 100);
+        let m2 = sample_media("Beta", 200);
+        let m3 = sample_media("Gamma", 300);
+        store.insert_media(&m1).unwrap();
+        store.insert_media(&m2).unwrap();
+        store.insert_media(&m3).unwrap();
+
+        assert_eq!(store.library_counts().unwrap(), (3, 0));
+        assert!(store.list_media_meta_for_ids(&[]).unwrap().is_empty());
+        assert_eq!(store.get_transcript_language(m1.id).unwrap(), None);
+
+        store
+            .upsert_transcript(&TranscriptRecord {
+                media_id: m1.id,
+                language: "en".to_owned(),
+                plain_text: "first".to_owned(),
+                segments: vec![TranscriptSegment {
+                    start_ms: 0,
+                    end_ms: 1_000,
+                    text: "first".to_owned(),
+                }],
+                created_at_ms: 150,
+            })
+            .unwrap();
+        store
+            .upsert_transcript(&TranscriptRecord {
+                media_id: m1.id,
+                language: "fr".to_owned(),
+                plain_text: "deuxieme".to_owned(),
+                segments: vec![TranscriptSegment {
+                    start_ms: 0,
+                    end_ms: 1_000,
+                    text: "deuxieme".to_owned(),
+                }],
+                created_at_ms: 250,
+            })
+            .unwrap();
+        store
+            .insert_clip(&ClipRecord {
+                id: ClipId::new(),
+                media_id: m1.id,
+                start_seconds: 0,
+                end_seconds: 5,
+                file_path: "/tmp/a.mp4".to_owned(),
+                created_at_ms: 260,
+            })
+            .unwrap();
+
+        assert_eq!(store.library_counts().unwrap(), (3, 1));
+        assert_eq!(
+            store.get_transcript_language(m1.id).unwrap().as_deref(),
+            Some("fr")
+        );
+
+        let subset = store.list_media_meta_for_ids(&[m1.id, m3.id]).unwrap();
+        assert_eq!(
+            subset,
+            vec![
+                MediaSummaryMeta {
+                    media_id: m3.id,
+                    has_transcript: false,
+                    clip_count: 0,
+                    transcript_updated_at_ms: None,
+                },
+                MediaSummaryMeta {
+                    media_id: m1.id,
+                    has_transcript: true,
+                    clip_count: 1,
+                    transcript_updated_at_ms: Some(250),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn user_version_fast_path_preserves_pragmas_and_skips_ddl() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("fast_open.sqlite");
+
+        {
+            let store = SpoolStore::open(&db_path).unwrap();
+            let user_version: i32 = store
+                .conn
+                .query_row("PRAGMA user_version;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(user_version, USER_SCHEMA_VERSION);
+            assert_eq!(store.journal_mode().unwrap().to_ascii_lowercase(), "wal");
+            // Create a probe index check: ensure our new indexes exist.
+            let idx_count: i64 = store
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_jobs_created', 'idx_transcripts_media_created')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(idx_count, 2);
+        }
+
+        // Reopen hits the fast path (user_version == USER_SCHEMA_VERSION) and still sets per-conn pragmas.
+        let reopened = SpoolStore::open(&db_path).unwrap();
+        let foreign_keys: i64 = reopened
+            .conn
+            .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
+            .unwrap();
+        let synchronous: i64 = reopened
+            .conn
+            .query_row("PRAGMA synchronous;", [], |r| r.get(0))
+            .unwrap();
+        let temp_store: i64 = reopened
+            .conn
+            .query_row("PRAGMA temp_store;", [], |r| r.get(0))
+            .unwrap();
+        let cache_size: i64 = reopened
+            .conn
+            .query_row("PRAGMA cache_size;", [], |r| r.get(0))
+            .unwrap();
+        let mmap_size: i64 = reopened
+            .conn
+            .query_row("PRAGMA mmap_size;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(foreign_keys, 1);
+        assert_eq!(synchronous, 1); // NORMAL
+        assert_eq!(temp_store, 2); // MEMORY
+        assert_eq!(cache_size, -8192);
+        assert_eq!(mmap_size, 33_554_432);
+    }
+
+    #[test]
+    fn record_tool_statuses_batches_atomically_and_zero_limit_returns_empty() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        store.record_tool_statuses(&[]).unwrap();
+        let batch = vec![
+            ToolStatus {
+                tool: ToolKind::YtDlp,
+                available: true,
+                version: Some("2026.12.01".to_owned()),
+                path: Some("/usr/local/bin/yt-dlp".to_owned()),
+                error: None,
+            },
+            ToolStatus {
+                tool: ToolKind::Ffmpeg,
+                available: true,
+                version: Some("7.1".to_owned()),
+                path: Some("/usr/local/bin/ffmpeg".to_owned()),
+                error: None,
+            },
+        ];
+        store.record_tool_statuses(&batch).unwrap();
+        let mut expected = batch;
+        expected.sort_by_key(|s| s.tool.as_str());
+        assert_eq!(store.list_tool_statuses().unwrap(), expected);
+
+        store
+            .insert_job(&sample_job(JobState::Queued, 100))
+            .unwrap();
+        store.insert_media(&sample_media("One", 100)).unwrap();
+        store
+            .record_agent_audit("codex", "list", "all", 100)
+            .unwrap();
+        assert!(store.list_jobs(None, 0).unwrap().is_empty());
+        assert!(
+            store
+                .list_jobs(Some(JobState::Queued), 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.list_media(0).unwrap().is_empty());
+        assert!(store.search_transcripts("one", 0).unwrap().is_empty());
+        assert!(store.list_agent_audit(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn wal_multi_connection_concurrent_read_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("concurrent.sqlite");
+        let writer = SpoolStore::open(&db_path).unwrap();
+        let reader = SpoolStore::open(&db_path).unwrap();
+
+        let job = sample_job(JobState::Queued, 100);
+        writer.insert_job(&job).unwrap();
+
+        let seen = reader.get_job(job.id).unwrap();
+        assert_eq!(seen, Some(job.clone()));
+
+        let probing = writer
+            .transition_job(job.id, JobState::Probing, None, None, None, 200)
+            .unwrap();
+        assert_eq!(reader.get_job(job.id).unwrap(), Some(probing));
+
+        // Second writer connection observes busy_timeout and succeeds sequentially.
+        let writer2 = SpoolStore::open(&db_path).unwrap();
+        let downloading = writer2
+            .transition_job(job.id, JobState::Downloading, None, None, None, 300)
+            .unwrap();
+        assert_eq!(reader.get_job(job.id).unwrap(), Some(downloading));
     }
 
     #[test]

@@ -578,6 +578,8 @@ pub struct MediaSummaryMeta {
     pub media_id: MediaId,
     pub has_transcript: bool,
     pub clip_count: usize,
+    #[serde(default)]
+    pub transcript_updated_at_ms: Option<i64>,
 }
 
 /// Cached cleaned transcript for a media item.
@@ -1039,16 +1041,29 @@ mod tests {
             Some(entry)
         );
 
+        let meta_id = MediaId::new();
         let meta = MediaSummaryMeta {
-            media_id: MediaId::new(),
+            media_id: meta_id,
             has_transcript: true,
             clip_count: 3,
+            transcript_updated_at_ms: Some(1_700_000_030_000),
         };
         assert_eq!(
             serde_json::to_string(&meta)
                 .ok()
                 .and_then(|j| serde_json::from_str::<MediaSummaryMeta>(&j).ok()),
             Some(meta)
+        );
+        let legacy_json =
+            format!(r#"{{"media_id":"{meta_id}","has_transcript":false,"clip_count":0}}"#);
+        assert_eq!(
+            serde_json::from_str::<MediaSummaryMeta>(&legacy_json).ok(),
+            Some(MediaSummaryMeta {
+                media_id: meta_id,
+                has_transcript: false,
+                clip_count: 0,
+                transcript_updated_at_ms: None,
+            })
         );
     }
 }

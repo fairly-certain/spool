@@ -1,5 +1,7 @@
 //! Pure domain logic for Spool: URL validation, subtitle cleaning, timestamps, and paths.
 
+use std::borrow::Cow;
+
 use spool_protocol::TranscriptSegment;
 use thiserror::Error;
 use url::Url;
@@ -78,28 +80,36 @@ pub fn validate_sub_langs(raw: &str) -> Result<&str, CoreError> {
 pub fn clean_vtt_transcript(vtt: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut in_metadata_block = false;
+    let mut in_cue = false;
 
-    for raw_line in vtt.lines() {
+    for raw_line in vtt.trim_start_matches('\u{feff}').lines() {
         let line = raw_line.trim();
         if line.is_empty() {
             in_metadata_block = false;
+            in_cue = false;
             continue;
         }
         if in_metadata_block {
             continue;
         }
-        if line.starts_with("WEBVTT") || line.starts_with("Kind:") || line.starts_with("Language:")
+        if !in_cue
+            && (line.starts_with("WEBVTT")
+                || line.starts_with("Kind:")
+                || line.starts_with("Language:"))
         {
             continue;
         }
-        if line.starts_with("NOTE") || line.starts_with("STYLE") || line.starts_with("REGION") {
+        if !in_cue
+            && (line.starts_with("NOTE") || line.starts_with("STYLE") || line.starts_with("REGION"))
+        {
             in_metadata_block = true;
             continue;
         }
-        if line.contains("-->") {
+        if parse_cue_timing(line).is_some() {
+            in_cue = true;
             continue;
         }
-        if line.chars().all(|c| c.is_ascii_digit()) {
+        if !in_cue && line.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
 
@@ -148,60 +158,48 @@ pub fn clean_subtitles(raw: &str) -> (Vec<TranscriptSegment>, String) {
     } else {
         parse_srt_segments(raw)
     };
-    let plain_text = segments
+    let total_len = segments
         .iter()
-        .map(|segment| segment.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+        .map(|segment| segment.text.len())
+        .sum::<usize>()
+        + segments.len().saturating_sub(1);
+    let mut plain_text = String::with_capacity(total_len);
+    for (idx, segment) in segments.iter().enumerate() {
+        if idx > 0 {
+            plain_text.push('\n');
+        }
+        plain_text.push_str(&segment.text);
+    }
     (segments, plain_text)
 }
 
 /// Parses a media timestamp in `SS`, `MM:SS`, or `HH:MM:SS` form into whole seconds.
 pub fn parse_timestamp_seconds(input: &str) -> Result<u64, CoreError> {
     let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Err(CoreError::InvalidTimestamp(input.to_owned()));
-    }
-    let parts: Vec<&str> = trimmed.split(':').collect();
-    if parts.is_empty() || parts.len() > 3 {
-        return Err(CoreError::InvalidTimestamp(input.to_owned()));
-    }
-
-    let parse_part = |s: &str, max_exclusive: Option<u64>| -> Result<u64, CoreError> {
-        if s.is_empty() || !s.chars().all(|c| c.is_ascii_digit()) {
-            return Err(CoreError::InvalidTimestamp(input.to_owned()));
-        }
-        let value = s
-            .parse::<u64>()
-            .map_err(|_| CoreError::InvalidTimestamp(input.to_owned()))?;
-        if let Some(limit) = max_exclusive
-            && value >= limit
-        {
-            return Err(CoreError::InvalidTimestamp(input.to_owned()));
-        }
-        Ok(value)
+    let err = || CoreError::InvalidTimestamp(input.to_owned());
+    let mut parts = trimmed.split(':');
+    let p1 = parts.next().ok_or_else(err)?;
+    let Some(p2) = parts.next() else {
+        return parse_ascii_u64(p1, None).ok_or_else(err);
     };
-
-    match parts.as_slice() {
-        [secs] => parse_part(secs, None),
-        [mins, secs] => {
-            let m = parse_part(mins, None)?;
-            let s = parse_part(secs, Some(60))?;
-            m.checked_mul(60)
-                .and_then(|v| v.checked_add(s))
-                .ok_or_else(|| CoreError::InvalidTimestamp(input.to_owned()))
-        }
-        [hours, mins, secs] => {
-            let h = parse_part(hours, None)?;
-            let m = parse_part(mins, Some(60))?;
-            let s = parse_part(secs, Some(60))?;
-            h.checked_mul(3600)
-                .and_then(|v| m.checked_mul(60).and_then(|mv| v.checked_add(mv)))
-                .and_then(|v| v.checked_add(s))
-                .ok_or_else(|| CoreError::InvalidTimestamp(input.to_owned()))
-        }
-        _ => Err(CoreError::InvalidTimestamp(input.to_owned())),
+    let Some(p3) = parts.next() else {
+        let m = parse_ascii_u64(p1, None).ok_or_else(err)?;
+        let s = parse_ascii_u64(p2, Some(60)).ok_or_else(err)?;
+        return m
+            .checked_mul(60)
+            .and_then(|v| v.checked_add(s))
+            .ok_or_else(err);
+    };
+    if parts.next().is_some() {
+        return Err(err());
     }
+    let h = parse_ascii_u64(p1, None).ok_or_else(err)?;
+    let m = parse_ascii_u64(p2, Some(60)).ok_or_else(err)?;
+    let s = parse_ascii_u64(p3, Some(60)).ok_or_else(err)?;
+    h.checked_mul(3600)
+        .and_then(|v| m.checked_mul(60).and_then(|mv| v.checked_add(mv)))
+        .and_then(|v| v.checked_add(s))
+        .ok_or_else(err)
 }
 
 /// Validates a clip range against ordering and optional media duration.
@@ -358,16 +356,29 @@ fn flush_cue(
     // Strip rolling-caption overlap where leading lines match the tail of the previous cue.
     let overlap = trailing_prefix_overlap(last_cue_lines, &current_lines);
     let new_lines = &current_lines[overlap..];
-    *last_cue_lines = current_lines.clone();
 
     if new_lines.is_empty() {
+        *last_cue_lines = current_lines;
         if let Some(prev) = segments.last_mut() {
             prev.end_ms = prev.end_ms.max(end_ms);
         }
         return;
     }
 
-    let text = new_lines.join(" ");
+    let text = if new_lines.len() == 1 {
+        new_lines[0].clone()
+    } else {
+        let total_len = new_lines.iter().map(String::len).sum::<usize>() + new_lines.len() - 1;
+        let mut joined = String::with_capacity(total_len);
+        for (i, line) in new_lines.iter().enumerate() {
+            if i > 0 {
+                joined.push(' ');
+            }
+            joined.push_str(line);
+        }
+        joined
+    };
+    *last_cue_lines = current_lines;
     if let Some(prev) = segments.last_mut() {
         if prev.text == text {
             prev.end_ms = prev.end_ms.max(end_ms);
@@ -409,42 +420,100 @@ fn parse_cue_timing(line: &str) -> Option<(u64, u64)> {
     Some((start_ms, end_ms))
 }
 
-fn parse_cue_timestamp_ms(token: &str) -> Option<u64> {
-    let (time_part, ms_part) = token.split_once('.').or_else(|| token.split_once(','))?;
-    if ms_part.is_empty() || !ms_part.chars().all(|c| c.is_ascii_digit()) {
+fn parse_ascii_u64(s: &str, max_exclusive: Option<u64>) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
+    let value = s.parse::<u64>().ok()?;
+    if let Some(limit) = max_exclusive
+        && value >= limit
+    {
+        return None;
+    }
+    Some(value)
+}
+
+fn parse_cue_timestamp_ms(token: &str) -> Option<u64> {
+    let (time_part, ms_part) = token.split_once('.').or_else(|| token.split_once(','))?;
+    if !ms_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let ms_raw = parse_ascii_u64(ms_part.get(..3).unwrap_or(ms_part), None)?;
     let ms = match ms_part.len() {
-        1 => ms_part.parse::<u64>().ok()?.checked_mul(100)?,
-        2 => ms_part.parse::<u64>().ok()?.checked_mul(10)?,
-        3 => ms_part.parse::<u64>().ok()?,
-        _ => ms_part[..3].parse::<u64>().ok()?,
+        1 => ms_raw.checked_mul(100)?,
+        2 => ms_raw.checked_mul(10)?,
+        _ => ms_raw,
     };
 
-    let parts: Vec<&str> = time_part.split(':').collect();
-    let total_secs = match parts.as_slice() {
-        [mins, secs] => {
-            let m = mins.parse::<u64>().ok()?;
-            let s = secs.parse::<u64>().ok()?;
+    let mut parts = time_part.split(':');
+    let p1 = parts.next()?;
+    let p2 = parts.next()?;
+    let total_secs = match parts.next() {
+        None => {
+            let m = parse_ascii_u64(p1, None)?;
+            let s = parse_ascii_u64(p2, Some(60))?;
             m.checked_mul(60)?.checked_add(s)?
         }
-        [hours, mins, secs] => {
-            let h = hours.parse::<u64>().ok()?;
-            let m = mins.parse::<u64>().ok()?;
-            let s = secs.parse::<u64>().ok()?;
+        Some(p3) => {
+            if parts.next().is_some() {
+                return None;
+            }
+            let h = parse_ascii_u64(p1, None)?;
+            let m = parse_ascii_u64(p2, Some(60))?;
+            let s = parse_ascii_u64(p3, Some(60))?;
             h.checked_mul(3600)?
                 .checked_add(m.checked_mul(60)?)?
                 .checked_add(s)?
         }
-        _ => return None,
     };
 
     total_secs.checked_mul(1000)?.checked_add(ms)
 }
 
+fn needs_whitespace_normalization(s: &str) -> bool {
+    if !s.is_ascii() {
+        let mut prev_space = true;
+        for ch in s.chars() {
+            if ch == ' ' {
+                if prev_space {
+                    return true;
+                }
+                prev_space = true;
+            } else if ch.is_whitespace() {
+                return true;
+            } else {
+                prev_space = false;
+            }
+        }
+        return prev_space;
+    }
+
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut prev_space = true;
+    for &b in bytes {
+        if b == b' ' {
+            if prev_space {
+                return true;
+            }
+            prev_space = true;
+        } else if b.is_ascii_whitespace() {
+            return true;
+        } else {
+            prev_space = false;
+        }
+    }
+    prev_space
+}
+
 fn normalize_caption_line(input: &str) -> String {
     let stripped = strip_angle_tags(input);
     let decoded = decode_html_entities(&stripped);
+    if !needs_whitespace_normalization(&decoded) {
+        return decoded.into_owned();
+    }
     let mut out = String::with_capacity(decoded.len());
     for word in decoded.split_whitespace() {
         if !out.is_empty() {
@@ -455,12 +524,15 @@ fn normalize_caption_line(input: &str) -> String {
     out
 }
 
-fn strip_angle_tags(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(open_idx) = rest.find('<') {
-        out.push_str(&rest[..open_idx]);
-        let after_open = &rest[open_idx + 1..];
+fn strip_angle_tags(input: &str) -> Cow<'_, str> {
+    if !input.contains('<') {
+        return Cow::Borrowed(input);
+    }
+    let mut out: Option<String> = None;
+    let mut cursor = 0;
+    while let Some(rel_open) = input[cursor..].find('<') {
+        let open = cursor + rel_open;
+        let after_open = &input[open + 1..];
         let mut close_idx = None;
         for (idx, ch) in after_open.char_indices() {
             if ch == '>' {
@@ -471,18 +543,32 @@ fn strip_angle_tags(input: &str) -> String {
                 break;
             }
         }
-        if let Some(end) = close_idx {
-            let inner = &after_open[..end];
-            if is_vtt_or_html_tag(inner) {
-                rest = &after_open[end + 1..];
-                continue;
+        if let Some(end) = close_idx
+            && is_vtt_or_html_tag(&after_open[..end])
+        {
+            match &mut out {
+                Some(buf) => buf.push_str(&input[cursor..open]),
+                None => {
+                    let mut buf = String::with_capacity(input.len());
+                    buf.push_str(&input[..open]);
+                    out = Some(buf);
+                }
             }
+            cursor = open + 1 + end + 1;
+            continue;
         }
-        out.push('<');
-        rest = after_open;
+        if let Some(buf) = &mut out {
+            buf.push_str(&input[cursor..open + 1]);
+        }
+        cursor = open + 1;
     }
-    out.push_str(rest);
-    out
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[cursor..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
 }
 
 fn is_vtt_or_html_tag(inner: &str) -> bool {
@@ -503,14 +589,89 @@ fn is_vtt_or_html_tag(inner: &str) -> bool {
     parse_cue_timestamp_ms(s).is_some()
 }
 
-fn decode_html_entities(input: &str) -> String {
-    input
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&nbsp;", " ")
-        .replace("&#39;", "'")
-        .replace("&quot;", "\"")
+fn decode_entity_token(entity: &str) -> Option<char> {
+    match entity {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        "nbsp" => Some(' '),
+        s => {
+            let digits = s.strip_prefix('#')?;
+            if let Some(hex) = digits
+                .strip_prefix('x')
+                .or_else(|| digits.strip_prefix('X'))
+            {
+                if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                let code = u32::from_str_radix(hex, 16).ok()?;
+                char::from_u32(code)
+            } else {
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let code = digits.parse::<u32>().ok()?;
+                char::from_u32(code)
+            }
+        }
+    }
+}
+
+fn decode_html_entities(input: &str) -> Cow<'_, str> {
+    if !input.contains('&') {
+        return Cow::Borrowed(input);
+    }
+    let mut out: Option<String> = None;
+    let mut cursor = 0;
+    while let Some(rel_amp) = input[cursor..].find('&') {
+        let amp = cursor + rel_amp;
+        let after_amp = &input[amp + 1..];
+        let mut decoded = None;
+        let mut end_offset = amp + 1;
+
+        for (idx, b) in after_amp.bytes().enumerate() {
+            if b == b';' {
+                if let Some(ch) = decode_entity_token(&after_amp[..idx]) {
+                    decoded = Some(ch);
+                    end_offset = amp + 1 + idx + 1;
+                }
+                break;
+            }
+            if b == b'&' || b.is_ascii_whitespace() || idx >= 16 {
+                break;
+            }
+        }
+
+        if let Some(ch) = decoded {
+            let buf = match &mut out {
+                Some(buf) => {
+                    buf.push_str(&input[cursor..amp]);
+                    buf
+                }
+                None => {
+                    let mut buf = String::with_capacity(input.len());
+                    buf.push_str(&input[..amp]);
+                    out.insert(buf)
+                }
+            };
+            buf.push(ch);
+            cursor = end_offset;
+        } else {
+            if let Some(buf) = &mut out {
+                buf.push_str(&input[cursor..amp + 1]);
+            }
+            cursor = amp + 1;
+        }
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[cursor..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
 }
 
 #[cfg(test)]
@@ -769,5 +930,104 @@ Next line
         assert!(validate_sub_langs("en,").is_err());
         assert!(validate_sub_langs("en, fr").is_err());
         assert!(validate_sub_langs("en;id").is_err());
+    }
+
+    #[test]
+    fn decode_html_entities_single_pass_and_numeric() {
+        assert!(matches!(
+            decode_html_entities("plain text"),
+            Cow::Borrowed("plain text")
+        ));
+        assert!(matches!(
+            decode_html_entities("Tom & Jerry"),
+            Cow::Borrowed("Tom & Jerry")
+        ));
+        assert_eq!(decode_html_entities("&amp;lt;"), "&lt;");
+        assert_eq!(decode_html_entities("&amp;amp;"), "&amp;");
+        assert_eq!(decode_html_entities("it&apos;s"), "it's");
+        assert_eq!(decode_html_entities("it&#39;s"), "it's");
+        assert_eq!(decode_html_entities("it&#x27;s"), "it's");
+        assert_eq!(decode_html_entities("it&#X27;s"), "it's");
+        assert_eq!(
+            decode_html_entities("right&#8217;quote"),
+            "right\u{2019}quote"
+        );
+        assert_eq!(
+            decode_html_entities("a&nbsp;b &lt;c&gt; &quot;d&quot;"),
+            "a b <c> \"d\""
+        );
+        // Invalid, surrogate, out-of-range, and malformed entities remain verbatim.
+        assert_eq!(
+            decode_html_entities("&bogus; &#xD800; &#99999999; &#; &#x; &#+39; &"),
+            "&bogus; &#xD800; &#99999999; &#; &#x; &#+39; &"
+        );
+        assert_eq!(decode_html_entities("&&&lt;"), "&&<");
+        assert_eq!(decode_html_entities("&unknown&lt;"), "&unknown<");
+    }
+
+    #[test]
+    fn clean_vtt_transcript_handles_bom_numeric_lines_and_rolling_captions() {
+        let sample = "\u{feff}WEBVTT\n\
+Kind: captions\n\
+Language: en\n\
+\n\
+1\n\
+00:00:00.000 --> 00:00:02.000\n\
+2024\n\
+\n\
+2\n\
+00:00:02.000 --> 00:00:04.000\n\
+2024\n\
+42\n\
+\n\
+3\n\
+00:00:04.000 --> 00:00:06.000\n\
+42\n\
+Final line\n";
+        let lines = clean_vtt_transcript(sample);
+        assert_eq!(lines, vec!["2024", "42", "Final line"]);
+    }
+
+    #[test]
+    fn parse_cue_timestamp_ms_rejects_sign_and_overflow_fields() {
+        assert_eq!(parse_cue_timestamp_ms("01:02.000"), Some(62_000));
+        assert_eq!(parse_cue_timestamp_ms("01:02:03,450"), Some(3_723_450));
+        assert_eq!(parse_cue_timestamp_ms("+01:02.000"), None);
+        assert_eq!(parse_cue_timestamp_ms("00:65.000"), None);
+        assert_eq!(parse_cue_timestamp_ms("01:60:00.000"), None);
+        assert_eq!(parse_cue_timestamp_ms("00:01.+23"), None);
+    }
+
+    #[test]
+    fn clean_vtt_transcript_handles_2000_cue_stress_input() {
+        use std::fmt::Write as _;
+
+        let mut vtt = String::with_capacity(200_000);
+        vtt.push_str("\u{feff}WEBVTT\nKind: captions\nLanguage: en\n\n");
+        for i in 0..2_000u64 {
+            let start_s = i % 60;
+            let start_m = (i / 60) % 60;
+            let start_h = i / 3600;
+            let end_i = i + 1;
+            let end_s = end_i % 60;
+            let end_m = (end_i / 60) % 60;
+            let end_h = end_i / 3600;
+            writeln!(
+                vtt,
+                "{}\n{start_h:02}:{start_m:02}:{start_s:02}.000 --> {end_h:02}:{end_m:02}:{end_s:02}.000\n<c>Line</c> &amp; cue {i}\n",
+                i + 1
+            )
+            .unwrap();
+        }
+
+        let lines = clean_vtt_transcript(&vtt);
+        assert_eq!(lines.len(), 2_000);
+        assert_eq!(lines[0], "Line & cue 0");
+        assert_eq!(lines[1_999], "Line & cue 1999");
+
+        let (segments, plain) = clean_subtitles(&vtt);
+        assert_eq!(segments.len(), 2_000);
+        assert!(plain.starts_with("Line & cue 0\nLine & cue 1\n"));
+        assert!(plain.ends_with("\nLine & cue 1999"));
     }
 }
