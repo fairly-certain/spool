@@ -34,15 +34,16 @@ mod serve;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use spool_engine::{AudioExtractFormat, ToolDoctor};
 use spool_protocol::{
-    BrowserCookies, HookId, JobId, JobState, MediaId, OutputFormat, Preset, SpoolEvent,
-    SubscribeRequest, SubscriptionId, VideoQuality,
+    BrowserCookies, CookieAccessState, CookieHealthReport, CookiePolicy, CookieSource, HookId,
+    JobId, JobState, MediaId, OutputFormat, Preset, SpoolEvent, SubscribeRequest, SubscriptionId,
+    VideoQuality,
 };
 use spool_store::{EventFilter, SpoolStore};
 use uuid::Uuid;
@@ -91,9 +92,18 @@ enum Command {
         /// Optional proxy URL or named route (via `SPOOL_ROUTE_<NAME>`).
         #[arg(long)]
         route: Option<String>,
-        /// Optional browser to read cookies from for authenticated media.
-        #[arg(long, value_enum, default_value_t = BrowserCookiesArg::None)]
-        cookies_from_browser: BrowserCookiesArg,
+        /// Optional browser to read cookies from (overrides saved default).
+        #[arg(long, value_enum, conflicts_with_all = ["cookies_file", "no_cookies"])]
+        cookies_from_browser: Option<BrowserCookiesArg>,
+        /// Browser profile ID or directory name for `--cookies-from-browser`.
+        #[arg(long, requires = "cookies_from_browser", conflicts_with_all = ["cookies_file", "no_cookies"])]
+        cookie_profile: Option<String>,
+        /// Path to a Netscape `cookies.txt` file (overrides saved default).
+        #[arg(long = "cookies", value_name = "PATH", conflicts_with_all = ["cookies_from_browser", "cookie_profile", "no_cookies"])]
+        cookies_file: Option<PathBuf>,
+        /// Disable saved cookies for this command.
+        #[arg(long, conflicts_with_all = ["cookies_from_browser", "cookie_profile", "cookies_file"])]
+        no_cookies: bool,
     },
     /// Queue and run one or more media downloads.
     Grab {
@@ -119,9 +129,18 @@ enum Command {
         /// Optional proxy URL or named route (via `SPOOL_ROUTE_<NAME>`).
         #[arg(long)]
         route: Option<String>,
-        /// Optional browser to read cookies from for authenticated media.
-        #[arg(long, value_enum, default_value_t = BrowserCookiesArg::None)]
-        cookies_from_browser: BrowserCookiesArg,
+        /// Optional browser to read cookies from (overrides saved default).
+        #[arg(long, value_enum, conflicts_with_all = ["cookies_file", "no_cookies"])]
+        cookies_from_browser: Option<BrowserCookiesArg>,
+        /// Browser profile ID or directory name for `--cookies-from-browser`.
+        #[arg(long, requires = "cookies_from_browser", conflicts_with_all = ["cookies_file", "no_cookies"])]
+        cookie_profile: Option<String>,
+        /// Path to a Netscape `cookies.txt` file (overrides saved default).
+        #[arg(long = "cookies", value_name = "PATH", conflicts_with_all = ["cookies_from_browser", "cookie_profile", "no_cookies"])]
+        cookies_file: Option<PathBuf>,
+        /// Disable saved cookies for this command.
+        #[arg(long, conflicts_with_all = ["cookies_from_browser", "cookie_profile", "cookies_file"])]
+        no_cookies: bool,
         /// Read the most recent HTTP(S) URL from Shelf.
         #[arg(long)]
         from_shelf: bool,
@@ -146,9 +165,18 @@ enum Command {
         /// Optional timestamp range filter (START-END).
         #[arg(long)]
         range: Option<String>,
-        /// Optional browser to read cookies from for authenticated media.
-        #[arg(long, value_enum, default_value_t = BrowserCookiesArg::None)]
-        cookies_from_browser: BrowserCookiesArg,
+        /// Optional browser to read cookies from (overrides saved default).
+        #[arg(long, value_enum, conflicts_with_all = ["cookies_file", "no_cookies"])]
+        cookies_from_browser: Option<BrowserCookiesArg>,
+        /// Browser profile ID or directory name for `--cookies-from-browser`.
+        #[arg(long, requires = "cookies_from_browser", conflicts_with_all = ["cookies_file", "no_cookies"])]
+        cookie_profile: Option<String>,
+        /// Path to a Netscape `cookies.txt` file (overrides saved default).
+        #[arg(long = "cookies", value_name = "PATH", conflicts_with_all = ["cookies_from_browser", "cookie_profile", "no_cookies"])]
+        cookies_file: Option<PathBuf>,
+        /// Disable saved cookies for this command.
+        #[arg(long, conflicts_with_all = ["cookies_from_browser", "cookie_profile", "cookies_file"])]
+        no_cookies: bool,
         /// Bypass cached transcript and re-fetch subtitles or re-transcribe.
         #[arg(long)]
         refresh: bool,
@@ -323,6 +351,11 @@ enum Command {
         #[arg(long)]
         update: bool,
     },
+    /// Inspect and configure cookie authentication for login-gated media.
+    Cookies {
+        #[command(subcommand)]
+        action: CookiesCommand,
+    },
     /// Model Context Protocol (MCP) server commands.
     Mcp {
         #[command(subcommand)]
@@ -441,6 +474,214 @@ impl From<BrowserCookiesArg> for BrowserCookies {
             BrowserCookiesArg::Edge => Self::Edge,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CookiePolicyArg {
+    Auto,
+    Always,
+}
+
+impl From<CookiePolicyArg> for CookiePolicy {
+    fn from(value: CookiePolicyArg) -> Self {
+        match value {
+            CookiePolicyArg::Auto => Self::Auto,
+            CookiePolicyArg::Always => Self::Always,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum CookiesCommand {
+    /// Show configured cookie source, permission status, profiles, and expiry summary.
+    Status,
+    /// Configure a browser or Netscape cookies.txt source and optional retry policy.
+    Set {
+        /// Browser to read cookies from (none, brave, chrome, firefox, safari, edge).
+        #[arg(long, value_enum, conflicts_with = "file")]
+        browser: Option<BrowserCookiesArg>,
+        /// Browser profile ID or directory name (used with `--browser`).
+        #[arg(long, requires = "browser", conflicts_with = "file")]
+        profile: Option<String>,
+        /// Path to a Netscape `cookies.txt` file.
+        #[arg(long, conflicts_with_all = ["browser", "profile"])]
+        file: Option<PathBuf>,
+        /// When to attach cookies (`auto` or `always`).
+        #[arg(long, value_enum)]
+        policy: Option<CookiePolicyArg>,
+    },
+    /// Validate and import a Netscape cookies.txt file into Spool's data dir (0600).
+    Import {
+        /// Path to the Netscape `cookies.txt` file to import.
+        path: PathBuf,
+        /// When to attach cookies (`auto` or `always`).
+        #[arg(long, value_enum)]
+        policy: Option<CookiePolicyArg>,
+    },
+    /// Disable cookies and delete any managed imported cookies.txt file.
+    Clear,
+}
+
+fn resolve_cli_cookie_override(
+    cookies_from_browser: Option<BrowserCookiesArg>,
+    cookie_profile: Option<&str>,
+    cookies_file: Option<&Path>,
+    no_cookies: bool,
+) -> Result<Option<CookieSource>, OpsError> {
+    if no_cookies {
+        return Ok(Some(CookieSource::None));
+    }
+    if let Some(path) = cookies_file {
+        let raw = path.display().to_string();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(OpsError::InvalidArgument(
+                "--cookies path must not be empty".to_owned(),
+            ));
+        }
+        return Ok(Some(CookieSource::File {
+            path: trimmed.to_owned(),
+        }));
+    }
+    if let Some(browser_arg) = cookies_from_browser {
+        let browser: BrowserCookies = browser_arg.into();
+        if browser == BrowserCookies::None {
+            if cookie_profile.is_some() {
+                return Err(OpsError::InvalidArgument(
+                    "--cookie-profile cannot be used with --cookies-from-browser none".to_owned(),
+                ));
+            }
+            return Ok(Some(CookieSource::None));
+        }
+        let profile = match cookie_profile {
+            Some(raw) => Some(spool_core::validate_cookie_profile(raw)?.to_owned()),
+            None => None,
+        };
+        return Ok(Some(CookieSource::from_browser(browser, profile)));
+    }
+    if cookie_profile.is_some() {
+        return Err(OpsError::InvalidArgument(
+            "--cookie-profile requires --cookies-from-browser".to_owned(),
+        ));
+    }
+    Ok(None)
+}
+
+fn format_cookie_health_lines(report: &CookieHealthReport) -> Vec<String> {
+    let mut lines = vec![format!(
+        "cookies: {} ({}, policy: {})",
+        report.status.status_label(),
+        report.source.label(),
+        report.policy.as_str()
+    )];
+    match &report.status {
+        CookieAccessState::Disabled => {}
+        CookieAccessState::Ready { profiles, note } => {
+            if !profiles.is_empty() {
+                let labels: Vec<String> = profiles
+                    .iter()
+                    .map(|p| {
+                        if p.label == p.id {
+                            p.id.clone()
+                        } else {
+                            format!("{} [{}]", p.label, p.id)
+                        }
+                    })
+                    .collect();
+                lines.push(format!("profiles: {}", labels.join(", ")));
+            }
+            if let Some(note) = note {
+                lines.push(format!("note: {note}"));
+            }
+        }
+        CookieAccessState::PermissionDenied { path, guidance } => {
+            lines.push(format!("path: {path}"));
+            lines.push(format!("hint: {guidance}"));
+        }
+        CookieAccessState::NotInstalled { path } | CookieAccessState::FileMissing { path } => {
+            lines.push(format!("path: {path}"));
+        }
+        CookieAccessState::FileInvalid { path, detail } => {
+            lines.push(format!("path: {path}"));
+            lines.push(format!("error: {detail}"));
+        }
+        CookieAccessState::FileReady {
+            path,
+            domains,
+            cookie_count,
+            expired_count,
+            earliest_expiry_secs,
+            world_readable,
+        } => {
+            lines.push(format!("path: {path}"));
+            lines.push(format!("entries: {cookie_count} ({expired_count} expired)"));
+            if !domains.is_empty() {
+                const MAX_DISPLAY: usize = 8;
+                let preview = domains
+                    .iter()
+                    .take(MAX_DISPLAY)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if domains.len() > MAX_DISPLAY {
+                    lines.push(format!(
+                        "domains: {preview}, +{} more",
+                        domains.len() - MAX_DISPLAY
+                    ));
+                } else {
+                    lines.push(format!("domains: {preview}"));
+                }
+            }
+            if let Some(expiry) = earliest_expiry_secs {
+                lines.push(format!("earliest_expiry_epoch: {expiry}"));
+            }
+            if *world_readable {
+                lines.push(
+                    "warning: cookies.txt is group/world-readable; consider chmod 600".to_owned(),
+                );
+            }
+        }
+    }
+    if report.ad_hoc_signed
+        && (matches!(report.source, CookieSource::Browser { .. })
+            || report.status.is_permission_denied())
+    {
+        lines.push(
+            "warning: ad-hoc signed build; macOS Full Disk Access grants will not persist across rebuilds"
+                .to_owned(),
+        );
+    }
+    lines
+}
+
+fn format_doctor_cookie_line(report: &CookieHealthReport) -> String {
+    let mut detail = format!("{} ({})", report.source.label(), report.policy.as_str());
+    match &report.status {
+        CookieAccessState::PermissionDenied { guidance, .. } => {
+            detail = format!("{detail} — {guidance}");
+        }
+        CookieAccessState::FileInvalid { detail: err, .. } => {
+            detail = format!("{detail} — {err}");
+        }
+        CookieAccessState::FileMissing { path } | CookieAccessState::NotInstalled { path } => {
+            detail = format!("{detail} — {path}");
+        }
+        CookieAccessState::FileReady { cookie_count, .. } => {
+            detail = format!("{detail} — {cookie_count} cookies");
+        }
+        CookieAccessState::Disabled | CookieAccessState::Ready { .. } => {}
+    }
+    if report.ad_hoc_signed
+        && (matches!(report.source, CookieSource::Browser { .. })
+            || report.status.is_permission_denied())
+    {
+        detail = format!("{detail} [ad-hoc signed: FDA resets on rebuild]");
+    }
+    format!(
+        "{:<8} {:<14} {detail}",
+        "cookies",
+        report.status.status_label()
+    )
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -749,8 +990,17 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
             url,
             route,
             cookies_from_browser,
+            cookie_profile,
+            cookies_file,
+            no_cookies,
         } => {
-            let probe = ops.probe(url, route.as_deref(), (*cookies_from_browser).into())?;
+            let cookie_override = resolve_cli_cookie_override(
+                *cookies_from_browser,
+                cookie_profile.as_deref(),
+                cookies_file.as_deref(),
+                *no_cookies,
+            )?;
+            let probe = ops.probe(url, route.as_deref(), cookie_override.as_ref())?;
             if cli.json {
                 write_json_output(&probe)?;
             } else {
@@ -782,10 +1032,19 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
             output_dir,
             route,
             cookies_from_browser,
+            cookie_profile,
+            cookies_file,
+            no_cookies,
             from_shelf,
             to_shelf,
             offload,
         } => {
+            let cookie_override = resolve_cli_cookie_override(
+                *cookies_from_browser,
+                cookie_profile.as_deref(),
+                cookies_file.as_deref(),
+                *no_cookies,
+            )?;
             if *concurrency == 0 {
                 return Err(OpsError::InvalidArgument(
                     "--concurrency must be at least 1".to_owned(),
@@ -861,7 +1120,7 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
 
             let clip_pair = clip.as_deref().map(parse_range).transpose()?;
             if let [resolved_url] = resolved_urls.as_slice() {
-                let outcome = ops.grab(GrabRequest {
+                let outcome = ops.grab(&GrabRequest {
                     url: resolved_url,
                     preset: (*preset).into(),
                     quality: quality.map(Into::into),
@@ -869,7 +1128,7 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
                     clip: clip_pair,
                     output_dir: output_dir.as_deref(),
                     route: route.as_deref(),
-                    cookies: (*cookies_from_browser).into(),
+                    cookie_override,
                     include_full_probe: cli.json,
                 })?;
                 if *to_shelf && let Some(ref file_path) = outcome.file_path {
@@ -892,7 +1151,7 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
                 clip_pair,
                 output_dir.as_deref(),
                 route.as_deref(),
-                (*cookies_from_browser).into(),
+                cookie_override.as_ref(),
                 cli.json,
                 *concurrency,
             )?;
@@ -952,6 +1211,9 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
             max_chars,
             range,
             cookies_from_browser,
+            cookie_profile,
+            cookies_file,
+            no_cookies,
             refresh,
             from_audio,
             transcriber,
@@ -959,6 +1221,12 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
             source,
             to_shelf,
         } => {
+            let cookie_override = resolve_cli_cookie_override(
+                *cookies_from_browser,
+                cookie_profile.as_deref(),
+                cookies_file.as_deref(),
+                *no_cookies,
+            )?;
             let outcome = if let Some(ingest_path) = ingest.as_deref() {
                 if *refresh || *from_audio || range.is_some() || transcriber.is_some() {
                     return Err(OpsError::InvalidArgument(
@@ -978,13 +1246,13 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
                 )?
             } else {
                 let range_pair = range.as_deref().map(parse_range).transpose()?;
-                ops.transcript(TranscriptRequest {
+                ops.transcript(&TranscriptRequest {
                     target,
                     language: lang,
                     format: (*format).into(),
                     max_chars: *max_chars,
                     range: range_pair,
-                    cookies: (*cookies_from_browser).into(),
+                    cookie_override,
                     refresh: *refresh,
                     from_audio: *from_audio,
                     transcriber: transcriber.as_deref(),
@@ -1668,6 +1936,7 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
                         path
                     ));
                 }
+                lines.push(format_doctor_cookie_line(&outcome.cookies));
                 if let Some(u) = &outcome.update {
                     if u.ok {
                         lines.push(format!(
@@ -1689,6 +1958,63 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
                 ExitCode::FAILURE
             })
         }
+        Command::Cookies { action } => match action {
+            CookiesCommand::Status => {
+                let report = ops.cookies_status();
+                if cli.json {
+                    write_json_output(&report)?;
+                } else {
+                    write_line(&format_cookie_health_lines(&report).join("\n"))?;
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            CookiesCommand::Set {
+                browser,
+                profile,
+                file,
+                policy,
+            } => {
+                let source = if let Some(path) = file {
+                    CookieSource::File {
+                        path: path.display().to_string(),
+                    }
+                } else if let Some(browser_arg) = browser {
+                    CookieSource::from_browser((*browser_arg).into(), profile.clone())
+                } else if policy.is_some() {
+                    ops.load_cookie_config().source
+                } else {
+                    return Err(OpsError::InvalidArgument(
+                        "pass --browser <BROWSER>, --file <PATH>, or --policy <auto|always>"
+                            .to_owned(),
+                    ));
+                };
+                let report = ops.cookies_set(&source, policy.map(Into::into))?;
+                if cli.json {
+                    write_json_output(&report)?;
+                } else {
+                    write_line(&format_cookie_health_lines(&report).join("\n"))?;
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            CookiesCommand::Import { path, policy } => {
+                let report = ops.cookies_import(path, policy.map(Into::into))?;
+                if cli.json {
+                    write_json_output(&report)?;
+                } else {
+                    write_line(&format_cookie_health_lines(&report).join("\n"))?;
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            CookiesCommand::Clear => {
+                let report = ops.cookies_clear()?;
+                if cli.json {
+                    write_json_output(&report)?;
+                } else {
+                    write_line(&format_cookie_health_lines(&report).join("\n"))?;
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+        },
         Command::Mcp {
             command: McpCommand::Serve,
         } => {
@@ -2079,6 +2405,75 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn cli_cookie_override_resolution_and_subcommands() {
+        assert_eq!(
+            resolve_cli_cookie_override(None, None, None, false).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_cli_cookie_override(None, None, None, true).unwrap(),
+            Some(CookieSource::None)
+        );
+        assert_eq!(
+            resolve_cli_cookie_override(Some(BrowserCookiesArg::None), None, None, false).unwrap(),
+            Some(CookieSource::None)
+        );
+        assert_eq!(
+            resolve_cli_cookie_override(None, None, Some(Path::new("/tmp/my-cookies.txt")), false)
+                .unwrap(),
+            Some(CookieSource::File {
+                path: "/tmp/my-cookies.txt".to_owned()
+            })
+        );
+        assert_eq!(
+            resolve_cli_cookie_override(
+                Some(BrowserCookiesArg::Brave),
+                Some("Profile 1"),
+                None,
+                false
+            )
+            .unwrap(),
+            Some(CookieSource::Browser {
+                browser: BrowserCookies::Brave,
+                profile: Some("Profile 1".to_owned()),
+            })
+        );
+        assert!(resolve_cli_cookie_override(None, Some("Default"), None, false).is_err());
+
+        let probe_inherit =
+            Cli::try_parse_from(["spool", "probe", "https://example.com/v"]).unwrap();
+        assert!(matches!(
+            probe_inherit.command,
+            Command::Probe {
+                cookies_from_browser: None,
+                cookie_profile: None,
+                cookies_file: None,
+                no_cookies: false,
+                ..
+            }
+        ));
+
+        let probe_no =
+            Cli::try_parse_from(["spool", "probe", "https://example.com/v", "--no-cookies"])
+                .unwrap();
+        assert!(matches!(
+            probe_no.command,
+            Command::Probe {
+                no_cookies: true,
+                ..
+            }
+        ));
+
+        let status = Cli::try_parse_from(["spool", "cookies", "status"]).unwrap();
+        assert!(matches!(
+            status.command,
+            Command::Cookies {
+                action: CookiesCommand::Status
+            }
+        ));
     }
 
     #[test]

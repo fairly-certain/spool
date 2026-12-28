@@ -11,18 +11,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spool_core::{
-    CoreError, clean_subtitles, parse_timestamp_seconds, parse_transcript_text, sanitize_filename,
-    validate_clip_range, validate_media_url,
+    CoreError, clean_subtitles, cookie_domain_for_url, parse_cookie_auth_domains,
+    parse_timestamp_seconds, parse_transcript_text, sanitize_filename, validate_clip_range,
+    validate_cookie_profile, validate_media_url,
 };
 use spool_engine::{
     AudioExtractFormat, DEFAULT_HOOK_TIMEOUT, EngineError, FrameExtractOptions, HookContext,
     InlineMediaMeta, ToolDoctor,
 };
 use spool_protocol::{
-    BrowserCookies, ClipId, ClipRecord, EventKind, HookId, HookRecord, JobId, JobRecord, JobState,
-    MediaId, MediaProbe, MediaRecord, OutputFormat, PlaylistEntry, Preset, SpoolEvent,
-    SubscribeRequest, SubscriptionId, SubscriptionRecord, ToolKind, ToolStatus, TranscriptRecord,
-    TranscriptSegment, VideoQuality, WaitOutcome,
+    BrowserCookies, ClipId, ClipRecord, CookieHealthReport, CookiePolicy, CookieSource, EventKind,
+    HookId, HookRecord, JobId, JobRecord, JobState, MediaId, MediaProbe, MediaRecord, OutputFormat,
+    PlaylistEntry, Preset, SpoolEvent, SubscribeRequest, SubscriptionId, SubscriptionRecord,
+    ToolKind, ToolStatus, TranscriptRecord, TranscriptSegment, VideoQuality, WaitOutcome,
 };
 use spool_store::{EventFilter, EventPruneOutcome, SpoolStore, StoreError};
 use uuid::Uuid;
@@ -35,6 +36,147 @@ const GRAB_TIMEOUT: Duration = Duration::from_secs(3_600);
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_POLL_WORKERS: usize = 4;
 const MAX_TRANSCRIPT_MISSING_REASON_CHARS: usize = 512;
+
+pub(crate) const SETTING_UI_COOKIES: &str = "ui.cookies";
+pub(crate) const SETTING_UI_COOKIE_PROFILE: &str = "ui.cookie_profile";
+pub(crate) const SETTING_UI_COOKIE_FILE: &str = "ui.cookie_file";
+pub(crate) const SETTING_UI_COOKIE_POLICY: &str = "ui.cookie_policy";
+pub(crate) const SETTING_UI_COOKIE_AUTH_DOMAINS: &str = "ui.cookie_auth_domains";
+
+/// Saved cookie configuration loaded from the shared SQLite `settings` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CookieConfig {
+    pub source: CookieSource,
+    pub policy: CookiePolicy,
+    pub auth_domains: Vec<String>,
+}
+
+/// Returns the managed destination path for imported Netscape `cookies.txt` files.
+pub(crate) fn managed_cookie_file_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("cookies.txt")
+}
+
+/// Returns `true` when `ui.cookies` has an explicit row in the SQLite `settings` table
+/// (including `"none"` after `spool cookies clear`), or when the setting cannot be read.
+pub(crate) fn has_explicit_cookie_setting(store: &SpoolStore) -> bool {
+    match store.get_setting(SETTING_UI_COOKIES) {
+        Ok(val) => val.is_some(),
+        Err(err) => {
+            eprintln!("spool: failed to read setting '{SETTING_UI_COOKIES}': {err}");
+            true
+        }
+    }
+}
+
+/// Loads saved cookie settings shared between `spool` CLI, MCP, `spool serve`, and `spool-desktop`.
+pub(crate) fn load_cookie_config(store: &SpoolStore, data_dir: &Path) -> CookieConfig {
+    let read = |key: &str| -> Option<String> {
+        match store.get_setting(key) {
+            Ok(val) => val,
+            Err(err) => {
+                eprintln!("spool: failed to read setting '{key}': {err}");
+                None
+            }
+        }
+    };
+
+    let raw_source = read(SETTING_UI_COOKIES).unwrap_or_default();
+    let raw_profile = read(SETTING_UI_COOKIE_PROFILE);
+    let raw_file = read(SETTING_UI_COOKIE_FILE);
+    let raw_policy = read(SETTING_UI_COOKIE_POLICY).unwrap_or_default();
+    let raw_domains = read(SETTING_UI_COOKIE_AUTH_DOMAINS).unwrap_or_default();
+
+    let source = if raw_source.trim().eq_ignore_ascii_case("file") {
+        let path = raw_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || managed_cookie_file_path(data_dir).display().to_string(),
+                str::to_owned,
+            );
+        CookieSource::File { path }
+    } else {
+        let browser = BrowserCookies::parse(&raw_source).unwrap_or(BrowserCookies::None);
+        CookieSource::from_browser(browser, raw_profile)
+    };
+
+    let policy = CookiePolicy::parse(&raw_policy).unwrap_or(CookiePolicy::Auto);
+    let auth_domains = parse_cookie_auth_domains(&raw_domains);
+
+    CookieConfig {
+        source,
+        policy,
+        auth_domains,
+    }
+}
+
+/// Returns `true` when configured cookies should be attached on the very first request for `raw_url`.
+pub(crate) fn should_try_cookies_first(
+    source: &CookieSource,
+    policy: CookiePolicy,
+    raw_url: &str,
+    auth_domains: &[String],
+) -> bool {
+    if !source.is_configured() {
+        return false;
+    }
+    if policy == CookiePolicy::Always {
+        return true;
+    }
+    let Some(domain) = validate_media_url(raw_url)
+        .ok()
+        .and_then(|parsed| cookie_domain_for_url(&parsed))
+    else {
+        return false;
+    };
+    auth_domains
+        .iter()
+        .any(|remembered| remembered.eq_ignore_ascii_case(&domain))
+}
+
+/// Persists the normalised domain for `raw_url` in `ui.cookie_auth_domains` (best-effort).
+pub(crate) fn remember_auth_domain(store: &SpoolStore, raw_url: &str) {
+    let Ok(parsed) = validate_media_url(raw_url) else {
+        return;
+    };
+    let Some(domain) = cookie_domain_for_url(&parsed) else {
+        return;
+    };
+    if let Err(err) = store.add_setting_csv_item(SETTING_UI_COOKIE_AUTH_DOMAINS, &domain, now_ms())
+    {
+        eprintln!("spool: failed to update setting '{SETTING_UI_COOKIE_AUTH_DOMAINS}': {err}");
+    }
+}
+
+/// Executes `run` applying `Auto` cookie fallback retry once on [`EngineError::AuthRequired`].
+pub(crate) fn run_with_cookie_retry<T, F>(
+    store: &SpoolStore,
+    raw_url: &str,
+    source: &CookieSource,
+    policy: CookiePolicy,
+    auth_domains: &[String],
+    mut run: F,
+) -> Result<T, EngineError>
+where
+    F: FnMut(&CookieSource) -> Result<T, EngineError>,
+{
+    let try_first = should_try_cookies_first(source, policy, raw_url, auth_domains);
+    let initial = if try_first {
+        source
+    } else {
+        &CookieSource::None
+    };
+    match run(initial) {
+        Ok(value) => Ok(value),
+        Err(EngineError::AuthRequired { .. }) if !try_first && source.is_configured() => {
+            let value = run(source)?;
+            remember_auth_domain(store, raw_url);
+            Ok(value)
+        }
+        Err(err) => Err(err),
+    }
+}
 
 static NEXT_INFO_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -112,7 +254,7 @@ impl TranscriptFormat {
 }
 
 /// Parameters for [`SpoolOps::grab`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct GrabRequest<'a> {
     pub url: &'a str,
     pub preset: Preset,
@@ -121,7 +263,7 @@ pub(crate) struct GrabRequest<'a> {
     pub clip: Option<(&'a str, &'a str)>,
     pub output_dir: Option<&'a Path>,
     pub route: Option<&'a str>,
-    pub cookies: BrowserCookies,
+    pub cookie_override: Option<CookieSource>,
     /// When `true`, ask `yt-dlp` to emit `.info.json` and parse the full [`MediaProbe`]
     /// (formats, chapters, subtitle languages). CLI human-text mode sets this to `false`
     /// to skip writing and parsing large `.info.json` files.
@@ -138,7 +280,7 @@ impl Default for GrabRequest<'_> {
             clip: None,
             output_dir: None,
             route: None,
-            cookies: BrowserCookies::None,
+            cookie_override: None,
             include_full_probe: true,
         }
     }
@@ -157,14 +299,14 @@ pub(crate) struct GrabOutcome {
 pub(crate) type GrabBatchItem = (String, Result<GrabOutcome, OpsError>);
 
 /// Parameters for [`SpoolOps::transcript`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct TranscriptRequest<'a> {
     pub target: &'a str,
     pub language: &'a str,
     pub format: TranscriptFormat,
     pub max_chars: Option<usize>,
     pub range: Option<(&'a str, &'a str)>,
-    pub cookies: BrowserCookies,
+    pub cookie_override: Option<CookieSource>,
     pub refresh: bool,
     pub from_audio: bool,
     pub transcriber: Option<&'a str>,
@@ -248,6 +390,7 @@ pub(crate) struct DoctorUpdateOutcome {
 pub(crate) struct DoctorOutcome {
     pub ok: bool,
     pub tools: Vec<ToolStatus>,
+    pub cookies: CookieHealthReport,
     pub update: Option<DoctorUpdateOutcome>,
 }
 
@@ -279,6 +422,39 @@ pub(crate) struct SubPollItem {
 pub(crate) struct SubPollReport {
     pub polled: usize,
     pub items: Vec<SubPollItem>,
+}
+
+fn resolve_absolute_cookie_path(raw: &str) -> Result<PathBuf, OpsError> {
+    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+        let home = env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                OpsError::InvalidArgument(
+                    "cannot expand '~/' cookie file path because HOME is not set".to_owned(),
+                )
+            })?;
+        PathBuf::from(home).join(rest)
+    } else if raw == "~" {
+        let home = env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                OpsError::InvalidArgument(
+                    "cannot expand '~' cookie file path because HOME is not set".to_owned(),
+                )
+            })?;
+        PathBuf::from(home)
+    } else {
+        PathBuf::from(raw)
+    };
+
+    if let Ok(canonical) = fs::canonicalize(&expanded) {
+        return Ok(canonical);
+    }
+    if expanded.is_absolute() {
+        Ok(expanded)
+    } else {
+        Ok(env::current_dir()?.join(expanded))
+    }
 }
 
 fn find_suite_bin(name: &str) -> Result<PathBuf, OpsError> {
@@ -370,24 +546,200 @@ impl SpoolOps {
         })
     }
 
+    /// Loads saved cookie configuration from the shared SQLite `settings` table.
+    pub(crate) fn load_cookie_config(&self) -> CookieConfig {
+        load_cookie_config(&self.store, &self.paths.data_dir)
+    }
+
+    /// Resolves effective `(source, policy, auth_domains)` for an operation.
+    ///
+    /// Explicit overrides bypass saved settings (`Always` when configured, `None`/`Auto` when disabled).
+    pub(crate) fn resolve_effective_cookies(
+        &self,
+        explicit: Option<&CookieSource>,
+    ) -> (CookieSource, CookiePolicy, Vec<String>) {
+        if let Some(src) = explicit {
+            return if src.is_configured() {
+                (src.clone(), CookiePolicy::Always, Vec::new())
+            } else {
+                (CookieSource::None, CookiePolicy::Auto, Vec::new())
+            };
+        }
+        let cfg = self.load_cookie_config();
+        (cfg.source, cfg.policy, cfg.auth_domains)
+    }
+
+    /// Persists the normalised domain for `raw_url` in `ui.cookie_auth_domains` (best-effort).
+    pub(crate) fn remember_auth_domain(&self, raw_url: &str) {
+        remember_auth_domain(&self.store, raw_url);
+    }
+
+    /// Inspects current cookie configuration and OS accessibility.
+    pub(crate) fn cookies_status(&self) -> CookieHealthReport {
+        let cfg = self.load_cookie_config();
+        spool_engine::check_cookie_access(&cfg.source, cfg.policy)
+    }
+
+    /// Validates and persists a cookie source and optional retry policy.
+    pub(crate) fn cookies_set(
+        &self,
+        source: &CookieSource,
+        policy: Option<CookiePolicy>,
+    ) -> Result<CookieHealthReport, OpsError> {
+        let effective_policy = policy.unwrap_or_else(|| self.load_cookie_config().policy);
+        let normalized_source = match source {
+            CookieSource::None => CookieSource::None,
+            CookieSource::Browser { browser, profile } => {
+                if *browser == BrowserCookies::None {
+                    if profile.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+                        return Err(OpsError::InvalidArgument(
+                            "browser profile cannot be set when browser is 'none'".to_owned(),
+                        ));
+                    }
+                    CookieSource::None
+                } else {
+                    let clean_profile = match profile.as_deref() {
+                        Some(raw) if !raw.trim().is_empty() => {
+                            Some(validate_cookie_profile(raw)?.to_owned())
+                        }
+                        _ => None,
+                    };
+                    CookieSource::from_browser(*browser, clean_profile)
+                }
+            }
+            CookieSource::File { path } => {
+                let trimmed = path.trim();
+                if trimmed.is_empty() {
+                    return Err(OpsError::InvalidArgument(
+                        "cookie file path must not be empty".to_owned(),
+                    ));
+                }
+                let abs_path = resolve_absolute_cookie_path(trimmed)?;
+                let candidate = CookieSource::File {
+                    path: abs_path.display().to_string(),
+                };
+                let check = spool_engine::check_cookie_access(&candidate, effective_policy);
+                match check.status {
+                    spool_protocol::CookieAccessState::FileMissing { path } => {
+                        return Err(OpsError::InvalidArgument(format!(
+                            "cookie file not found: {path}"
+                        )));
+                    }
+                    spool_protocol::CookieAccessState::FileInvalid { path, detail } => {
+                        return Err(OpsError::InvalidArgument(format!(
+                            "invalid cookie file '{path}': {detail}"
+                        )));
+                    }
+                    spool_protocol::CookieAccessState::PermissionDenied { path, guidance } => {
+                        return Err(OpsError::InvalidArgument(format!(
+                            "cannot read cookie file '{path}': {guidance}"
+                        )));
+                    }
+                    spool_protocol::CookieAccessState::FileReady { .. }
+                    | spool_protocol::CookieAccessState::Disabled
+                    | spool_protocol::CookieAccessState::Ready { .. }
+                    | spool_protocol::CookieAccessState::NotInstalled { .. } => candidate,
+                }
+            }
+        };
+
+        let now = now_ms();
+        match &normalized_source {
+            CookieSource::None => {
+                self.store.set_setting(SETTING_UI_COOKIES, "none", now)?;
+                self.store.set_setting(SETTING_UI_COOKIE_PROFILE, "", now)?;
+                self.store.set_setting(SETTING_UI_COOKIE_FILE, "", now)?;
+            }
+            CookieSource::Browser { browser, profile } => {
+                self.store
+                    .set_setting(SETTING_UI_COOKIES, browser.as_str(), now)?;
+                self.store.set_setting(
+                    SETTING_UI_COOKIE_PROFILE,
+                    profile.as_deref().unwrap_or(""),
+                    now,
+                )?;
+                self.store.set_setting(SETTING_UI_COOKIE_FILE, "", now)?;
+            }
+            CookieSource::File { path } => {
+                self.store.set_setting(SETTING_UI_COOKIES, "file", now)?;
+                self.store.set_setting(SETTING_UI_COOKIE_PROFILE, "", now)?;
+                self.store.set_setting(SETTING_UI_COOKIE_FILE, path, now)?;
+            }
+        }
+        if let Some(p) = policy {
+            self.store
+                .set_setting(SETTING_UI_COOKIE_POLICY, p.as_str(), now)?;
+        }
+
+        self.audit("cookies.set", &normalized_source.to_spec_string());
+        notify_desktop(&self.paths);
+        Ok(self.cookies_status())
+    }
+
+    /// Validates and imports a Netscape `cookies.txt` file into `<data_dir>/cookies.txt` (`0600`).
+    pub(crate) fn cookies_import(
+        &self,
+        src_path: &Path,
+        policy: Option<CookiePolicy>,
+    ) -> Result<CookieHealthReport, OpsError> {
+        let dest = managed_cookie_file_path(&self.paths.data_dir);
+        let _state = spool_engine::import_cookie_file(src_path, &dest)?;
+        let now = now_ms();
+        self.store.set_setting(SETTING_UI_COOKIES, "file", now)?;
+        self.store.set_setting(SETTING_UI_COOKIE_PROFILE, "", now)?;
+        self.store
+            .set_setting(SETTING_UI_COOKIE_FILE, &dest.display().to_string(), now)?;
+        if let Some(p) = policy {
+            self.store
+                .set_setting(SETTING_UI_COOKIE_POLICY, p.as_str(), now)?;
+        }
+        self.audit("cookies.import", &dest.display().to_string());
+        notify_desktop(&self.paths);
+        Ok(self.cookies_status())
+    }
+
+    /// Disables cookies and removes any managed `<data_dir>/cookies.txt` file.
+    pub(crate) fn cookies_clear(&self) -> Result<CookieHealthReport, OpsError> {
+        let now = now_ms();
+        self.store.set_setting(SETTING_UI_COOKIES, "none", now)?;
+        self.store.set_setting(SETTING_UI_COOKIE_PROFILE, "", now)?;
+        self.store.set_setting(SETTING_UI_COOKIE_FILE, "", now)?;
+        let _: bool =
+            spool_engine::clear_cookie_file(&managed_cookie_file_path(&self.paths.data_dir))?;
+        self.audit("cookies.clear", "none");
+        notify_desktop(&self.paths);
+        Ok(self.cookies_status())
+    }
+
     /// Probes metadata for a URL without downloading media.
     pub(crate) fn probe(
         &self,
         raw_url: &str,
         route: Option<&str>,
-        cookies: BrowserCookies,
+        cookie_override: Option<&CookieSource>,
     ) -> Result<MediaProbe, OpsError> {
         let url = validate_media_url(raw_url)?;
         let proxy = resolve_proxy(route)?;
         self.audit("probe", url.as_str());
         let yt_dlp = self.require_tool(ToolKind::YtDlp)?;
-        Ok(spool_engine::probe_url_with_options(
-            &yt_dlp,
-            &url,
-            proxy.as_deref(),
-            cookies,
-            PROBE_TIMEOUT,
-            None,
+        let (cookie_source, cookie_policy, auth_domains) =
+            self.resolve_effective_cookies(cookie_override);
+        Ok(run_with_cookie_retry(
+            &self.store,
+            url.as_str(),
+            &cookie_source,
+            cookie_policy,
+            &auth_domains,
+            |cookies| {
+                spool_engine::probe_url_with_cookie_source(
+                    &yt_dlp,
+                    &url,
+                    proxy.as_deref(),
+                    cookies,
+                    PROBE_TIMEOUT,
+                    None,
+                )
+            },
         )?)
     }
 
@@ -419,7 +771,7 @@ impl SpoolOps {
     }
 
     /// Queues, downloads, and records a media item in SQLite using a single `yt-dlp` pass.
-    pub(crate) fn grab(&self, req: GrabRequest<'_>) -> Result<GrabOutcome, OpsError> {
+    pub(crate) fn grab(&self, req: &GrabRequest<'_>) -> Result<GrabOutcome, OpsError> {
         let yt_dlp = self.require_tool(ToolKind::YtDlp);
         let js_runtime = self.resolve_js_runtime();
         let ffmpeg_path = self.doctor.resolve_binary(ToolKind::Ffmpeg);
@@ -440,7 +792,7 @@ impl SpoolOps {
         clip: Option<(&str, &str)>,
         output_dir: Option<&Path>,
         route: Option<&str>,
-        cookies: BrowserCookies,
+        cookie_override: Option<&CookieSource>,
         include_full_probe: bool,
         concurrency: usize,
     ) -> Result<Vec<GrabBatchItem>, OpsError> {
@@ -454,7 +806,7 @@ impl SpoolOps {
                 clip,
                 output_dir,
                 route,
-                cookies,
+                cookie_override: cookie_override.cloned(),
                 include_full_probe,
             })
             .collect();
@@ -502,7 +854,7 @@ impl SpoolOps {
                             }
                             let res = match &worker_ops {
                                 Ok(ops) => ops.grab_with_tools(
-                                    requests[idx],
+                                    &requests[idx],
                                     Ok(yt_dlp.clone()),
                                     js_runtime,
                                     ffmpeg_path.as_deref(),
@@ -551,7 +903,7 @@ impl SpoolOps {
 
     fn grab_with_tools(
         &self,
-        req: GrabRequest<'_>,
+        req: &GrabRequest<'_>,
         yt_dlp_res: Result<PathBuf, OpsError>,
         js_runtime: Option<(ToolKind, &Path)>,
         ffmpeg_path: Option<&Path>,
@@ -569,6 +921,9 @@ impl SpoolOps {
         };
         self.audit("grab", url.as_str());
 
+        let (cookie_source, cookie_policy, auth_domains) =
+            self.resolve_effective_cookies(req.cookie_override.as_ref());
+
         let created_at = now_ms();
         let job_id = JobId::new();
         let initial_job = JobRecord {
@@ -577,7 +932,7 @@ impl SpoolOps {
             preset: req.preset,
             quality: req.quality,
             output_format: req.output_format,
-            cookies: req.cookies,
+            cookies: cookie_source.browser(),
             state: JobState::Queued,
             source_agent: self.agent.clone(),
             media_id: None,
@@ -647,61 +1002,72 @@ impl SpoolOps {
 
         let (grab_res, scoped_thumb_path) = std::thread::scope(|scope| {
             let mut thumb_handle: Option<std::thread::ScopedJoinHandle<'_, Option<String>>> = None;
-            let res = spool_engine::grab_url_single_pass(
-                &yt_dlp,
-                job_id,
-                &url,
-                req.preset,
-                req.quality,
-                req.output_format,
-                target_dir,
-                clip_range,
-                js_runtime,
-                ffmpeg_path,
-                proxy.as_deref(),
-                req.cookies,
-                info_dir.as_ref().map(TempInfoDir::path),
-                GRAB_TIMEOUT,
-                None,
-                |_event| {},
-                |meta: InlineMediaMeta| {
-                    if thumb_handle.is_none()
-                        && let Some(thumb_url) = meta.thumbnail_url.clone()
-                    {
-                        let dest = thumbs_dir.join(format!("{job_id}.img"));
-                        spawned_thumb = true;
-                        thumb_handle = Some(scope.spawn(move || {
-                            spool_engine::fetch_thumbnail(&thumb_url, &dest)
-                                .ok()
-                                .map(|p| p.display().to_string())
-                        }));
-                    }
-                    if let Err(err) = self.store.update_job_metadata(
+            let res = run_with_cookie_retry(
+                &self.store,
+                url.as_str(),
+                &cookie_source,
+                cookie_policy,
+                &auth_domains,
+                |cookies| {
+                    spool_engine::grab_url_single_pass_with_cookie_source(
+                        &yt_dlp,
                         job_id,
-                        meta.title.as_deref(),
-                        meta.uploader.as_deref(),
-                        meta.duration_seconds,
+                        &url,
+                        req.preset,
+                        req.quality,
+                        req.output_format,
+                        target_dir,
+                        clip_range,
+                        js_runtime,
+                        ffmpeg_path,
+                        proxy.as_deref(),
+                        cookies,
+                        info_dir.as_ref().map(TempInfoDir::path),
+                        GRAB_TIMEOUT,
                         None,
-                        now_ms(),
-                    ) {
-                        eprintln!("spool: failed to update job metadata for {job_id}: {err}");
-                    }
-                    if !entered_downloading {
-                        if let Err(err) = self.store.transition_job(
-                            job_id,
-                            JobState::Downloading,
-                            None,
-                            None,
-                            None,
-                            now_ms(),
-                        ) {
-                            eprintln!(
-                                "spool: failed to transition job {job_id} to downloading: {err}"
-                            );
-                        } else {
-                            entered_downloading = true;
-                        }
-                    }
+                        |_event| {},
+                        |meta: InlineMediaMeta| {
+                            if thumb_handle.is_none()
+                                && let Some(thumb_url) = meta.thumbnail_url.clone()
+                            {
+                                let dest = thumbs_dir.join(format!("{job_id}.img"));
+                                spawned_thumb = true;
+                                thumb_handle = Some(scope.spawn(move || {
+                                    spool_engine::fetch_thumbnail(&thumb_url, &dest)
+                                        .ok()
+                                        .map(|p| p.display().to_string())
+                                }));
+                            }
+                            if let Err(err) = self.store.update_job_metadata(
+                                job_id,
+                                meta.title.as_deref(),
+                                meta.uploader.as_deref(),
+                                meta.duration_seconds,
+                                None,
+                                now_ms(),
+                            ) {
+                                eprintln!(
+                                    "spool: failed to update job metadata for {job_id}: {err}"
+                                );
+                            }
+                            if !entered_downloading {
+                                if let Err(err) = self.store.transition_job(
+                                    job_id,
+                                    JobState::Downloading,
+                                    None,
+                                    None,
+                                    None,
+                                    now_ms(),
+                                ) {
+                                    eprintln!(
+                                        "spool: failed to transition job {job_id} to downloading: {err}"
+                                    );
+                                } else {
+                                    entered_downloading = true;
+                                }
+                            }
+                        },
+                    )
                 },
             );
             let joined_thumb = thumb_handle.take().and_then(|h| h.join().ok().flatten());
@@ -828,7 +1194,7 @@ impl SpoolOps {
     /// external transcriber fallback), transcribes directly from audio, or fetches from a URL.
     pub(crate) fn transcript(
         &self,
-        req: TranscriptRequest<'_>,
+        req: &TranscriptRequest<'_>,
     ) -> Result<TranscriptOutcome, OpsError> {
         let trimmed = req.target.trim();
         let range_ms = match req.range {
@@ -883,14 +1249,25 @@ impl SpoolOps {
                 let yt_dlp = self.require_tool(ToolKind::YtDlp)?;
                 let js_runtime = self.resolve_js_runtime();
                 let temp_dir = tempfile::tempdir()?;
-                match spool_engine::fetch_subtitles_with_cookies(
-                    &yt_dlp,
-                    &url,
-                    req.language,
-                    temp_dir.path(),
-                    js_runtime,
-                    req.cookies,
-                    None,
+                let (cookie_source, cookie_policy, auth_domains) =
+                    self.resolve_effective_cookies(req.cookie_override.as_ref());
+                match run_with_cookie_retry(
+                    &self.store,
+                    url.as_str(),
+                    &cookie_source,
+                    cookie_policy,
+                    &auth_domains,
+                    |cookies| {
+                        spool_engine::fetch_subtitles_with_cookie_source(
+                            &yt_dlp,
+                            &url,
+                            req.language,
+                            temp_dir.path(),
+                            js_runtime,
+                            cookies,
+                            None,
+                        )
+                    },
                 ) {
                     Ok(fetched) => {
                         let (segments, plain_text) = clean_subtitles(&fetched.raw);
@@ -972,14 +1349,25 @@ impl SpoolOps {
             let yt_dlp = self.require_tool(ToolKind::YtDlp)?;
             let js_runtime = self.resolve_js_runtime();
             let temp_dir = tempfile::tempdir()?;
-            let fetched = spool_engine::fetch_subtitles_with_cookies(
-                &yt_dlp,
-                &url,
-                req.language,
-                temp_dir.path(),
-                js_runtime,
-                req.cookies,
-                None,
+            let (cookie_source, cookie_policy, auth_domains) =
+                self.resolve_effective_cookies(req.cookie_override.as_ref());
+            let fetched = run_with_cookie_retry(
+                &self.store,
+                url.as_str(),
+                &cookie_source,
+                cookie_policy,
+                &auth_domains,
+                |cookies| {
+                    spool_engine::fetch_subtitles_with_cookie_source(
+                        &yt_dlp,
+                        &url,
+                        req.language,
+                        temp_dir.path(),
+                        js_runtime,
+                        cookies,
+                        None,
+                    )
+                },
             )?;
             let (segments, _plain) = clean_subtitles(&fetched.raw);
             (None, fetched.language, segments)
@@ -1768,6 +2156,7 @@ impl SpoolOps {
         }
 
         let yt_dlp = self.require_tool(ToolKind::YtDlp)?;
+        let cookie_cfg = self.load_cookie_config();
         let worker_count = subs.len().min(MAX_POLL_WORKERS);
         let next_idx = AtomicUsize::new(0);
         let batches = std::thread::scope(|scope| {
@@ -1775,10 +2164,11 @@ impl SpoolOps {
                 .map(|_| {
                     let yt_dlp = &yt_dlp;
                     let proxy = proxy.as_deref();
+                    let cookie_cfg = &cookie_cfg;
                     let subs = &subs;
                     let next_idx = &next_idx;
                     scope.spawn(
-                        move || -> Vec<(usize, Result<Vec<PlaylistEntry>, String>)> {
+                        move || -> Vec<(usize, Result<Vec<PlaylistEntry>, String>, bool)> {
                             let mut local = Vec::new();
                             loop {
                                 let idx = next_idx.fetch_add(1, Ordering::Relaxed);
@@ -1786,15 +2176,45 @@ impl SpoolOps {
                                     break;
                                 }
                                 let sub = &subs[idx];
-                                let res = validate_media_url(&sub.url)
-                                    .map_err(|err| err.to_string())
-                                    .and_then(|sub_url| {
-                                        spool_engine::list_playlist_entries(
-                                            yt_dlp, &sub_url, limit, proxy, None,
-                                        )
-                                        .map_err(|err| err.to_string())
-                                    });
-                                local.push((idx, res));
+                                let (res, used_fallback) = match validate_media_url(&sub.url) {
+                                    Err(err) => (Err(err.to_string()), false),
+                                    Ok(sub_url) => {
+                                        let try_first = should_try_cookies_first(
+                                            &cookie_cfg.source,
+                                            cookie_cfg.policy,
+                                            sub_url.as_str(),
+                                            &cookie_cfg.auth_domains,
+                                        );
+                                        let initial = if try_first {
+                                            &cookie_cfg.source
+                                        } else {
+                                            &CookieSource::None
+                                        };
+                                        match spool_engine::list_playlist_entries_with_cookie_source(
+                                            yt_dlp, &sub_url, limit, proxy, initial, None,
+                                        ) {
+                                            Ok(entries) => (Ok(entries), false),
+                                            Err(EngineError::AuthRequired { .. })
+                                                if !try_first
+                                                    && cookie_cfg.source.is_configured() =>
+                                            {
+                                                match spool_engine::list_playlist_entries_with_cookie_source(
+                                                    yt_dlp,
+                                                    &sub_url,
+                                                    limit,
+                                                    proxy,
+                                                    &cookie_cfg.source,
+                                                    None,
+                                                ) {
+                                                    Ok(entries) => (Ok(entries), true),
+                                                    Err(err) => (Err(err.to_string()), false),
+                                                }
+                                            }
+                                            Err(err) => (Err(err.to_string()), false),
+                                        }
+                                    }
+                                };
+                                local.push((idx, res, used_fallback));
                             }
                             local
                         },
@@ -1811,11 +2231,11 @@ impl SpoolOps {
             all
         });
 
-        let mut fetched: Vec<Option<Result<Vec<PlaylistEntry>, String>>> = vec![None; subs.len()];
+        let mut fetched: Vec<Option<SubPollFetchOutcome>> = vec![None; subs.len()];
         for local in batches {
-            for (idx, res) in local {
+            for (idx, res, used_fallback) in local {
                 if let Some(slot) = fetched.get_mut(idx) {
-                    *slot = Some(res);
+                    *slot = Some((res, used_fallback));
                 }
             }
         }
@@ -1823,11 +2243,16 @@ impl SpoolOps {
         let mut pending: Vec<PendingSubPoll> = Vec::with_capacity(subs.len());
         for (sub, fetch_slot) in subs.into_iter().zip(fetched) {
             let poll_res = (|| -> Result<(Vec<PlaylistEntry>, usize), OpsError> {
-                let entries = fetch_slot
-                    .unwrap_or_else(|| {
-                        Err("subscription poll worker did not return a result".to_owned())
-                    })
-                    .map_err(OpsError::InvalidArgument)?;
+                let (entries_res, used_fallback) = fetch_slot.unwrap_or_else(|| {
+                    (
+                        Err("subscription poll worker did not return a result".to_owned()),
+                        false,
+                    )
+                });
+                let entries = entries_res.map_err(OpsError::InvalidArgument)?;
+                if used_fallback {
+                    self.remember_auth_domain(&sub.url);
+                }
 
                 let mut new_entries = Vec::new();
                 let mut skipped_existing = 0usize;
@@ -1984,11 +2409,13 @@ impl SpoolOps {
 
         let report = self.doctor.probe_all();
         self.store.record_tool_statuses(&report.tools)?;
+        let cookies = self.cookies_status();
 
         let update_failed = matches!(&update_outcome, Some(u) if !u.ok);
         Ok(DoctorOutcome {
             ok: report.all_available() && !update_failed,
             tools: report.tools,
+            cookies,
             update: update_outcome,
         })
     }
@@ -2024,6 +2451,8 @@ impl SpoolOps {
         Ok((None, path, None))
     }
 }
+
+type SubPollFetchOutcome = (Result<Vec<PlaylistEntry>, String>, bool);
 
 enum PendingSubPoll {
     Ready {
@@ -2458,7 +2887,7 @@ mod tests {
         assert_eq!(default_req.clip, None);
         assert_eq!(default_req.output_dir, None);
         assert_eq!(default_req.route, None);
-        assert_eq!(default_req.cookies, BrowserCookies::None);
+        assert_eq!(default_req.cookie_override, None);
 
         let fast_req = GrabRequest {
             url: "https://example.com/video",
@@ -2473,7 +2902,206 @@ mod tests {
         assert_eq!(fast_req.clip, None);
         assert_eq!(fast_req.output_dir, None);
         assert_eq!(fast_req.route, None);
-        assert_eq!(fast_req.cookies, BrowserCookies::None);
+        assert_eq!(fast_req.cookie_override, None);
+    }
+
+    #[test]
+    fn cookie_config_set_import_clear_and_policy_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let ops = make_file_ops(dir.path());
+
+        let initial = ops.load_cookie_config();
+        assert_eq!(initial.source, CookieSource::None);
+        assert_eq!(initial.policy, CookiePolicy::Auto);
+        assert!(initial.auth_domains.is_empty());
+
+        let browser_src =
+            CookieSource::from_browser(BrowserCookies::Brave, Some("Profile 1".to_owned()));
+        let report = ops
+            .cookies_set(&browser_src, Some(CookiePolicy::Always))
+            .unwrap();
+        assert_eq!(report.source, browser_src);
+        assert_eq!(report.policy, CookiePolicy::Always);
+        let reloaded = ops.load_cookie_config();
+        assert_eq!(reloaded.source, browser_src);
+        assert_eq!(reloaded.policy, CookiePolicy::Always);
+
+        // Explicit overrides bypass saved config.
+        let (eff_none, eff_none_pol, _) = ops.resolve_effective_cookies(Some(&CookieSource::None));
+        assert_eq!(eff_none, CookieSource::None);
+        assert_eq!(eff_none_pol, CookiePolicy::Auto);
+
+        let explicit_ff = CookieSource::from_browser(BrowserCookies::Firefox, None);
+        let (eff_ff, eff_ff_pol, eff_ff_domains) =
+            ops.resolve_effective_cookies(Some(&explicit_ff));
+        assert_eq!(eff_ff, explicit_ff);
+        assert_eq!(eff_ff_pol, CookiePolicy::Always);
+        assert!(eff_ff_domains.is_empty());
+
+        // Import valid Netscape cookies.txt into managed 0600 file.
+        let sample_src = dir.path().join("export-cookies.txt");
+        let future_expiry = 4_102_444_800_i64;
+        spool_store::durable::write_atomic(
+            &sample_src,
+            format!(
+                "# Netscape HTTP Cookie File\n.reddit.com\tTRUE\t/\tTRUE\t{future_expiry}\treddit_session\tabc123\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let imported = ops
+            .cookies_import(&sample_src, Some(CookiePolicy::Auto))
+            .unwrap();
+        let managed = managed_cookie_file_path(&ops.paths.data_dir);
+        assert_eq!(
+            imported.source,
+            CookieSource::File {
+                path: managed.display().to_string()
+            }
+        );
+        assert_eq!(imported.policy, CookiePolicy::Auto);
+        assert!(matches!(
+            imported.status,
+            spool_protocol::CookieAccessState::FileReady {
+                cookie_count: 1,
+                ..
+            }
+        ));
+        assert!(managed.is_file());
+
+        // Clear resets settings and deletes managed cookies.txt.
+        let cleared = ops.cookies_clear().unwrap();
+        assert_eq!(cleared.source, CookieSource::None);
+        assert_eq!(cleared.status, spool_protocol::CookieAccessState::Disabled);
+        assert!(!managed.exists());
+    }
+
+    #[test]
+    fn should_try_cookies_first_and_remember_auth_domain() {
+        let dir = tempfile::tempdir().unwrap();
+        let ops = make_file_ops(dir.path());
+        let src = CookieSource::from_browser(BrowserCookies::Firefox, None);
+
+        assert!(!should_try_cookies_first(
+            &CookieSource::None,
+            CookiePolicy::Always,
+            "https://www.reddit.com/r/rust/",
+            &["reddit.com".to_owned()],
+        ));
+        assert!(should_try_cookies_first(
+            &src,
+            CookiePolicy::Always,
+            "https://example.com/video",
+            &[],
+        ));
+        assert!(!should_try_cookies_first(
+            &src,
+            CookiePolicy::Auto,
+            "https://www.reddit.com/r/rust/",
+            &[],
+        ));
+        assert!(should_try_cookies_first(
+            &src,
+            CookiePolicy::Auto,
+            "https://www.reddit.com/r/rust/",
+            &["reddit.com".to_owned()],
+        ));
+        assert!(should_try_cookies_first(
+            &src,
+            CookiePolicy::Auto,
+            "https://old.reddit.com/r/rust/",
+            &["reddit.com".to_owned()],
+        ));
+
+        ops.remember_auth_domain("https://www.reddit.com/r/rust/comments/abc");
+        ops.remember_auth_domain("https://old.reddit.com/r/programming");
+        let cfg = ops.load_cookie_config();
+        assert_eq!(cfg.auth_domains, vec!["reddit.com".to_owned()]);
+
+        // Atomic merge across independent SQLite connections preserves all domains.
+        let store_a = SpoolStore::open(&ops.paths.db_path).unwrap();
+        let store_b = SpoolStore::open(&ops.paths.db_path).unwrap();
+        remember_auth_domain(&store_a, "https://www.youtube.com/watch?v=1");
+        remember_auth_domain(&store_b, "https://vimeo.com/12345");
+        let merged = ops.load_cookie_config();
+        assert_eq!(
+            merged.auth_domains,
+            vec![
+                "reddit.com".to_owned(),
+                "vimeo.com".to_owned(),
+                "youtube.com".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn cookies_set_persists_absolute_path_for_relative_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let ops = make_file_ops(dir.path());
+
+        let abs_file = dir.path().join("relative-cookies.txt");
+        let future_expiry = 4_102_444_800_i64;
+        spool_store::durable::write_atomic(
+            &abs_file,
+            format!(
+                "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tTRUE\t{future_expiry}\tsid\tabc123\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+
+        // Build a relative path from cwd to abs_file without mutating process-global cwd.
+        let cwd = env::current_dir().unwrap();
+        let mut rel = PathBuf::new();
+        for component in cwd.components() {
+            if matches!(component, std::path::Component::Normal(_)) {
+                rel.push("..");
+            }
+        }
+        for component in abs_file.components() {
+            if matches!(component, std::path::Component::Normal(_)) {
+                rel.push(component);
+            }
+        }
+        assert!(!rel.is_absolute());
+
+        let report = ops
+            .cookies_set(
+                &CookieSource::File {
+                    path: rel.display().to_string(),
+                },
+                Some(CookiePolicy::Auto),
+            )
+            .unwrap();
+        let expected = fs::canonicalize(&abs_file).unwrap();
+        let expected_str = expected.display().to_string();
+
+        assert_eq!(
+            report.source,
+            CookieSource::File {
+                path: expected_str.clone()
+            }
+        );
+        let stored = ops.store.get_setting(SETTING_UI_COOKIE_FILE).unwrap();
+        assert_eq!(stored.as_deref(), Some(expected_str.as_str()));
+        assert!(Path::new(&expected_str).is_absolute());
+        assert_eq!(
+            ops.load_cookie_config().source,
+            CookieSource::File { path: expected_str }
+        );
+    }
+
+    #[test]
+    fn doctor_outcome_includes_cookies_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let ops = make_file_ops(dir.path());
+        let outcome = ops.doctor(false).unwrap();
+        assert_eq!(outcome.cookies.source, CookieSource::None);
+        assert_eq!(outcome.cookies.policy, CookiePolicy::Auto);
+        assert_eq!(
+            outcome.cookies.status,
+            spool_protocol::CookieAccessState::Disabled
+        );
     }
 
     #[test]

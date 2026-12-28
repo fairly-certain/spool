@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use spool_engine::AudioExtractFormat;
 use spool_protocol::{
-    BrowserCookies, HookId, JobId, JobState, MediaId, OutputFormat, Preset, SubscribeRequest,
+    CookieSource, HookId, JobId, JobState, MediaId, OutputFormat, Preset, SubscribeRequest,
     SubscriptionId, VideoQuality,
 };
 use spool_store::{EventFilter, SpoolStore};
@@ -397,21 +397,85 @@ fn handle_tools_call(ops: &SpoolOps, id: &Value, params: &Value) -> RequestDispa
     })
 }
 
-fn parse_cookies_arg(args: &Value) -> Result<BrowserCookies, String> {
-    opt_str(args, "cookies_from_browser")?.map_or(Ok(BrowserCookies::None), |raw| {
-        BrowserCookies::parse(raw).ok_or_else(|| {
-            format!(
-                "invalid cookies_from_browser '{raw}' (expected none, brave, chrome, firefox, safari, or edge)"
-            )
-        })
-    })
+fn parse_cookie_override(args: &Value) -> Result<Option<CookieSource>, String> {
+    let browser_raw = opt_str(args, "cookies_from_browser")?;
+    let profile_raw = opt_str(args, "cookie_profile")?;
+    let file_raw = opt_str(args, "cookies_file")?;
+
+    if browser_raw.is_none() && profile_raw.is_none() && file_raw.is_none() {
+        return Ok(None);
+    }
+
+    if let Some(file_path) = file_raw {
+        if browser_raw.is_some() || profile_raw.is_some() {
+            return Err(
+                "cookies_file cannot be combined with cookies_from_browser or cookie_profile"
+                    .to_owned(),
+            );
+        }
+        return Ok(Some(CookieSource::File {
+            path: file_path.to_owned(),
+        }));
+    }
+
+    let Some(raw) = browser_raw else {
+        return Err("cookie_profile requires cookies_from_browser".to_owned());
+    };
+
+    let parsed = CookieSource::parse_spec(raw).ok_or_else(|| {
+        format!(
+            "invalid cookies_from_browser '{raw}' (expected none, brave, chrome, firefox, safari, edge, <browser>:<profile>, or file:<path>)"
+        )
+    })?;
+
+    match parsed {
+        CookieSource::None => {
+            if profile_raw.is_some() {
+                return Err(
+                    "cookie_profile cannot be used when cookies_from_browser is 'none'".to_owned(),
+                );
+            }
+            Ok(Some(CookieSource::None))
+        }
+        CookieSource::File { path } => {
+            if profile_raw.is_some() {
+                return Err(
+                    "cookie_profile cannot be used with a file:<path> cookie source".to_owned(),
+                );
+            }
+            Ok(Some(CookieSource::File { path }))
+        }
+        CookieSource::Browser {
+            browser,
+            profile: spec_profile,
+        } => {
+            if spec_profile.is_some() && profile_raw.is_some() {
+                return Err(
+                    "specify profile either in cookies_from_browser (<browser>:<profile>) or cookie_profile, not both"
+                        .to_owned(),
+                );
+            }
+            let chosen = spec_profile.or_else(|| profile_raw.map(str::to_owned));
+            let validated = match chosen {
+                Some(ref raw_prof) => Some(
+                    spool_core::validate_cookie_profile(raw_prof)
+                        .map_err(|e| e.to_string())?
+                        .to_owned(),
+                ),
+                None => None,
+            };
+            Ok(Some(CookieSource::from_browser(browser, validated)))
+        }
+    }
 }
 
 fn call_probe(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
     let url = req_str(args, "url")?;
     let route = opt_str(args, "route")?;
-    let cookies = parse_cookies_arg(args)?;
-    let probe = ops.probe(url, route, cookies).map_err(|e| e.to_string())?;
+    let cookie_override = parse_cookie_override(args)?;
+    let probe = ops
+        .probe(url, route, cookie_override.as_ref())
+        .map_err(|e| e.to_string())?;
     Ok(serde_json::to_value(probe).map_err(|e| e.to_string())?)
 }
 
@@ -444,9 +508,9 @@ fn call_grab(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
     };
     let output_dir = opt_str(args, "output_dir")?.map(Path::new);
     let route = opt_str(args, "route")?;
-    let cookies = parse_cookies_arg(args)?;
+    let cookie_override = parse_cookie_override(args)?;
     let outcome = ops
-        .grab(GrabRequest {
+        .grab(&GrabRequest {
             url,
             preset,
             quality,
@@ -454,7 +518,7 @@ fn call_grab(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
             clip,
             output_dir,
             route,
-            cookies,
+            cookie_override,
             include_full_probe: true,
         })
         .map_err(|e| e.to_string())?;
@@ -480,18 +544,18 @@ fn call_transcript(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
                 .into());
         }
     };
-    let cookies = parse_cookies_arg(args)?;
+    let cookie_override = parse_cookie_override(args)?;
     let refresh = opt_bool(args, "refresh")?.unwrap_or(false);
     let from_audio = opt_bool(args, "from_audio")?.unwrap_or(false);
     let transcriber = opt_str(args, "transcriber")?;
     let outcome = ops
-        .transcript(TranscriptRequest {
+        .transcript(&TranscriptRequest {
             target,
             language,
             format,
             max_chars,
             range,
-            cookies,
+            cookie_override,
             refresh,
             from_audio,
             transcriber,
@@ -995,8 +1059,15 @@ fn tool_definitions() -> &'static Value {
                     "route": { "type": "string", "description": "Optional proxy URL or named route (via SPOOL_ROUTE_<NAME>)." },
                     "cookies_from_browser": {
                         "type": "string",
-                        "enum": ["none", "brave", "chrome", "firefox", "safari", "edge"],
-                        "description": "Optional browser to read cookies from for authenticated media."
+                        "description": "Optional browser cookie override: none, brave, chrome, firefox, safari, edge, <browser>:<profile>, or file:<path>. Omit to inherit saved settings."
+                    },
+                    "cookie_profile": {
+                        "type": "string",
+                        "description": "Optional browser profile ID or directory name used with cookies_from_browser."
+                    },
+                    "cookies_file": {
+                        "type": "string",
+                        "description": "Optional path to a Netscape cookies.txt file. Omit to inherit saved settings."
                     }
                 },
                 "required": ["url"],
@@ -1031,8 +1102,15 @@ fn tool_definitions() -> &'static Value {
                     "route": { "type": "string", "description": "Optional proxy URL or named route (via SPOOL_ROUTE_<NAME>)." },
                     "cookies_from_browser": {
                         "type": "string",
-                        "enum": ["none", "brave", "chrome", "firefox", "safari", "edge"],
-                        "description": "Optional browser to read cookies from for authenticated media."
+                        "description": "Optional browser cookie override: none, brave, chrome, firefox, safari, edge, <browser>:<profile>, or file:<path>. Omit to inherit saved settings."
+                    },
+                    "cookie_profile": {
+                        "type": "string",
+                        "description": "Optional browser profile ID or directory name used with cookies_from_browser."
+                    },
+                    "cookies_file": {
+                        "type": "string",
+                        "description": "Optional path to a Netscape cookies.txt file. Omit to inherit saved settings."
                     }
                 },
                 "required": ["url"],
@@ -1057,8 +1135,15 @@ fn tool_definitions() -> &'static Value {
                     "range_to": { "type": "string", "description": "Optional range end timestamp." },
                     "cookies_from_browser": {
                         "type": "string",
-                        "enum": ["none", "brave", "chrome", "firefox", "safari", "edge"],
-                        "description": "Optional browser to read cookies from for authenticated media."
+                        "description": "Optional browser cookie override: none, brave, chrome, firefox, safari, edge, <browser>:<profile>, or file:<path>. Omit to inherit saved settings."
+                    },
+                    "cookie_profile": {
+                        "type": "string",
+                        "description": "Optional browser profile ID or directory name used with cookies_from_browser."
+                    },
+                    "cookies_file": {
+                        "type": "string",
+                        "description": "Optional path to a Netscape cookies.txt file. Omit to inherit saved settings."
                     },
                     "refresh": {
                         "type": "boolean",
@@ -1321,8 +1406,8 @@ mod tests {
 
     use spool_engine::ToolDoctor;
     use spool_protocol::{
-        JobId, JobRecord, JobState, MediaId, MediaRecord, Preset, ToolKind, TranscriptRecord,
-        TranscriptSegment,
+        BrowserCookies, JobId, JobRecord, JobState, MediaId, MediaRecord, Preset, ToolKind,
+        TranscriptRecord, TranscriptSegment,
     };
     use spool_store::SpoolStore;
 
@@ -1732,9 +1817,58 @@ mod tests {
         .unwrap();
         assert_eq!(body["ok"], false);
         assert_eq!(body["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(body["cookies"]["source"]["kind"], "none");
 
         let stored = ops.store.list_tool_statuses().unwrap();
         assert_eq!(stored.len(), 2);
+    }
+
+    #[test]
+    fn mcp_parse_cookie_override_cases() {
+        assert_eq!(parse_cookie_override(&json!({})).unwrap(), None);
+        assert_eq!(
+            parse_cookie_override(&json!({ "cookies_from_browser": "none" })).unwrap(),
+            Some(CookieSource::None)
+        );
+        assert_eq!(
+            parse_cookie_override(&json!({ "cookies_from_browser": "brave:Profile 1" })).unwrap(),
+            Some(CookieSource::Browser {
+                browser: BrowserCookies::Brave,
+                profile: Some("Profile 1".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse_cookie_override(&json!({
+                "cookies_from_browser": "chrome",
+                "cookie_profile": "Default"
+            }))
+            .unwrap(),
+            Some(CookieSource::Browser {
+                browser: BrowserCookies::Chrome,
+                profile: Some("Default".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse_cookie_override(&json!({ "cookies_file": "/tmp/cookies.txt" })).unwrap(),
+            Some(CookieSource::File {
+                path: "/tmp/cookies.txt".to_owned()
+            })
+        );
+        assert!(parse_cookie_override(&json!({ "cookie_profile": "Default" })).is_err());
+        assert!(
+            parse_cookie_override(&json!({
+                "cookies_from_browser": "brave:Default",
+                "cookie_profile": "Other"
+            }))
+            .is_err()
+        );
+        assert!(
+            parse_cookie_override(&json!({
+                "cookies_from_browser": "brave",
+                "cookies_file": "/tmp/cookies.txt"
+            }))
+            .is_err()
+        );
     }
 
     #[test]
