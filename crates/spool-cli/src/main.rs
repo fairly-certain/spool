@@ -25,9 +25,15 @@ mod ops;
     reason = "workspace enables unreachable_pub on private binary modules"
 )]
 mod paths;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "workspace enables unreachable_pub on private binary modules"
+)]
+mod serve;
 
 use std::fs;
 use std::io::{self, Read, Write};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -321,6 +327,21 @@ enum Command {
     Mcp {
         #[command(subcommand)]
         command: McpCommand,
+    },
+    /// Run the HTTP/1.1 JSON API server for thin clients.
+    Serve {
+        /// Socket address to bind (non-loopback requires --allow-remote and a bearer token).
+        #[arg(long, default_value = serve::DEFAULT_BIND_ADDR)]
+        bind: SocketAddr,
+        /// Bearer token required on all /v1/* routes (falls back to `SPOOL_SERVE_TOKEN`).
+        #[arg(long)]
+        token: Option<String>,
+        /// Allow binding a non-loopback address when paired with a bearer token.
+        #[arg(long)]
+        allow_remote: bool,
+        /// Number of background grab worker threads (clamped to 1..=8).
+        #[arg(long, default_value_t = serve::DEFAULT_MAX_WORKERS)]
+        max_workers: usize,
     },
 }
 
@@ -1674,6 +1695,25 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
             let stdin = io::stdin();
             let stdout = io::stdout();
             mcp::serve_stdio(ops, stdin.lock(), stdout)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Serve {
+            bind,
+            token,
+            allow_remote,
+            max_workers,
+        } => {
+            let resolved_token = serve::resolve_token(token.as_deref());
+            serve::serve_blocking(
+                &ops.paths,
+                ops.agent.clone(),
+                &serve::ServeConfig {
+                    bind: *bind,
+                    token: resolved_token,
+                    allow_remote: *allow_remote,
+                    max_workers: *max_workers,
+                },
+            )?;
             Ok(ExitCode::SUCCESS)
         }
     }
