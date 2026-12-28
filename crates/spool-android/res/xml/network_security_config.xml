@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Allow cleartext HTTP so the thin client can reach on-device sandboxes
+         (Android Linux Terminal / Termux / ADB reverse on 127.0.0.1), the
+         emulator host (10.0.2.2), and private LAN / Tailscale HTTP hosts. -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

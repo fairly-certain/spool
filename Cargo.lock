@@ -757,6 +757,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-http"
+version = "0.1.0"
+source = "git+https://github.com/fairly-certain/rune.git?rev=d9c629c66866426ab648b6879f629832bda90752#d9c629c66866426ab648b6879f629832bda90752"
+
+[[package]]
 name = "rune-hunspell"
 version = "0.1.0"
 source = "git+https://github.com/fairly-certain/rune.git?rev=d9c629c66866426ab648b6879f629832bda90752#d9c629c66866426ab648b6879f629832bda90752"
@@ -1395,6 +1400,21 @@ name = "smallvec"
 version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
+
+[[package]]
+name = "spool-android"
+version = "0.1.0"
+dependencies = [
+ "rune",
+ "rune-http",
+ "rune-kit",
+ "rune-theme-opencode",
+ "serde",
+ "serde_json",
+ "spool-core",
+ "spool-protocol",
+ "url",
+]
 
 [[package]]
 name = "spool-cli"

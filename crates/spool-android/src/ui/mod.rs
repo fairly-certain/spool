@@ -1,0 +1,320 @@
+//! Mobile shell layout, bottom navigation, safe-area/keyboard insets, and shared view helpers.
+
+mod icons;
+mod library;
+mod queue;
+mod sandbox;
+
+use std::fmt::Write as _;
+
+use rune::{Cx, El, Icon, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
+use rune_kit::{Divider, StateColors};
+
+use crate::state::{AppState, ConnectionState, Tab};
+use crate::theme::{METRICS, Paint};
+
+/// Top-level mobile view respecting Android safe areas and soft-keyboard insets.
+pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
+    let p = Paint::new(cx.system_dark());
+    let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
+    let bottom_inset = safe_bottom.max(cx.keyboard_inset());
+
+    let content = match state.tab {
+        Tab::Queue => queue::view(state, p),
+        Tab::Library => library::view(state, p),
+        Tab::Sandbox => sandbox::view(state, p),
+    };
+
+    let mut shell = col()
+        .key("android-root")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .pt(safe_top)
+        .pr(safe_right)
+        .pb(bottom_inset)
+        .pl(safe_left)
+        .fill(p.bg_base());
+
+    if let Some(err) = &state.error {
+        shell = shell.child(banner(err, true, p));
+    } else if let Some(notice) = &state.notice {
+        shell = shell.child(banner(notice, false, p));
+    }
+
+    shell = shell
+        .child(
+            col()
+                .grow(1.0)
+                .w_full()
+                .min_w(0.0)
+                .min_h(0.0)
+                .child(content),
+        )
+        .child(Divider::horizontal().build(p.k))
+        .child(bottom_nav(state.tab, p));
+
+    rune_kit::root(shell, Vec::new()).on_key_preview(handle_back_key)
+}
+
+fn handle_back_key(state: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if ev.key == Key::Escape {
+        return state.handle_back();
+    }
+    false
+}
+
+fn bottom_nav(active: Tab, p: Paint) -> El {
+    row()
+        .key("bottom-nav")
+        .w_full()
+        .h(METRICS.nav_h)
+        .py(METRICS.nav_pad_y)
+        .px(METRICS.pad_sm)
+        .items_center()
+        .fill(p.bg_nav())
+        .child(nav_item(
+            "tab-queue",
+            "Queue",
+            &icons::QUEUE,
+            active == Tab::Queue,
+            Tab::Queue,
+            p,
+        ))
+        .child(nav_item(
+            "tab-library",
+            "Library",
+            &icons::LIBRARY,
+            active == Tab::Library,
+            Tab::Library,
+            p,
+        ))
+        .child(nav_item(
+            "tab-sandbox",
+            "Sandbox",
+            &icons::SANDBOX,
+            active == Tab::Sandbox,
+            Tab::Sandbox,
+            p,
+        ))
+}
+
+fn nav_item(
+    key: &str,
+    label: &str,
+    glyph: &'static Icon,
+    active: bool,
+    target: Tab,
+    p: Paint,
+) -> El {
+    let fg = if active { p.accent() } else { p.muted() };
+    col()
+        .key(key)
+        .role("tab")
+        .label(label)
+        .a11y_selected(active)
+        .focusable(true)
+        .grow(1.0)
+        .h_full()
+        .items_center()
+        .justify_center()
+        .gap(METRICS.gap_xs)
+        .radius(METRICS.radius_sm)
+        .on_press(move |s: &mut AppState| s.set_tab(target))
+        .child(icon(glyph, METRICS.icon_md).color(fg))
+        .child(text(label).font(p.chip_text()).color(fg))
+}
+
+pub(crate) fn banner(message: &str, is_error: bool, p: Paint) -> El {
+    let colors = if is_error {
+        p.danger_colors()
+    } else {
+        p.info_colors()
+    };
+    row()
+        .key(if is_error {
+            "error-banner"
+        } else {
+            "notice-banner"
+        })
+        .w_full()
+        .items_center()
+        .gap(METRICS.gap_sm)
+        .px(METRICS.pad_outer)
+        .py(METRICS.pad_sm)
+        .fill(colors.bg)
+        .child(
+            text(message)
+                .font(p.caption())
+                .color(colors.fg)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            row()
+                .key("banner-dismiss")
+                .label("Dismiss")
+                .focusable(true)
+                .padding(METRICS.pad_xs)
+                .radius(METRICS.radius_sm)
+                .on_press(move |s: &mut AppState| {
+                    if is_error {
+                        s.error = None;
+                    } else {
+                        s.notice = None;
+                    }
+                })
+                .child(icon(&icons::CLOSE, METRICS.icon_sm).color(colors.fg)),
+        )
+}
+
+pub(crate) fn scroll_pane(area_key: &str, scroll_key: &str, content: El, p: Paint) -> El {
+    let viewport = col()
+        .grow(1.0)
+        .w_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .pb(METRICS.scroll_bottom_pad)
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(METRICS.gap_md)
+        .child(content);
+    rune_kit::scroll_bar(p.k, area_key, scroll_key, viewport)
+        .grow(1.0)
+        .w_full()
+        .min_w(0.0)
+        .min_h(0.0)
+}
+
+pub(crate) fn status_pill(label: &str, colors: StateColors, p: Paint) -> El {
+    row()
+        .h_fit()
+        .px(METRICS.pad_pill_x)
+        .py(METRICS.pad_pill_y)
+        .items_center()
+        .radius(METRICS.radius_sm)
+        .fill(colors.bg)
+        .border(METRICS.border_w, colors.border)
+        .child(text(label).font(p.chip_text()).color(colors.fg))
+}
+
+pub(crate) fn neutral_pill(label: &str, p: Paint) -> El {
+    row()
+        .h_fit()
+        .px(METRICS.pad_pill_x)
+        .py(METRICS.pad_pill_y)
+        .items_center()
+        .radius(METRICS.radius_sm)
+        .fill(p.bg_elevated())
+        .border(METRICS.border_w, p.border())
+        .child(text(label).font(p.chip_text()).color(p.muted()))
+}
+
+pub(crate) fn chip_button(
+    key: &str,
+    label: &str,
+    selected: bool,
+    on_press: impl Fn(&mut AppState) + 'static,
+    p: Paint,
+) -> El {
+    let (bg, border, fg) = if selected {
+        (p.accent(), p.accent(), p.accent_fg())
+    } else {
+        (p.bg_card(), p.border(), p.text())
+    };
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .a11y_selected(selected)
+        .focusable(true)
+        .h(METRICS.chip_h)
+        .px(METRICS.pad_card)
+        .items_center()
+        .justify_center()
+        .radius(METRICS.radius_pill)
+        .fill(bg)
+        .border(METRICS.border_w, border)
+        .on_press(on_press)
+        .child(text(label).font(p.chip_text()).color(fg))
+}
+
+pub(crate) fn connection_pill(conn: &ConnectionState, p: Paint) -> El {
+    let (label, colors) = match conn {
+        ConnectionState::Connected {
+            tools_ready: true, ..
+        } => ("Connected", p.success_colors()),
+        ConnectionState::Connected {
+            tools_ready: false, ..
+        } => ("Tools missing", p.warning_colors()),
+        ConnectionState::Connecting => ("Connecting", p.info_colors()),
+        ConnectionState::Offline { .. } => ("Offline", p.danger_colors()),
+    };
+    row()
+        .key("header-connection-pill")
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .h_fit()
+        .px(METRICS.pad_pill_x)
+        .py(METRICS.pad_pill_y)
+        .gap(METRICS.gap_xs)
+        .items_center()
+        .radius(METRICS.radius_pill)
+        .fill(colors.bg)
+        .border(METRICS.border_w, colors.border)
+        .on_press(|s: &mut AppState| s.set_tab(Tab::Sandbox))
+        .child(
+            el().size(METRICS.dot_size, METRICS.dot_size)
+                .radius(METRICS.radius_pill)
+                .fill(colors.icon),
+        )
+        .child(text(label).font(p.chip_text()).color(colors.fg))
+}
+
+pub(crate) fn format_duration(seconds: u64) -> String {
+    let mut buf = String::with_capacity(8);
+    let hrs = seconds / 3_600;
+    let mins = (seconds % 3_600) / 60;
+    let secs = seconds % 60;
+    let res = if hrs > 0 {
+        write!(buf, "{hrs}:{mins:02}:{secs:02}")
+    } else {
+        write!(buf, "{mins:02}:{secs:02}")
+    };
+    debug_assert!(res.is_ok(), "writing to String is infallible");
+    buf
+}
+
+pub(crate) fn format_timestamp_ms(ms: u64) -> String {
+    format_duration(ms / 1_000)
+}
+
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    const GIB: f64 = 1_073_741_824.0;
+    const MIB: f64 = 1_048_576.0;
+    let size = bytes as f64;
+    if size >= GIB {
+        format!("{:.2} GB", size / GIB)
+    } else if size >= MIB {
+        format!("{:.1} MB", size / MIB)
+    } else if bytes >= 1_024 {
+        format!("{} KB", bytes / 1_024)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub(crate) fn format_speed(bytes_per_sec: u64) -> String {
+    const MIB: f64 = 1_048_576.0;
+    const KIB: f64 = 1_024.0;
+    let rate = bytes_per_sec as f64;
+    if rate >= MIB {
+        format!("{:.1} MB/s", rate / MIB)
+    } else if rate >= KIB {
+        format!("{:.0} KB/s", rate / KIB)
+    } else {
+        format!("{bytes_per_sec} B/s")
+    }
+}

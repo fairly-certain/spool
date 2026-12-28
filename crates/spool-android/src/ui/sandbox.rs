@@ -1,0 +1,310 @@
+//! Sandbox tab: endpoint URL, presets, bearer token, connection status, and tool health.
+
+use rune::{El, Tx, col, el, row, text};
+use rune_kit::{Button, ButtonVariant, Divider, TextInput};
+use spool_protocol::ToolStatus;
+
+use crate::state::{AppState, ConnectionState};
+use crate::theme::{METRICS, Paint};
+use crate::ui::{scroll_pane, status_pill};
+
+pub(crate) fn view(state: &AppState, p: Paint) -> El {
+    let header = row()
+        .w_full()
+        .items_center()
+        .px(METRICS.pad_outer)
+        .pt(METRICS.pad_outer)
+        .pb(METRICS.gap_sm)
+        .child(
+            text("Sandbox")
+                .font(p.screen_title())
+                .color(p.text())
+                .grow(1.0),
+        );
+
+    let mut content = col()
+        .w_full()
+        .px(METRICS.pad_outer)
+        .gap(METRICS.gap_md)
+        .child(status_banner(&state.connection, p))
+        .child(connection_form(state, p))
+        .child(Divider::horizontal().build(p.k))
+        .child(tool_health_section(state, p))
+        .child(setup_hint_card(p));
+
+    if state.doctor.is_none() && matches!(state.connection, ConnectionState::Offline { .. }) {
+        content = content.child(
+            text("Tap Check Tools once your sandbox is reachable.")
+                .font(p.caption())
+                .color(p.muted()),
+        );
+    }
+
+    col()
+        .key("sandbox-screen")
+        .grow(1.0)
+        .w_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(header)
+        .child(scroll_pane(
+            "sandbox-scroll-area",
+            "sandbox-scroll",
+            content,
+            p,
+        ))
+}
+
+fn status_banner(conn: &ConnectionState, p: Paint) -> El {
+    let (title, detail, colors) = match conn {
+        ConnectionState::Connected {
+            version,
+            tools_ready,
+            active_jobs,
+            media_count,
+        } => {
+            let colors = if *tools_ready {
+                p.success_colors()
+            } else {
+                p.warning_colors()
+            };
+            let title = if *tools_ready {
+                format!("Connected · Spool {version}")
+            } else {
+                format!("Connected · Tools missing ({version})")
+            };
+            let detail = format!("{active_jobs} active jobs · {media_count} library items");
+            (title, detail, colors)
+        }
+        ConnectionState::Connecting => (
+            "Connecting to sandbox...".to_owned(),
+            "Checking /v1/health".to_owned(),
+            p.info_colors(),
+        ),
+        ConnectionState::Offline { message } => (
+            "Sandbox offline".to_owned(),
+            message.clone(),
+            p.danger_colors(),
+        ),
+    };
+
+    col()
+        .key("sandbox-status-banner")
+        .w_full()
+        .padding(METRICS.pad_card)
+        .gap(METRICS.gap_xs)
+        .radius(METRICS.radius_md)
+        .fill(colors.bg)
+        .border(METRICS.border_w, colors.border)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(METRICS.gap_sm)
+                .child(
+                    el().size(METRICS.dot_size, METRICS.dot_size)
+                        .radius(METRICS.radius_pill)
+                        .fill(colors.icon),
+                )
+                .child(text(title).font(p.card_title()).color(colors.fg)),
+        )
+        .child(text(detail).font(p.caption()).color(colors.fg).wrap())
+}
+
+fn connection_form(state: &AppState, p: Paint) -> El {
+    col()
+        .w_full()
+        .padding(METRICS.pad_card)
+        .gap(METRICS.gap_md)
+        .radius(METRICS.radius_md)
+        .fill(p.bg_card())
+        .border(METRICS.border_w, p.border())
+        .child(
+            col()
+                .w_full()
+                .gap(METRICS.gap_xs)
+                .child(text("Endpoint URL").font(p.card_title()).color(p.text()))
+                .child(
+                    TextInput::new(&state.endpoint_input)
+                        .label("Sandbox endpoint URL")
+                        .placeholder("http://127.0.0.1:7780")
+                        .width(None)
+                        .height(METRICS.touch_h)
+                        .on_edit(|s: &mut AppState| &mut s.endpoint_input)
+                        .on_submit(|s: &mut AppState, _tx: &mut Tx| s.save_and_connect())
+                        .build(p.k)
+                        .key("sandbox-endpoint-input"),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .gap(METRICS.gap_sm)
+                .child(
+                    Button::new("Local Sandbox 127.0.0.1:7780")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(AppState::apply_local_preset)
+                        .build(p.k)
+                        .key("preset-local-sandbox"),
+                )
+                .child(
+                    Button::new("Emulator Host 10.0.2.2:7780")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(AppState::apply_emulator_preset)
+                        .build(p.k)
+                        .key("preset-emulator-host"),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(METRICS.gap_xs)
+                .child(
+                    text("Bearer Token (optional)")
+                        .font(p.card_title())
+                        .color(p.text()),
+                )
+                .child(
+                    TextInput::new(&state.token_input)
+                        .label("Bearer token")
+                        .placeholder("Optional token for remote hosts")
+                        .secure()
+                        .width(None)
+                        .height(METRICS.touch_h)
+                        .on_edit(|s: &mut AppState| &mut s.token_input)
+                        .on_submit(|s: &mut AppState, _tx: &mut Tx| s.save_and_connect())
+                        .build(p.k)
+                        .key("sandbox-token-input"),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(METRICS.gap_sm)
+                .child(
+                    Button::new("Save & Connect")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(AppState::save_and_connect)
+                        .build(p.k)
+                        .key("sandbox-save-connect")
+                        .grow(1.0)
+                        .h(METRICS.touch_h),
+                )
+                .child(
+                    Button::new(if state.doctor_busy {
+                        "Checking..."
+                    } else {
+                        "Check Tools"
+                    })
+                    .variant(ButtonVariant::Neutral)
+                    .disabled(state.doctor_busy)
+                    .on_press(AppState::check_tools)
+                    .build(p.k)
+                    .key("sandbox-check-tools")
+                    .h(METRICS.touch_h),
+                ),
+        )
+}
+
+fn tool_health_section(state: &AppState, p: Paint) -> El {
+    let mut section = col().w_full().gap(METRICS.gap_sm).child(
+        text("Sandbox Tool Health")
+            .font(p.section_title())
+            .color(p.text()),
+    );
+
+    if let Some(doctor) = &state.doctor {
+        for tool in &doctor.tools {
+            section = section.child(tool_row(tool, p));
+        }
+    } else {
+        section = section.child(
+            text("No tool report loaded yet.")
+                .font(p.caption())
+                .color(p.muted()),
+        );
+    }
+
+    section
+}
+
+fn tool_row(tool: &ToolStatus, p: Paint) -> El {
+    let colors = if tool.available {
+        p.success_colors()
+    } else {
+        p.danger_colors()
+    };
+    let label = if tool.available { "OK" } else { "Missing" };
+    let version = tool
+        .version
+        .as_deref()
+        .and_then(|v| v.lines().next())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("—");
+
+    let mut card = col()
+        .key(format!("sandbox-tool-{}", tool.tool.as_str()))
+        .w_full()
+        .padding(METRICS.pad_card)
+        .gap(METRICS.gap_xs)
+        .radius(METRICS.radius_md)
+        .fill(p.bg_card())
+        .border(METRICS.border_w, p.border())
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(METRICS.gap_sm)
+                .child(
+                    el().size(METRICS.dot_size, METRICS.dot_size)
+                        .radius(METRICS.radius_pill)
+                        .fill(colors.icon),
+                )
+                .child(
+                    text(tool.tool.binary_name())
+                        .font(p.card_title())
+                        .color(p.text())
+                        .w(METRICS.tool_name_w),
+                )
+                .child(
+                    text(version)
+                        .font(p.k.ty.mono)
+                        .color(p.muted())
+                        .max_lines(1)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(status_pill(label, colors, p)),
+        );
+
+    if let Some(err) = &tool.error {
+        let danger = p.danger_colors();
+        card = card.child(text(err).font(p.caption()).color(danger.fg).wrap());
+    }
+
+    card
+}
+
+fn setup_hint_card(p: Paint) -> El {
+    col()
+        .w_full()
+        .padding(METRICS.pad_card)
+        .gap(METRICS.gap_xs)
+        .radius(METRICS.radius_md)
+        .fill(p.bg_card())
+        .border(METRICS.border_w, p.border())
+        .child(
+            text("Run inside Android Linux Terminal, Termux, or a remote host:")
+                .font(p.caption())
+                .color(p.muted())
+                .wrap(),
+        )
+        .child(
+            text("spool serve --bind 127.0.0.1:7780")
+                .font(p.k.ty.mono)
+                .color(p.text())
+                .wrap(),
+        )
+}

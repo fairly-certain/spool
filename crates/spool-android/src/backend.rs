@@ -1,0 +1,581 @@
+//! Owned background worker thread polling `spool serve` off the UI thread.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use rune::Waker;
+use spool_protocol::{
+    ApiClipRequest, ApiClipResponse, ApiDoctorResponse, ApiGrabRequest, ApiHealthResponse,
+    ApiLibraryResponse, ApiMediaDetailResponse, ApiQueueResponse, ApiTranscriptRequest,
+    ApiTranscriptResponse, JobId, JobRecord, JobState, MediaId,
+};
+
+use crate::client::{ClientError, SpoolClient};
+use crate::config::{SandboxConfig, save_config};
+
+const QUEUE_LIMIT: usize = 100;
+const LIBRARY_LIMIT: usize = 100;
+const POLL_ACTIVE: Duration = Duration::from_secs(2);
+const POLL_OFFLINE: Duration = Duration::from_secs(5);
+const POLL_IDLE: Duration = Duration::from_secs(8);
+
+type SharedWaker = Arc<Mutex<Option<Waker>>>;
+
+/// Commands sent from the UI thread to the background HTTP worker.
+#[derive(Debug)]
+pub(crate) enum BackendCommand {
+    Configure {
+        generation: u64,
+        config: SandboxConfig,
+        persist: bool,
+    },
+    CheckDoctor,
+    RefreshLibrary {
+        query: Option<String>,
+    },
+    Grab(ApiGrabRequest),
+    CancelJob(JobId),
+    LoadMediaDetail(MediaId),
+    FetchTranscript {
+        id: MediaId,
+        refresh: bool,
+    },
+    CreateClip {
+        id: MediaId,
+        req: ApiClipRequest,
+    },
+    Shutdown,
+}
+
+/// Generation-tagged event envelope so stale responses from a previous sandbox are discarded.
+#[derive(Debug)]
+pub(crate) struct BackendMessage {
+    pub(crate) generation: u64,
+    pub(crate) event: BackendEvent,
+}
+
+/// Results pushed from the background HTTP worker back to the UI thread.
+#[derive(Debug)]
+pub(crate) enum BackendEvent {
+    HealthUpdated(Result<ApiHealthResponse, String>),
+    DoctorUpdated(Result<ApiDoctorResponse, String>),
+    QueueUpdated(Result<ApiQueueResponse, String>),
+    LibraryUpdated(Result<ApiLibraryResponse, String>),
+    GrabFinished(Result<JobRecord, String>),
+    CancelFinished {
+        job_id: JobId,
+        result: Result<JobRecord, String>,
+    },
+    MediaDetailLoaded {
+        media_id: MediaId,
+        result: Result<ApiMediaDetailResponse, String>,
+    },
+    TranscriptFinished {
+        media_id: MediaId,
+        result: Result<ApiTranscriptResponse, String>,
+    },
+    ClipFinished {
+        media_id: MediaId,
+        result: Result<ApiClipResponse, String>,
+    },
+    ConfigPersistError(String),
+}
+
+/// Handle owning the background worker thread and draining events into the UI state.
+pub(crate) struct BackendHandle {
+    tx: Sender<BackendCommand>,
+    rx: Receiver<BackendMessage>,
+    waker: SharedWaker,
+    shutdown: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl fmt::Debug for BackendHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackendHandle")
+            .field("running", &self.worker.is_some())
+            .finish()
+    }
+}
+
+impl BackendHandle {
+    /// Spawns the owned worker thread configured with `initial_config`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(android-backend): BackendHandle owns this single background HTTP worker thread and signals shutdown via AtomicBool on Drop"
+    )]
+    pub(crate) fn spawn(
+        initial_config: SandboxConfig,
+        config_path: Option<PathBuf>,
+        initial_generation: u64,
+    ) -> Result<Self, String> {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let waker: SharedWaker = Arc::new(Mutex::new(None));
+        let worker_waker = Arc::clone(&waker);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker_shutdown = Arc::clone(&shutdown);
+
+        let worker = std::thread::Builder::new()
+            .name("spool-android-net".to_owned())
+            .spawn(move || {
+                worker_loop(
+                    &initial_config,
+                    config_path.as_deref(),
+                    initial_generation,
+                    &worker_shutdown,
+                    &cmd_rx,
+                    &evt_tx,
+                    &worker_waker,
+                );
+            })
+            .map_err(|err| format!("Failed to spawn background worker: {err}"))?;
+
+        Ok(Self {
+            tx: cmd_tx,
+            rx: evt_rx,
+            waker,
+            shutdown,
+            worker: Some(worker),
+        })
+    }
+
+    pub(crate) fn set_waker(&self, waker: Waker) {
+        if let Ok(mut guard) = self.waker.lock() {
+            *guard = Some(waker);
+        }
+    }
+
+    pub(crate) fn send(&self, cmd: BackendCommand) {
+        if self.tx.send(cmd).is_err() {
+            // Worker already stopped; shutdown path handles teardown.
+        }
+    }
+
+    pub(crate) fn drain(&self) -> Vec<BackendMessage> {
+        let mut events = Vec::new();
+        while let Ok(evt) = self.rx.try_recv() {
+            events.push(evt);
+        }
+        events
+    }
+}
+
+impl Drop for BackendHandle {
+    fn drop(&mut self) {
+        // Never block Android's UI thread in Activity.onDestroy() waiting on an in-flight HTTP
+        // socket timeout; signal shutdown asynchronously so the worker exits at its next boundary.
+        self.shutdown.store(true, Ordering::Release);
+        drop(self.tx.send(BackendCommand::Shutdown));
+        if let Ok(mut guard) = self.waker.lock() {
+            *guard = None;
+        }
+        drop(self.worker.take());
+    }
+}
+
+fn emit(
+    evt_tx: &Sender<BackendMessage>,
+    waker: &SharedWaker,
+    generation: u64,
+    event: BackendEvent,
+) {
+    drop(evt_tx.send(BackendMessage { generation, event }));
+    if let Ok(guard) = waker.lock()
+        && let Some(w) = guard.as_ref()
+    {
+        w();
+    }
+}
+
+struct WorkerState {
+    generation: u64,
+    client: Result<SpoolClient, ClientError>,
+    last_query: Option<String>,
+    last_media_count: Option<usize>,
+    has_active_jobs: bool,
+    connected: bool,
+}
+
+impl WorkerState {
+    fn new(config: &SandboxConfig, generation: u64) -> Self {
+        Self {
+            generation,
+            client: SpoolClient::new(config),
+            last_query: None,
+            last_media_count: None,
+            has_active_jobs: false,
+            connected: false,
+        }
+    }
+
+    const fn poll_interval(&self) -> Duration {
+        if !self.connected {
+            POLL_OFFLINE
+        } else if self.has_active_jobs {
+            POLL_ACTIVE
+        } else {
+            POLL_IDLE
+        }
+    }
+
+    fn refresh_health(&mut self, evt_tx: &Sender<BackendMessage>, waker: &SharedWaker) -> bool {
+        let client = match &self.client {
+            Ok(c) => c,
+            Err(err) => {
+                self.connected = false;
+                emit(
+                    evt_tx,
+                    waker,
+                    self.generation,
+                    BackendEvent::HealthUpdated(Err(err.to_string())),
+                );
+                return false;
+            }
+        };
+        match client.health() {
+            Ok(health) => {
+                let media_changed = self
+                    .last_media_count
+                    .is_some_and(|prev| prev != health.media_count);
+                self.last_media_count = Some(health.media_count);
+                self.connected = true;
+                self.has_active_jobs = health.active_jobs > 0;
+                emit(
+                    evt_tx,
+                    waker,
+                    self.generation,
+                    BackendEvent::HealthUpdated(Ok(health)),
+                );
+                if media_changed {
+                    let query = self.last_query.clone();
+                    self.refresh_library(query.as_deref(), evt_tx, waker);
+                }
+                true
+            }
+            Err(err) => {
+                self.connected = false;
+                emit(
+                    evt_tx,
+                    waker,
+                    self.generation,
+                    BackendEvent::HealthUpdated(Err(err.to_string())),
+                );
+                false
+            }
+        }
+    }
+
+    fn refresh_queue(&mut self, evt_tx: &Sender<BackendMessage>, waker: &SharedWaker) {
+        let Ok(client) = &self.client else {
+            return;
+        };
+        match client.queue(QUEUE_LIMIT) {
+            Ok(queue) => {
+                let was_active = self.has_active_jobs;
+                self.has_active_jobs = queue.jobs.iter().any(|j| is_active_state(j.state));
+                emit(
+                    evt_tx,
+                    waker,
+                    self.generation,
+                    BackendEvent::QueueUpdated(Ok(queue)),
+                );
+                if was_active && !self.has_active_jobs {
+                    let query = self.last_query.clone();
+                    self.refresh_library(query.as_deref(), evt_tx, waker);
+                }
+            }
+            Err(err) => {
+                emit(
+                    evt_tx,
+                    waker,
+                    self.generation,
+                    BackendEvent::QueueUpdated(Err(err.to_string())),
+                );
+            }
+        }
+    }
+
+    fn refresh_library(
+        &mut self,
+        query: Option<&str>,
+        evt_tx: &Sender<BackendMessage>,
+        waker: &SharedWaker,
+    ) {
+        self.last_query = query
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_owned);
+        let Ok(client) = &self.client else {
+            return;
+        };
+        let res = client
+            .library(self.last_query.as_deref(), LIBRARY_LIMIT)
+            .map_err(|err| err.to_string());
+        emit(
+            evt_tx,
+            waker,
+            self.generation,
+            BackendEvent::LibraryUpdated(res),
+        );
+    }
+
+    fn check_doctor(&self, evt_tx: &Sender<BackendMessage>, waker: &SharedWaker) {
+        let res = match &self.client {
+            Ok(client) => client.doctor().map_err(|err| err.to_string()),
+            Err(err) => Err(err.to_string()),
+        };
+        emit(
+            evt_tx,
+            waker,
+            self.generation,
+            BackendEvent::DoctorUpdated(res),
+        );
+    }
+
+    fn refresh_all(
+        &mut self,
+        include_doctor: bool,
+        evt_tx: &Sender<BackendMessage>,
+        waker: &SharedWaker,
+    ) {
+        if self.refresh_health(evt_tx, waker) {
+            self.refresh_queue(evt_tx, waker);
+            let query = self.last_query.clone();
+            self.refresh_library(query.as_deref(), evt_tx, waker);
+            if include_doctor {
+                self.check_doctor(evt_tx, waker);
+            }
+        }
+    }
+}
+
+const fn is_active_state(state: JobState) -> bool {
+    matches!(
+        state,
+        JobState::Queued | JobState::Probing | JobState::Downloading | JobState::PostProcessing
+    )
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(android-backend): monotonic deadline scheduling for background HTTP poll loop"
+)]
+fn monotonic_now() -> Instant {
+    Instant::now()
+}
+
+fn worker_loop(
+    initial_config: &SandboxConfig,
+    config_path: Option<&Path>,
+    initial_generation: u64,
+    shutdown: &AtomicBool,
+    cmd_rx: &Receiver<BackendCommand>,
+    evt_tx: &Sender<BackendMessage>,
+    waker: &SharedWaker,
+) {
+    let mut state = WorkerState::new(initial_config, initial_generation);
+    let mut pending: VecDeque<BackendCommand> = VecDeque::new();
+    if !shutdown.load(Ordering::Acquire) {
+        state.refresh_all(true, evt_tx, waker);
+    }
+    let mut next_poll_at = monotonic_now() + state.poll_interval();
+
+    while !shutdown.load(Ordering::Acquire) {
+        if pending.is_empty() {
+            let now = monotonic_now();
+            let wait = next_poll_at.saturating_duration_since(now);
+            match cmd_rx.recv_timeout(wait) {
+                Ok(BackendCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    if shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if state.connected {
+                        if state.refresh_health(evt_tx, waker) {
+                            state.refresh_queue(evt_tx, waker);
+                        }
+                    } else {
+                        state.refresh_all(true, evt_tx, waker);
+                    }
+                    next_poll_at = monotonic_now() + state.poll_interval();
+                    continue;
+                }
+                Ok(cmd) => pending.push_back(cmd),
+            }
+        }
+
+        // Drain any additional queued commands so rapid duplicate searches or superseded
+        // configurations coalesce cleanly.
+        while let Ok(extra) = cmd_rx.try_recv() {
+            if matches!(extra, BackendCommand::Shutdown) {
+                return;
+            }
+            if matches!(extra, BackendCommand::Configure { .. }) {
+                pending.clear();
+            } else if matches!(extra, BackendCommand::RefreshLibrary { .. })
+                && matches!(pending.back(), Some(BackendCommand::RefreshLibrary { .. }))
+            {
+                let _: Option<BackendCommand> = pending.pop_back();
+            }
+            pending.push_back(extra);
+        }
+
+        let Some(cmd) = pending.pop_front() else {
+            continue;
+        };
+        if shutdown.load(Ordering::Acquire) || matches!(cmd, BackendCommand::Shutdown) {
+            break;
+        }
+        handle_command(&mut state, config_path, cmd, evt_tx, waker);
+        if monotonic_now() >= next_poll_at {
+            next_poll_at = monotonic_now() + state.poll_interval();
+        }
+    }
+}
+
+fn handle_command(
+    state: &mut WorkerState,
+    config_path: Option<&Path>,
+    cmd: BackendCommand,
+    evt_tx: &Sender<BackendMessage>,
+    waker: &SharedWaker,
+) {
+    match cmd {
+        BackendCommand::Configure {
+            generation,
+            config,
+            persist,
+        } => {
+            state.generation = generation;
+            if persist
+                && let Some(path) = config_path
+                && let Err(err) = save_config(path, &config)
+            {
+                emit(
+                    evt_tx,
+                    waker,
+                    state.generation,
+                    BackendEvent::ConfigPersistError(err),
+                );
+            }
+            state.client = SpoolClient::new(&config);
+            state.connected = false;
+            state.has_active_jobs = false;
+            state.last_media_count = None;
+            state.last_query = None;
+            state.refresh_all(true, evt_tx, waker);
+        }
+        BackendCommand::CheckDoctor => {
+            state.check_doctor(evt_tx, waker);
+        }
+        BackendCommand::RefreshLibrary { query } => {
+            state.refresh_library(query.as_deref(), evt_tx, waker);
+        }
+        BackendCommand::Grab(req) => {
+            let res = match &state.client {
+                Ok(client) => client.grab(&req).map(|r| r.job).map_err(|e| e.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let ok = res.is_ok();
+            emit(
+                evt_tx,
+                waker,
+                state.generation,
+                BackendEvent::GrabFinished(res),
+            );
+            if ok {
+                state.has_active_jobs = true;
+                state.refresh_queue(evt_tx, waker);
+            }
+        }
+        BackendCommand::CancelJob(job_id) => {
+            let res = match &state.client {
+                Ok(client) => client
+                    .cancel_job(job_id)
+                    .map(|r| r.job)
+                    .map_err(|e| e.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let ok = res.is_ok();
+            emit(
+                evt_tx,
+                waker,
+                state.generation,
+                BackendEvent::CancelFinished {
+                    job_id,
+                    result: res,
+                },
+            );
+            if ok {
+                state.refresh_queue(evt_tx, waker);
+            }
+        }
+        BackendCommand::LoadMediaDetail(media_id) => {
+            let res = match &state.client {
+                Ok(client) => client.media_detail(media_id).map_err(|e| e.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            emit(
+                evt_tx,
+                waker,
+                state.generation,
+                BackendEvent::MediaDetailLoaded {
+                    media_id,
+                    result: res,
+                },
+            );
+        }
+        BackendCommand::FetchTranscript { id, refresh } => {
+            let req = ApiTranscriptRequest {
+                language: None,
+                refresh,
+            };
+            let res = match &state.client {
+                Ok(client) => client.fetch_transcript(id, &req).map_err(|e| e.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let ok = res.is_ok();
+            emit(
+                evt_tx,
+                waker,
+                state.generation,
+                BackendEvent::TranscriptFinished {
+                    media_id: id,
+                    result: res,
+                },
+            );
+            if ok {
+                let query = state.last_query.clone();
+                state.refresh_library(query.as_deref(), evt_tx, waker);
+            }
+        }
+        BackendCommand::CreateClip { id, req } => {
+            let res = match &state.client {
+                Ok(client) => client.create_clip(id, &req).map_err(|e| e.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let ok = res.is_ok();
+            emit(
+                evt_tx,
+                waker,
+                state.generation,
+                BackendEvent::ClipFinished {
+                    media_id: id,
+                    result: res,
+                },
+            );
+            if ok {
+                let query = state.last_query.clone();
+                state.refresh_library(query.as_deref(), evt_tx, waker);
+            }
+        }
+        BackendCommand::Shutdown => {}
+    }
+}

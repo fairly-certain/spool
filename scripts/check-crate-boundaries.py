@@ -60,6 +60,7 @@ def check_metadata(metadata: dict) -> list[str]:
                     "spool-engine",
                     "spool-cli",
                     "spool-desktop",
+                    "spool-android",
                 }:
                     errors.append(f"{label}: spool-store must not depend on {dep_name}")
             elif crate == "spool-engine":
@@ -68,10 +69,24 @@ def check_metadata(metadata: dict) -> list[str]:
                     "spool-store",
                     "spool-cli",
                     "spool-desktop",
+                    "spool-android",
                 }:
                     errors.append(f"{label}: spool-engine must not depend on {dep_name}")
-            elif crate == "spool-cli" and (is_rune(dep_name) or dep_name == "spool-desktop"):
+            elif crate == "spool-cli" and (
+                is_rune(dep_name) or dep_name in {"spool-desktop", "spool-android"}
+            ):
                 errors.append(f"{label}: spool-cli must not depend on {dep_name}")
+            elif crate == "spool-android" and dep_name in {
+                "rusqlite",
+                "rustix",
+                "spool-store",
+                "spool-engine",
+                "spool-cli",
+                "spool-desktop",
+            }:
+                errors.append(
+                    f"{label}: spool-android is a thin client and must not depend on {dep_name}"
+                )
 
     return errors
 
@@ -114,6 +129,14 @@ def self_test() -> None:
                 ("spool-protocol", None),
                 ("spool-store", None),
             ],
+            "spool-android": [
+                ("rune", None),
+                ("rune-http", None),
+                ("rune-kit", None),
+                ("rune-theme-opencode", None),
+                ("spool-core", None),
+                ("spool-protocol", None),
+            ],
         }
     )
     assert check_metadata(valid) == [], check_metadata(valid)
@@ -142,6 +165,13 @@ def self_test() -> None:
         ("spool-cli", "rune", None),
         ("spool-cli", "rune-kit", "build"),
         ("spool-cli", "spool-desktop", None),
+        ("spool-cli", "spool-android", None),
+        ("spool-android", "spool-engine", None),
+        ("spool-android", "spool-store", None),
+        ("spool-android", "spool-cli", None),
+        ("spool-android", "spool-desktop", None),
+        ("spool-android", "rusqlite", None),
+        ("spool-android", "rustix", None),
     ]
     for crate, dep, kind in bad_cases:
         errors = check_metadata(_meta({crate: [(dep, kind)]}))
