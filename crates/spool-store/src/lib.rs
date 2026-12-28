@@ -627,6 +627,30 @@ impl SpoolStore {
         Ok(affected)
     }
 
+    /// Updates the persisted browser cookie setting on an existing job (used when retrying/resuming).
+    pub fn update_job_cookies(
+        &self,
+        id: JobId,
+        cookies: BrowserCookies,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let affected = {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE jobs
+                 SET cookies = ?1,
+                     updated_at_ms = ?2
+                 WHERE id = ?3",
+            )?;
+            stmt.execute(params![cookies.as_str(), now_ms, id.to_string()])?
+        };
+        if affected == 0 {
+            return Err(StoreError::JobNotFound(id));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Reads a persisted string setting by key, if present.
     pub fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
         let mut stmt = self
@@ -634,6 +658,48 @@ impl SpoolStore {
             .prepare_cached("SELECT value FROM settings WHERE key = ?1")?;
         let value = stmt.query_row([key], |row| row.get(0)).optional()?;
         Ok(value)
+    }
+
+    /// Atomically merges a normalised domain token into a comma-separated `settings` list
+    /// inside a single `BEGIN IMMEDIATE` transaction so concurrent workers never lose updates.
+    pub fn add_setting_csv_item(
+        &self,
+        key: &str,
+        item: &str,
+        now_ms: i64,
+    ) -> Result<Vec<String>, StoreError> {
+        let clean = item.trim().trim_start_matches('.').to_ascii_lowercase();
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let merged = {
+            let mut select_stmt = tx.prepare_cached("SELECT value FROM settings WHERE key = ?1")?;
+            let existing: Option<String> =
+                select_stmt.query_row([key], |row| row.get(0)).optional()?;
+            let mut set = std::collections::BTreeSet::new();
+            if let Some(raw) = existing {
+                for part in raw.split(',') {
+                    let token = part.trim().trim_start_matches('.').to_ascii_lowercase();
+                    if !token.is_empty() && !token.chars().any(char::is_whitespace) {
+                        set.insert(token);
+                    }
+                }
+            }
+            if !clean.is_empty() && !clean.chars().any(char::is_whitespace) {
+                set.insert(clean);
+            }
+            let merged_vec: Vec<String> = set.into_iter().collect();
+            let joined = merged_vec.join(",");
+            let mut upsert_stmt = tx.prepare_cached(
+                "INSERT INTO settings (key, value, updated_at_ms)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET
+                     value = excluded.value,
+                     updated_at_ms = excluded.updated_at_ms",
+            )?;
+            upsert_stmt.execute(params![key, joined, now_ms])?;
+            merged_vec
+        };
+        tx.commit()?;
+        Ok(merged)
     }
 
     /// Inserts or updates a persisted string setting.
@@ -2934,6 +3000,34 @@ mod tests {
         assert_eq!(loaded.quality, Some(VideoQuality::Fhd1080p));
         assert_eq!(loaded.output_format, Some(OutputFormat::Mp4));
         assert_eq!(loaded.cookies, BrowserCookies::Firefox);
+
+        store
+            .update_job_cookies(job.id, BrowserCookies::Brave, 200)
+            .unwrap();
+        let reloaded = store.get_job(job.id).unwrap().unwrap();
+        assert_eq!(reloaded.cookies, BrowserCookies::Brave);
+        assert_eq!(reloaded.updated_at_ms, 200);
+        assert!(matches!(
+            store.update_job_cookies(JobId::new(), BrowserCookies::Chrome, 300),
+            Err(StoreError::JobNotFound(_))
+        ));
+
+        let d1 = store
+            .add_setting_csv_item("ui.cookie_auth_domains", "Reddit.com", 400)
+            .unwrap();
+        assert_eq!(d1, vec!["reddit.com".to_owned()]);
+        let d2 = store
+            .add_setting_csv_item("ui.cookie_auth_domains", ".x.com", 401)
+            .unwrap();
+        assert_eq!(d2, vec!["reddit.com".to_owned(), "x.com".to_owned()]);
+        let d3 = store
+            .add_setting_csv_item("ui.cookie_auth_domains", "reddit.com", 402)
+            .unwrap();
+        assert_eq!(d3, vec!["reddit.com".to_owned(), "x.com".to_owned()]);
+        assert_eq!(
+            store.get_setting("ui.cookie_auth_domains").unwrap(),
+            Some("reddit.com,x.com".to_owned())
+        );
     }
 
     #[test]

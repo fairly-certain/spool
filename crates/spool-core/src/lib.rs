@@ -1,6 +1,7 @@
 //! Pure domain logic for Spool: URL validation, subtitle cleaning, timestamps, and paths.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 use spool_protocol::TranscriptSegment;
 use thiserror::Error;
@@ -29,6 +30,305 @@ pub enum CoreError {
     ClipExceedsDuration { end_sec: u64, duration_sec: u64 },
     #[error("invalid subtitle language specification '{0}'")]
     InvalidSubLangs(String),
+    #[error("invalid browser cookie profile '{0}'")]
+    InvalidCookieProfile(String),
+    #[error("invalid cookie file: {0}")]
+    InvalidCookieFile(String),
+}
+
+/// Summary extracted from a Netscape HTTP Cookie File (`cookies.txt`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetscapeCookieSummary {
+    pub domains: Vec<String>,
+    pub cookie_count: usize,
+    pub expired_count: usize,
+    pub earliest_expiry_secs: Option<i64>,
+}
+
+/// Classified `yt-dlp` stderr failure category used for actionable errors and auto-retries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum YtdlpErrorClass {
+    AuthRequired { site: Option<String> },
+    CookiePermissionDenied,
+    CookieDatabaseMissing { browser: Option<String> },
+    CookieKeychainDenied,
+    Other,
+}
+
+/// Validates a browser profile name for `--cookies-from-browser <browser>:<profile>`.
+///
+/// Rejects empty values, leading dashes, control characters, path separators, colons,
+/// and parent-directory traversals (`..`).
+pub fn validate_cookie_profile(raw: &str) -> Result<&str, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.contains("..")
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, ':' | '/' | '\\'))
+    {
+        return Err(CoreError::InvalidCookieProfile(raw.to_owned()));
+    }
+    Ok(trimmed)
+}
+
+/// Normalises a URL host into a cookie-domain key for remembering auth-required sites.
+///
+/// Strips common mobile/legacy subdomains (`www.`, `old.`, `new.`, `m.`, `mobile.`) when a
+/// parent domain remains so `www.reddit.com` and `old.reddit.com` share `reddit.com`.
+#[must_use]
+pub fn cookie_domain_for_url(url: &Url) -> Option<String> {
+    let host = url.host_str()?.trim().trim_end_matches('.');
+    if host.is_empty() {
+        return None;
+    }
+    let mut lower = host.to_ascii_lowercase();
+    for prefix in ["www.", "old.", "new.", "mobile.", "m."] {
+        if let Some(rest) = lower.strip_prefix(prefix)
+            && rest.contains('.')
+        {
+            lower = rest.to_owned();
+            break;
+        }
+    }
+    Some(lower)
+}
+
+/// Parses a comma-separated list of normalised auth-required cookie domains.
+#[must_use]
+pub fn parse_cookie_auth_domains(raw: &str) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    for part in raw.split(',') {
+        let domain = part.trim().trim_start_matches('.').to_ascii_lowercase();
+        if !domain.is_empty() && !domain.chars().any(char::is_whitespace) {
+            set.insert(domain);
+        }
+    }
+    set.into_iter().collect()
+}
+
+/// Formats a list of auth-required cookie domains into a canonical comma-separated setting string.
+#[must_use]
+pub fn format_cookie_auth_domains(domains: &[String]) -> String {
+    let mut set = BTreeSet::new();
+    for raw in domains {
+        let domain = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+        if !domain.is_empty() && !domain.chars().any(char::is_whitespace) {
+            set.insert(domain);
+        }
+    }
+    let mut out = String::new();
+    for (idx, domain) in set.into_iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&domain);
+    }
+    out
+}
+
+/// Parses and validates a Netscape HTTP Cookie File (`cookies.txt`) into a domain and expiry summary.
+///
+/// Requires a standard `# Netscape HTTP Cookie File` or `# HTTP Cookie File` header on the first
+/// non-empty line, supports 7-column tab-separated rows including `#HttpOnly_` prefixed entries
+/// and empty session expiry fields, and rejects malformed non-comment lines.
+pub fn parse_netscape_cookies(
+    raw: &str,
+    now_epoch_secs: i64,
+) -> Result<NetscapeCookieSummary, CoreError> {
+    let mut domains = BTreeSet::new();
+    let mut cookie_count = 0_usize;
+    let mut expired_count = 0_usize;
+    let mut earliest_expiry_secs: Option<i64> = None;
+    let mut saw_first_line = false;
+
+    for (line_idx, raw_line) in raw.trim_start_matches('\u{feff}').lines().enumerate() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !saw_first_line {
+            saw_first_line = true;
+            let header_lower = trimmed.to_ascii_lowercase();
+            let valid_header = header_lower.starts_with("# netscape http cookie file")
+                || header_lower.starts_with("# http cookie file");
+            if !valid_header {
+                return Err(CoreError::InvalidCookieFile(
+                    "missing '# Netscape HTTP Cookie File' header on first line".to_owned(),
+                ));
+            }
+            continue;
+        }
+        let body = if let Some(rest) = line.strip_prefix("#HttpOnly_") {
+            rest
+        } else if trimmed.starts_with('#') {
+            continue;
+        } else {
+            line
+        };
+
+        let line_no = line_idx + 1;
+        let mut cols = body.split('\t');
+        let (
+            Some(domain_raw),
+            Some(_flag),
+            Some(_path),
+            Some(_secure),
+            Some(expiry_raw),
+            Some(name_raw),
+            Some(_value),
+            None,
+        ) = (
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+        )
+        else {
+            return Err(CoreError::InvalidCookieFile(format!(
+                "malformed cookie row at line {line_no} (expected 7 tab-separated columns)"
+            )));
+        };
+
+        let domain = domain_raw
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        if domain.is_empty() || domain.chars().any(char::is_whitespace) {
+            return Err(CoreError::InvalidCookieFile(format!(
+                "invalid cookie domain at line {line_no}"
+            )));
+        }
+        if name_raw.trim().is_empty() {
+            return Err(CoreError::InvalidCookieFile(format!(
+                "empty cookie name at line {line_no}"
+            )));
+        }
+        let expiry_trimmed = expiry_raw.trim();
+        let expiry = if expiry_trimmed.is_empty() {
+            0_i64
+        } else {
+            let Ok(parsed) = expiry_trimmed.parse::<i64>() else {
+                return Err(CoreError::InvalidCookieFile(format!(
+                    "invalid cookie expiry at line {line_no}"
+                )));
+            };
+            if parsed < 0 {
+                return Err(CoreError::InvalidCookieFile(format!(
+                    "negative cookie expiry at line {line_no}"
+                )));
+            }
+            parsed
+        };
+
+        cookie_count += 1;
+        domains.insert(domain);
+        if expiry > 0 {
+            if expiry <= now_epoch_secs {
+                expired_count += 1;
+            } else {
+                earliest_expiry_secs =
+                    Some(earliest_expiry_secs.map_or(expiry, |prev| prev.min(expiry)));
+            }
+        }
+    }
+
+    if cookie_count == 0 {
+        return Err(CoreError::InvalidCookieFile(
+            "no valid Netscape cookie rows found (expected 7 tab-separated columns)".to_owned(),
+        ));
+    }
+
+    Ok(NetscapeCookieSummary {
+        domains: domains.into_iter().collect(),
+        cookie_count,
+        expired_count,
+        earliest_expiry_secs,
+    })
+}
+
+/// Classifies `yt-dlp` stderr text to detect login-required walls and cookie access errors.
+#[must_use]
+pub fn classify_ytdlp_error(stderr: &str) -> YtdlpErrorClass {
+    let lower = stderr.to_ascii_lowercase();
+
+    if lower.contains("safe storage")
+        || lower.contains("keychain")
+        || lower.contains("find-generic-password failed")
+        || lower.contains("user interaction is not allowed")
+        || lower.contains("cannot decrypt")
+        || (lower.contains("no key found") && lower.contains("cookie"))
+        || (lower.contains("security:") && lower.contains("cookie"))
+    {
+        return YtdlpErrorClass::CookieKeychainDenied;
+    }
+
+    if (lower.contains("operation not permitted") || lower.contains("permissionerror"))
+        && (lower.contains("cookie")
+            || lower.contains("safari")
+            || lower.contains("chrome")
+            || lower.contains("brave")
+            || lower.contains("firefox")
+            || lower.contains("edge"))
+    {
+        return YtdlpErrorClass::CookiePermissionDenied;
+    }
+
+    if let Some(pos) = lower.find("could not find ")
+        && let Some(after) = lower.get(pos + "could not find ".len()..)
+        && let Some(end) = after.find(" cookies database")
+    {
+        let browser = after
+            .get(..end)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        return YtdlpErrorClass::CookieDatabaseMissing { browser };
+    }
+
+    let auth_markers = [
+        "account authentication is required",
+        "use --cookies-from-browser or --cookies",
+        "sign in to confirm",
+        "sign in if you've been granted access",
+        "login required",
+        "authentication is required",
+        "cookies are needed",
+        "only available for registered users",
+        "private video",
+        "this content isn't available",
+        "nsfw",
+        "confirm your age",
+    ];
+    if auth_markers.iter().any(|marker| lower.contains(marker)) {
+        return YtdlpErrorClass::AuthRequired {
+            site: extract_ytdlp_extractor_site(stderr),
+        };
+    }
+
+    YtdlpErrorClass::Other
+}
+
+fn extract_ytdlp_extractor_site(stderr: &str) -> Option<String> {
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        let after_err = trimmed.strip_prefix("ERROR:").map_or(trimmed, str::trim);
+        if let Some(rest) = after_err.strip_prefix('[')
+            && let Some((site, _)) = rest.split_once(']')
+        {
+            let clean = site.trim();
+            if !clean.is_empty() && !clean.eq_ignore_ascii_case("generic") {
+                return Some(clean.to_owned());
+            }
+        }
+    }
+    None
 }
 
 /// Validates and parses an untrusted media URL.
@@ -1306,5 +1606,129 @@ Go raibh míle &amp; maith agat
         );
         assert_eq!(pick_matching_subtitle_lang("  ", &langs(&["en"])), None);
         assert_eq!(pick_matching_subtitle_lang("en", &[]), None);
+    }
+
+    #[test]
+    fn validates_cookie_profiles_and_normalises_domains() {
+        assert_eq!(validate_cookie_profile("Profile 1"), Ok("Profile 1"));
+        assert_eq!(validate_cookie_profile(" Default "), Ok("Default"));
+        assert!(validate_cookie_profile("").is_err());
+        assert!(validate_cookie_profile("--evil").is_err());
+        assert!(validate_cookie_profile("Profile:1").is_err());
+        assert!(validate_cookie_profile("../escape").is_err());
+        assert!(validate_cookie_profile("a/b").is_err());
+
+        let reddit_www = Url::parse("https://www.reddit.com/r/singularity/comments/1ys1k6n/").ok();
+        let reddit_old = Url::parse("https://old.reddit.com/r/singularity/").ok();
+        let m_com = Url::parse("https://m.com/video").ok();
+        assert_eq!(
+            reddit_www.as_ref().and_then(cookie_domain_for_url),
+            Some("reddit.com".to_owned())
+        );
+        assert_eq!(
+            reddit_old.as_ref().and_then(cookie_domain_for_url),
+            Some("reddit.com".to_owned())
+        );
+        assert_eq!(
+            m_com.as_ref().and_then(cookie_domain_for_url),
+            Some("m.com".to_owned())
+        );
+
+        let parsed = parse_cookie_auth_domains(" Reddit.com, .x.com , reddit.com ");
+        assert_eq!(parsed, vec!["reddit.com".to_owned(), "x.com".to_owned()]);
+        assert_eq!(format_cookie_auth_domains(&parsed), "reddit.com,x.com");
+    }
+
+    #[test]
+    fn parses_netscape_cookies_including_httponly_and_expiry() {
+        let sample = "\
+# Netscape HTTP Cookie File
+# Comment line
+
+.reddit.com\tTRUE\t/\tTRUE\t1900000000\treddit_session\tabc123
+#HttpOnly_.reddit.com\tTRUE\t/\tTRUE\t1800000000\ttoken_v2\txyz789
+.youtube.com\tTRUE\t/\tTRUE\t1500000000\tSID\told
+example.com\tFALSE\t/\tFALSE\t\tsess\ttemp
+";
+        let summary = parse_netscape_cookies(sample, 1_700_000_000);
+        assert_eq!(
+            summary,
+            Ok(NetscapeCookieSummary {
+                domains: vec![
+                    "example.com".to_owned(),
+                    "reddit.com".to_owned(),
+                    "youtube.com".to_owned(),
+                ],
+                cookie_count: 4,
+                expired_count: 1,
+                earliest_expiry_secs: Some(1_800_000_000),
+            })
+        );
+        assert!(parse_netscape_cookies("# only comments\n", 1_700_000_000).is_err());
+        assert!(parse_netscape_cookies("not a cookie file", 1_700_000_000).is_err());
+        assert!(
+            parse_netscape_cookies(
+                ".reddit.com\tTRUE\t/\tTRUE\t1900000000\treddit_session\tabc123\n",
+                1_700_000_000
+            )
+            .is_err()
+        );
+        assert!(
+            parse_netscape_cookies(
+                "# Netscape HTTP Cookie File\n.reddit.com\tTRUE\t/\tTRUE\t1900000000\treddit_session\tabc123\nbad line\n",
+                1_700_000_000
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn classifies_ytdlp_auth_and_cookie_errors() {
+        assert_eq!(
+            classify_ytdlp_error(
+                "ERROR: [Reddit] 1ys1k6n: Account authentication is required. Use --cookies-from-browser or --cookies"
+            ),
+            YtdlpErrorClass::AuthRequired {
+                site: Some("Reddit".to_owned()),
+            }
+        );
+        assert_eq!(
+            classify_ytdlp_error("ERROR: [youtube] abc: Sign in to confirm you're not a bot."),
+            YtdlpErrorClass::AuthRequired {
+                site: Some("youtube".to_owned()),
+            }
+        );
+        assert_eq!(
+            classify_ytdlp_error(
+                "ERROR: could not find brave cookies database in \"/Users/test/Library/Application Support/BraveSoftware/Brave-Browser\""
+            ),
+            YtdlpErrorClass::CookieDatabaseMissing {
+                browser: Some("brave".to_owned()),
+            }
+        );
+        assert_eq!(
+            classify_ytdlp_error(
+                "ERROR: [Errno 1] Operation not permitted: '/Users/test/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies'"
+            ),
+            YtdlpErrorClass::CookiePermissionDenied
+        );
+        assert_eq!(
+            classify_ytdlp_error(
+                "security: SecKeychainSearchCopyNext: User interaction is not allowed. Chrome Safe Storage"
+            ),
+            YtdlpErrorClass::CookieKeychainDenied
+        );
+        assert_eq!(
+            classify_ytdlp_error("WARNING: find-generic-password failed with return code 44"),
+            YtdlpErrorClass::CookieKeychainDenied
+        );
+        assert_eq!(
+            classify_ytdlp_error("WARNING: cannot decrypt v10 cookies: no key found"),
+            YtdlpErrorClass::CookieKeychainDenied
+        );
+        assert_eq!(
+            classify_ytdlp_error("ERROR: Video unavailable"),
+            YtdlpErrorClass::Other
+        );
     }
 }

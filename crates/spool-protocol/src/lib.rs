@@ -443,6 +443,278 @@ impl BrowserCookies {
     }
 }
 
+/// Resolved cookie source for authenticated `yt-dlp` extraction.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum CookieSource {
+    #[default]
+    None,
+    Browser {
+        browser: BrowserCookies,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+    },
+    File {
+        path: String,
+    },
+}
+
+impl CookieSource {
+    /// Builds a browser cookie source, normalising `BrowserCookies::None` to `CookieSource::None`
+    /// and dropping empty profile names.
+    #[must_use]
+    pub fn from_browser(browser: BrowserCookies, profile: Option<String>) -> Self {
+        if browser == BrowserCookies::None {
+            return Self::None;
+        }
+        let clean_profile = profile.and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        });
+        Self::Browser {
+            browser,
+            profile: clean_profile,
+        }
+    }
+
+    /// Builds a Netscape `cookies.txt` file cookie source, returning `None` when empty.
+    #[must_use]
+    pub fn from_file(path: impl Into<String>) -> Self {
+        let raw = path.into();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            Self::None
+        } else {
+            Self::File {
+                path: trimmed.to_owned(),
+            }
+        }
+    }
+
+    /// Returns `true` when any cookie source (browser or file) is configured.
+    #[must_use]
+    pub const fn is_configured(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Returns the legacy [`BrowserCookies`] variant, or `BrowserCookies::None` for non-browser sources.
+    #[must_use]
+    pub const fn browser(&self) -> BrowserCookies {
+        match self {
+            Self::Browser { browser, .. } => *browser,
+            Self::None | Self::File { .. } => BrowserCookies::None,
+        }
+    }
+
+    /// Returns the configured browser profile name, if any.
+    #[must_use]
+    pub fn profile(&self) -> Option<&str> {
+        match self {
+            Self::Browser { profile, .. } => profile.as_deref(),
+            Self::None | Self::File { .. } => None,
+        }
+    }
+
+    /// Returns the configured Netscape `cookies.txt` path, if any.
+    #[must_use]
+    pub const fn file_path(&self) -> Option<&str> {
+        match self {
+            Self::File { path } => Some(path.as_str()),
+            Self::None | Self::Browser { .. } => None,
+        }
+    }
+
+    /// Parses a compact cookie spec: `"none"`, `"<browser>"`, `"<browser>:<profile>"`, or `"file:<path>"`.
+    #[must_use]
+    pub fn parse_spec(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            return Some(Self::None);
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("file:")
+            .or_else(|| trimmed.strip_prefix("FILE:"))
+        {
+            let path = rest.trim();
+            if path.is_empty() {
+                return None;
+            }
+            return Some(Self::File {
+                path: path.to_owned(),
+            });
+        }
+        if let Some((browser_part, profile_part)) = trimmed.split_once(':') {
+            let browser = BrowserCookies::parse(browser_part)?;
+            if browser == BrowserCookies::None {
+                return None;
+            }
+            return Some(Self::from_browser(browser, Some(profile_part.to_owned())));
+        }
+        BrowserCookies::parse(trimmed).map(|browser| Self::from_browser(browser, None))
+    }
+
+    /// Formats this cookie source into a compact round-trippable spec string.
+    #[must_use]
+    pub fn to_spec_string(&self) -> String {
+        match self {
+            Self::None => "none".to_owned(),
+            Self::Browser {
+                browser,
+                profile: Some(profile),
+            } => format!("{}:{profile}", browser.as_str()),
+            Self::Browser {
+                browser,
+                profile: None,
+            } => browser.as_str().to_owned(),
+            Self::File { path } => format!("file:{path}"),
+        }
+    }
+
+    /// Returns a concise human-readable label for UI and CLI output.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::None => "No cookies".to_owned(),
+            Self::Browser {
+                browser,
+                profile: Some(profile),
+            } => format!("{} ({profile})", browser.label()),
+            Self::Browser {
+                browser,
+                profile: None,
+            } => browser.label().to_owned(),
+            Self::File { .. } => "cookies.txt file".to_owned(),
+        }
+    }
+}
+
+/// Controls when Spool attaches configured cookies to `yt-dlp` requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CookiePolicy {
+    /// Attempt unauthenticated first and retry with cookies on auth errors (or remembered auth domains).
+    #[default]
+    Auto,
+    /// Always attach configured cookies to every request.
+    Always,
+}
+
+impl CookiePolicy {
+    /// Returns the stable CLI/storage string for this policy.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+        }
+    }
+
+    /// Returns the human-readable label for this policy.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (on auth error)",
+            Self::Always => "Always",
+        }
+    }
+
+    /// Parses a cookie policy string into a [`CookiePolicy`].
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "" => Some(Self::Auto),
+            "always" => Some(Self::Always),
+            _ => None,
+        }
+    }
+}
+
+/// Discovered local browser profile selectable for `--cookies-from-browser <browser>:<profile>`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BrowserProfile {
+    pub id: String,
+    pub label: String,
+}
+
+/// Preflight accessibility and health state for a configured [`CookieSource`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum CookieAccessState {
+    Disabled,
+    Ready {
+        #[serde(default)]
+        profiles: Vec<BrowserProfile>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    PermissionDenied {
+        path: String,
+        guidance: String,
+    },
+    NotInstalled {
+        path: String,
+    },
+    FileMissing {
+        path: String,
+    },
+    FileInvalid {
+        path: String,
+        detail: String,
+    },
+    FileReady {
+        path: String,
+        #[serde(default)]
+        domains: Vec<String>,
+        cookie_count: usize,
+        expired_count: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        earliest_expiry_secs: Option<i64>,
+        #[serde(default)]
+        world_readable: bool,
+    },
+}
+
+impl CookieAccessState {
+    /// Returns `true` when the configured cookie source is readable and ready for `yt-dlp`.
+    #[must_use]
+    pub const fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready { .. } | Self::FileReady { .. })
+    }
+
+    /// Returns `true` when OS permissions (such as macOS Full Disk Access) block reading cookies.
+    #[must_use]
+    pub const fn is_permission_denied(&self) -> bool {
+        matches!(self, Self::PermissionDenied { .. })
+    }
+
+    /// Returns a short UI status badge label for this state.
+    #[must_use]
+    pub const fn status_label(&self) -> &'static str {
+        match self {
+            Self::Disabled => "Off",
+            Self::Ready { .. } | Self::FileReady { .. } => "Ready",
+            Self::PermissionDenied { .. } => "Permission needed",
+            Self::NotInstalled { .. } => "Not installed",
+            Self::FileMissing { .. } => "File missing",
+            Self::FileInvalid { .. } => "Invalid file",
+        }
+    }
+}
+
+/// Combined health snapshot for Spool's configured cookie source and policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CookieHealthReport {
+    pub source: CookieSource,
+    pub policy: CookiePolicy,
+    pub status: CookieAccessState,
+    #[serde(default)]
+    pub ad_hoc_signed: bool,
+}
+
 /// External CLI tools supervised by `spool-engine`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -1628,6 +1900,79 @@ mod tests {
                 .ok()
                 .and_then(|j| serde_json::from_str::<HookRecord>(&j).ok()),
             Some(full)
+        );
+    }
+
+    #[test]
+    fn cookie_source_and_policy_round_trip() {
+        assert_eq!(CookieSource::default(), CookieSource::None);
+        assert!(!CookieSource::None.is_configured());
+        assert_eq!(CookieSource::parse_spec("none"), Some(CookieSource::None));
+        assert_eq!(
+            CookieSource::parse_spec("brave"),
+            Some(CookieSource::Browser {
+                browser: BrowserCookies::Brave,
+                profile: None,
+            })
+        );
+        assert_eq!(
+            CookieSource::parse_spec("chrome:Profile 1"),
+            Some(CookieSource::Browser {
+                browser: BrowserCookies::Chrome,
+                profile: Some("Profile 1".to_owned()),
+            })
+        );
+        assert_eq!(
+            CookieSource::parse_spec("file:/tmp/cookies.txt"),
+            Some(CookieSource::File {
+                path: "/tmp/cookies.txt".to_owned(),
+            })
+        );
+        assert_eq!(CookieSource::parse_spec("file:   "), None);
+        assert_eq!(CookieSource::parse_spec("none:Default"), None);
+
+        let browser_src =
+            CookieSource::from_browser(BrowserCookies::Firefox, Some("  ".to_owned()));
+        assert_eq!(browser_src.to_spec_string(), "firefox");
+        assert_eq!(browser_src.profile(), None);
+
+        let prof_src =
+            CookieSource::from_browser(BrowserCookies::Brave, Some("Profile 2".to_owned()));
+        assert_eq!(prof_src.to_spec_string(), "brave:Profile 2");
+        assert_eq!(prof_src.label(), "Brave (Profile 2)");
+
+        let json = serde_json::to_string(&prof_src).ok();
+        assert_eq!(
+            json.and_then(|j| serde_json::from_str::<CookieSource>(&j).ok()),
+            Some(prof_src)
+        );
+
+        assert_eq!(CookiePolicy::default(), CookiePolicy::Auto);
+        for policy in [CookiePolicy::Auto, CookiePolicy::Always] {
+            assert_eq!(CookiePolicy::parse(policy.as_str()), Some(policy));
+        }
+        assert_eq!(CookiePolicy::parse("never"), None);
+
+        let report = CookieHealthReport {
+            source: CookieSource::from_file("/tmp/cookies.txt"),
+            policy: CookiePolicy::Auto,
+            status: CookieAccessState::FileReady {
+                path: "/tmp/cookies.txt".to_owned(),
+                domains: vec!["reddit.com".to_owned()],
+                cookie_count: 3,
+                expired_count: 0,
+                earliest_expiry_secs: Some(1_900_000_000),
+                world_readable: false,
+            },
+            ad_hoc_signed: false,
+        };
+        assert!(report.status.is_ready());
+        assert_eq!(report.status.status_label(), "Ready");
+        assert_eq!(
+            serde_json::to_string(&report)
+                .ok()
+                .and_then(|j| serde_json::from_str::<CookieHealthReport>(&j).ok()),
+            Some(report)
         );
     }
 }
