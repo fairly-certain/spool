@@ -5,7 +5,9 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(target_os = "macos")]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use spool_core::YtdlpErrorClass;
@@ -15,13 +17,17 @@ use spool_protocol::{
 };
 
 use crate::EngineError;
+#[cfg(target_os = "macos")]
 use crate::process::{CommandOutput, CommandSpec, run_command};
 
 /// Maximum size accepted when reading `Local State`, `profiles.ini`, or Netscape `cookies.txt`.
 pub const MAX_COOKIE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
+#[cfg(target_os = "macos")]
 const CODESIGN_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(target_os = "macos")]
 const OPEN_SETTINGS_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(target_os = "macos")]
 const SMALL_CMD_MAX_BYTES: usize = 64 * 1024;
 const CHROMIUM_KEYCHAIN_NOTE: &str = "Chrome, Brave, and Edge may prompt macOS Keychain (Safe Storage) on first use; Firefox needs only Full Disk Access.";
 
