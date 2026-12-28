@@ -15,11 +15,12 @@ use serde::de::DeserializeOwned;
 use spool_core::validate_media_url;
 use spool_engine::{EngineError, InlineMediaMeta, ToolDoctor};
 use spool_protocol::{
-    ApiClipRequest, ApiClipResponse, ApiDoctorResponse, ApiErrorBody, ApiEventsResponse,
-    ApiGrabRequest, ApiHealthResponse, ApiJobResponse, ApiLibraryResponse, ApiMediaDetailResponse,
-    ApiProbeRequest, ApiQueueResponse, ApiTranscriptRequest, ApiTranscriptResponse, BrowserCookies,
-    ClipRecord, HTTP_API_VERSION, JobId, JobRecord, JobState, MediaId, MediaProbe, MediaRecord,
-    Preset, ProgressEvent, ToolKind, TranscriptRecord,
+    ApiClearQueueResponse, ApiClipRequest, ApiClipResponse, ApiDoctorResponse,
+    ApiDoctorUpdateResponse, ApiErrorBody, ApiEventsResponse, ApiGrabRequest, ApiHealthResponse,
+    ApiJobResponse, ApiLibraryResponse, ApiMediaDetailResponse, ApiProbeRequest, ApiQueueResponse,
+    ApiTranscriptRequest, ApiTranscriptResponse, BrowserCookies, ClipId, ClipRecord,
+    HTTP_API_VERSION, JobId, JobRecord, JobState, MediaId, MediaProbe, MediaRecord, Preset,
+    ProgressEvent, ToolKind, TranscriptRecord,
 };
 use spool_store::{EventFilter, SpoolStore, StoreError};
 use uuid::Uuid;
@@ -163,6 +164,14 @@ impl QueueCoordinator {
         }
     }
 
+    fn is_tracked(&self, job_id: JobId) -> bool {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.pending.iter().any(|id| *id == job_id) || inner.active_cancels.contains_key(&job_id)
+    }
+
     fn enqueue(&self, job_id: JobId) -> Result<(), &'static str> {
         let mut inner = self
             .inner
@@ -170,6 +179,11 @@ impl QueueCoordinator {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if inner.closed {
             return Err("server is shutting down");
+        }
+        if inner.pending.iter().any(|id| *id == job_id)
+            || inner.active_cancels.contains_key(&job_id)
+        {
+            return Err("job is already active or pending");
         }
         if inner.pending.len() >= MAX_PENDING_GRABS {
             return Err("grab queue is full");
@@ -866,7 +880,9 @@ fn route_request(
     match (method, path) {
         ("GET", "/v1/health") => handle_health(stream, state),
         ("GET", "/v1/doctor") => handle_doctor(stream, state),
+        ("POST", "/v1/doctor/update") => handle_doctor_update(stream, state),
         ("GET", "/v1/queue") => handle_queue_list(stream, req, state),
+        ("POST", "/v1/queue/clear") => handle_queue_clear(stream, state),
         ("POST", "/v1/grab") => handle_grab(stream, req, state),
         ("POST", "/v1/probe") => handle_probe(stream, req, state),
         ("GET", "/v1/library") => handle_library_list(stream, req, state),
@@ -880,6 +896,14 @@ fn route_request(
                         return Err(HttpError::method_not_allowed());
                     }
                     return handle_queue_cancel(stream, job_id_raw, state);
+                }
+                if let Some(job_id_raw) = rest.strip_suffix("/retry")
+                    && !job_id_raw.contains('/')
+                {
+                    if method != "POST" {
+                        return Err(HttpError::method_not_allowed());
+                    }
+                    return handle_queue_retry(stream, job_id_raw, state);
                 }
             } else if let Some(rest) = path.strip_prefix("/v1/library/") {
                 if let Some(media_id_raw) = rest.strip_suffix("/transcript")
@@ -912,6 +936,14 @@ fn route_request(
                     return Err(HttpError::method_not_allowed());
                 }
                 return handle_media_file(stream, media_id_raw, method == "HEAD", state);
+            } else if let Some(rest) = path.strip_prefix("/v1/clips/")
+                && let Some(clip_id_raw) = rest.strip_suffix("/file")
+                && !clip_id_raw.contains('/')
+            {
+                if method != "GET" && method != "HEAD" {
+                    return Err(HttpError::method_not_allowed());
+                }
+                return handle_clip_file(stream, clip_id_raw, method == "HEAD", state);
             }
 
             Err(HttpError::not_found(format!(
@@ -955,6 +987,12 @@ fn parse_media_id_param(raw: &str) -> Result<MediaId, HttpError> {
     Ok(MediaId(uuid))
 }
 
+fn parse_clip_id_param(raw: &str) -> Result<ClipId, HttpError> {
+    let uuid = Uuid::parse_str(raw.trim())
+        .map_err(|_| HttpError::bad_request(format!("invalid clip_id UUID '{raw}'")))?;
+    Ok(ClipId(uuid))
+}
+
 fn handle_health(stream: &mut TcpStream, state: &SharedState) -> Result<(), HttpError> {
     let store = open_store(state)?;
     let (media_count, _with_transcript) = store
@@ -981,6 +1019,25 @@ fn handle_doctor(stream: &mut TcpStream, state: &SharedState) -> Result<(), Http
     let payload = ApiDoctorResponse {
         all_available,
         tools: report.tools,
+    };
+    write_json_response(stream, 200, "OK", &payload)
+}
+
+fn handle_doctor_update(stream: &mut TcpStream, state: &SharedState) -> Result<(), HttpError> {
+    let ops = open_ops(state)?;
+    let outcome = ops.doctor(true).map_err(ops_err_to_http)?;
+    let all_available = !outcome.tools.is_empty() && outcome.tools.iter().all(|t| t.available);
+    state.tools_ready.store(all_available, Ordering::Relaxed);
+    drop(stream.set_write_timeout(Some(FILE_WRITE_TIMEOUT)));
+    let update_ok = outcome.update.as_ref().is_none_or(|u| u.ok);
+    let payload = ApiDoctorUpdateResponse {
+        ok: update_ok,
+        message: outcome.update.as_ref().and_then(|u| u.output.clone()),
+        error: outcome.update.as_ref().and_then(|u| u.error.clone()),
+        doctor: ApiDoctorResponse {
+            all_available,
+            tools: outcome.tools,
+        },
     };
     write_json_response(stream, 200, "OK", &payload)
 }
@@ -1013,6 +1070,7 @@ fn handle_grab(
     }
 
     let store = open_store(state)?;
+    let cookie_cfg = crate::ops::load_cookie_config(&store, &state.paths.data_dir);
     let created_at = now_ms();
     let job = JobRecord {
         id: JobId::new(),
@@ -1020,7 +1078,7 @@ fn handle_grab(
         preset: payload.preset.unwrap_or(Preset::Best),
         quality: payload.quality,
         output_format: payload.output_format,
-        cookies: BrowserCookies::None,
+        cookies: cookie_cfg.source.browser(),
         state: JobState::Queued,
         source_agent: Some(state.source_agent.clone()),
         media_id: None,
@@ -1101,6 +1159,62 @@ fn handle_queue_cancel(
     }
 }
 
+fn handle_queue_retry(
+    stream: &mut TcpStream,
+    raw_job_id: &str,
+    state: &SharedState,
+) -> Result<(), HttpError> {
+    let job_id = parse_job_id_param(raw_job_id)?;
+    let store = open_store(state)?;
+    let existing = store
+        .get_job(job_id)
+        .map_err(|err| store_err_to_http(&err))?
+        .ok_or_else(|| HttpError::not_found(format!("job not found: {job_id}")))?;
+
+    if !matches!(existing.state, JobState::Failed | JobState::Cancelled) {
+        return Err(HttpError::conflict(format!(
+            "job {job_id} cannot be retried from state {}",
+            existing.state.as_str()
+        )));
+    }
+
+    if state.queue.is_tracked(job_id) {
+        return Err(HttpError::conflict(format!(
+            "job {job_id} is still cleaning up its previous attempt"
+        )));
+    }
+
+    if !state.queue.has_capacity() {
+        return Err(HttpError::service_unavailable("grab queue is full"));
+    }
+
+    let job = store
+        .transition_job(job_id, JobState::Queued, None, None, None, now_ms())
+        .map_err(|err| store_err_to_http(&err))?;
+
+    if let Err(reason) = state.queue.enqueue(job.id) {
+        drop(store.transition_job(job.id, JobState::Failed, None, None, Some(reason), now_ms()));
+        let err = if reason.contains("active or pending") {
+            HttpError::conflict(reason)
+        } else {
+            HttpError::service_unavailable(reason)
+        };
+        return Err(err);
+    }
+
+    notify_desktop(&state.paths);
+    write_json_response(stream, 202, "Accepted", &ApiJobResponse { job })
+}
+
+fn handle_queue_clear(stream: &mut TcpStream, state: &SharedState) -> Result<(), HttpError> {
+    let store = open_store(state)?;
+    let cleared = store
+        .clear_jobs(&[JobState::Completed, JobState::Failed, JobState::Cancelled])
+        .map_err(|err| store_err_to_http(&err))?;
+    notify_desktop(&state.paths);
+    write_json_response(stream, 200, "OK", &ApiClearQueueResponse { cleared })
+}
+
 fn handle_probe(
     stream: &mut TcpStream,
     req: &ParsedRequest,
@@ -1109,7 +1223,7 @@ fn handle_probe(
     let payload: ApiProbeRequest = parse_json_body(req)?;
     let ops = open_ops(state)?;
     let probe: MediaProbe = ops
-        .probe(&payload.url, None, BrowserCookies::None)
+        .probe(&payload.url, None, None)
         .map_err(ops_err_to_http)?;
     write_json_response(stream, 200, "OK", &probe)
 }
@@ -1249,13 +1363,13 @@ fn handle_library_transcript(
         .unwrap_or("en");
     let target = media_id.to_string();
     let outcome = ops
-        .transcript(TranscriptRequest {
+        .transcript(&TranscriptRequest {
             target: &target,
             language,
             format: TranscriptFormat::Json,
             max_chars: None,
             range: None,
-            cookies: BrowserCookies::None,
+            cookie_override: None,
             refresh: payload.refresh,
             from_audio: false,
             transcriber: None,
@@ -1365,25 +1479,51 @@ fn handle_media_file(
         .get_media(media_id)
         .map_err(|err| store_err_to_http(&err))?
         .ok_or_else(|| HttpError::not_found(format!("media item not found: {media_id}")))?;
+    stream_library_file(stream, &media.file_path, "media", head_only, state)
+}
 
+fn handle_clip_file(
+    stream: &mut TcpStream,
+    raw_clip_id: &str,
+    head_only: bool,
+    state: &SharedState,
+) -> Result<(), HttpError> {
+    let clip_id = parse_clip_id_param(raw_clip_id)?;
+    let store = open_store(state)?;
+    let clip = store
+        .get_clip(clip_id)
+        .map_err(|err| store_err_to_http(&err))?
+        .ok_or_else(|| HttpError::not_found(format!("clip not found: {clip_id}")))?;
+    stream_library_file(stream, &clip.file_path, "clip", head_only, state)
+}
+
+fn stream_library_file(
+    stream: &mut TcpStream,
+    file_path: &str,
+    label: &str,
+    head_only: bool,
+    state: &SharedState,
+) -> Result<(), HttpError> {
     let canonical_library_dir = fs::canonicalize(&state.paths.library_dir)
         .map_err(|_| HttpError::not_found("media library directory is unavailable"))?;
-    let canonical_file = fs::canonicalize(&media.file_path)
-        .map_err(|_| HttpError::not_found("media file is unavailable"))?;
+    let canonical_file = fs::canonicalize(file_path)
+        .map_err(|_| HttpError::not_found(format!("{label} file is unavailable")))?;
 
     if !canonical_file.starts_with(&canonical_library_dir) {
-        return Err(HttpError::forbidden(
-            "media file path is outside the library directory",
-        ));
+        return Err(HttpError::forbidden(format!(
+            "{label} file path is outside the library directory"
+        )));
     }
 
-    let mut file = File::open(&canonical_file)
-        .map_err(|_| HttpError::not_found("media file is unavailable"))?;
+    let file = File::open(&canonical_file)
+        .map_err(|_| HttpError::not_found(format!("{label} file is unavailable")))?;
     let metadata = file
         .metadata()
-        .map_err(|_| HttpError::not_found("media file metadata is unavailable"))?;
+        .map_err(|_| HttpError::not_found(format!("{label} file metadata is unavailable")))?;
     if !metadata.is_file() {
-        return Err(HttpError::forbidden("media path is not a regular file"));
+        return Err(HttpError::forbidden(format!(
+            "{label} path is not a regular file"
+        )));
     }
 
     let content_type = mime_type_for_path(&canonical_file);
@@ -1397,8 +1537,9 @@ fn handle_media_file(
         return Ok(());
     }
     if !head_only {
+        let mut limited = file.take(content_length);
         let mut buf = vec![0_u8; FILE_CHUNK_BYTES];
-        while let Ok(read) = file.read(&mut buf) {
+        while let Ok(read) = limited.read(&mut buf) {
             if read == 0 {
                 break;
             }
@@ -1603,6 +1744,34 @@ fn worker_loop(state: &SharedState) {
     }
 }
 
+fn resolve_job_cookies(
+    store: &SpoolStore,
+    data_dir: &Path,
+    job_cookies: BrowserCookies,
+) -> (
+    spool_protocol::CookieSource,
+    spool_protocol::CookiePolicy,
+    Vec<String>,
+) {
+    let cookie_cfg = crate::ops::load_cookie_config(store, data_dir);
+    let has_explicit = crate::ops::has_explicit_cookie_setting(store);
+    let (effective_source, effective_policy) = if has_explicit || cookie_cfg.source.is_configured()
+    {
+        (cookie_cfg.source, cookie_cfg.policy)
+    } else if job_cookies != BrowserCookies::None {
+        (
+            spool_protocol::CookieSource::from_browser(job_cookies, None),
+            spool_protocol::CookiePolicy::Always,
+        )
+    } else {
+        (
+            spool_protocol::CookieSource::None,
+            spool_protocol::CookiePolicy::Auto,
+        )
+    };
+    (effective_source, effective_policy, cookie_cfg.auth_domains)
+}
+
 fn run_grab_job(state: &SharedState, job_id: JobId, cancel: &AtomicBool) {
     let Ok(store) = SpoolStore::open(&state.paths.db_path) else {
         return;
@@ -1665,43 +1834,62 @@ fn run_grab_job(state: &SharedState, job_id: JobId, cancel: &AtomicBool) {
     }
     notify_desktop(&state.paths);
 
+    let (effective_cookie_source, effective_policy, auth_domains) =
+        resolve_job_cookies(&store, &state.paths.data_dir, job.cookies);
+
     let mut entered_downloading = false;
-    let grab_res = spool_engine::grab_url_single_pass(
-        &yt_dlp,
-        job_id,
-        &url,
-        job.preset,
-        job.quality,
-        job.output_format,
-        &state.paths.library_dir,
-        None,
-        js_runtime
-            .as_ref()
-            .map(|(tool, path)| (*tool, path.as_path())),
-        ffmpeg_path.as_deref(),
-        None,
-        job.cookies,
-        Some(info_dir.path()),
-        GRAB_TIMEOUT,
-        Some(cancel),
-        |event| state.queue.update_progress(event),
-        |meta: InlineMediaMeta| {
-            drop(store.update_job_metadata(
+    let grab_res = crate::ops::run_with_cookie_retry(
+        &store,
+        url.as_str(),
+        &effective_cookie_source,
+        effective_policy,
+        &auth_domains,
+        |cookies| {
+            spool_engine::grab_url_single_pass_with_cookie_source(
+                &yt_dlp,
                 job_id,
-                meta.title.as_deref(),
-                meta.uploader.as_deref(),
-                meta.duration_seconds,
+                &url,
+                job.preset,
+                job.quality,
+                job.output_format,
+                &state.paths.library_dir,
                 None,
-                now_ms(),
-            ));
-            if !entered_downloading
-                && store
-                    .transition_job(job_id, JobState::Downloading, None, None, None, now_ms())
-                    .is_ok()
-            {
-                entered_downloading = true;
-                notify_desktop(&state.paths);
-            }
+                js_runtime
+                    .as_ref()
+                    .map(|(tool, path)| (*tool, path.as_path())),
+                ffmpeg_path.as_deref(),
+                None,
+                cookies,
+                Some(info_dir.path()),
+                GRAB_TIMEOUT,
+                Some(cancel),
+                |event| state.queue.update_progress(event),
+                |meta: InlineMediaMeta| {
+                    drop(store.update_job_metadata(
+                        job_id,
+                        meta.title.as_deref(),
+                        meta.uploader.as_deref(),
+                        meta.duration_seconds,
+                        None,
+                        now_ms(),
+                    ));
+                    if !entered_downloading
+                        && store
+                            .transition_job(
+                                job_id,
+                                JobState::Downloading,
+                                None,
+                                None,
+                                None,
+                                now_ms(),
+                            )
+                            .is_ok()
+                    {
+                        entered_downloading = true;
+                        notify_desktop(&state.paths);
+                    }
+                },
+            )
         },
     );
 
@@ -1825,7 +2013,7 @@ fn run_grab_job(state: &SharedState, job_id: JobId, cancel: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spool_protocol::{ClipId, EventKind};
+    use spool_protocol::EventKind;
 
     struct TestServer {
         handle: ServerHandle,
@@ -2126,6 +2314,213 @@ mod tests {
         assert_eq!(err.code, "forbidden");
     }
 
+    fn sample_job(id: JobId, url: &str, state: JobState, error: Option<&str>) -> JobRecord {
+        let ts = now_ms();
+        JobRecord {
+            id,
+            url: url.to_owned(),
+            preset: Preset::Best,
+            quality: None,
+            output_format: None,
+            cookies: BrowserCookies::None,
+            state,
+            source_agent: Some("test-agent".to_owned()),
+            media_id: None,
+            output_path: None,
+            error: error.map(str::to_owned),
+            title: None,
+            uploader: None,
+            duration_seconds: None,
+            thumbnail_path: None,
+            created_at_ms: ts,
+            updated_at_ms: ts,
+        }
+    }
+
+    #[test]
+    fn queue_retry_transitions_failed_and_cancelled_and_rejects_other_states() {
+        let server = TestServer::start(None);
+        let store = SpoolStore::open(&server.paths.db_path).unwrap();
+
+        let missing = JobId::new();
+        let (status, _body) = server.post_json(&format!("/v1/queue/{missing}/retry"), "", None);
+        assert_eq!(status, 404);
+
+        let queued_id = JobId::new();
+        store
+            .insert_job(&sample_job(
+                queued_id,
+                "invalid://queued",
+                JobState::Queued,
+                None,
+            ))
+            .unwrap();
+        let (status, body) = server.post_json(&format!("/v1/queue/{queued_id}/retry"), "", None);
+        assert_eq!(status, 409);
+        let err: ApiErrorBody = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err.code, "conflict");
+
+        let completed_id = JobId::new();
+        store
+            .insert_job(&sample_job(
+                completed_id,
+                "invalid://completed",
+                JobState::Completed,
+                None,
+            ))
+            .unwrap();
+        let (status, _body) =
+            server.post_json(&format!("/v1/queue/{completed_id}/retry"), "", None);
+        assert_eq!(status, 409);
+
+        let failed_id = JobId::new();
+        store
+            .insert_job(&sample_job(
+                failed_id,
+                "invalid://failed",
+                JobState::Failed,
+                Some("boom"),
+            ))
+            .unwrap();
+        let (status, body) = server.post_json(&format!("/v1/queue/{failed_id}/retry"), "", None);
+        assert_eq!(status, 202);
+        let retried: ApiJobResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(retried.job.id, failed_id);
+        assert_eq!(retried.job.state, JobState::Queued);
+        assert_eq!(retried.job.error, None);
+
+        let cancelled_id = JobId::new();
+        store
+            .insert_job(&sample_job(
+                cancelled_id,
+                "invalid://cancelled",
+                JobState::Cancelled,
+                None,
+            ))
+            .unwrap();
+        let (status, body) = server.post_json(&format!("/v1/queue/{cancelled_id}/retry"), "", None);
+        assert_eq!(status, 202);
+        let retried: ApiJobResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(retried.job.id, cancelled_id);
+        assert_eq!(retried.job.state, JobState::Queued);
+    }
+
+    #[test]
+    fn queue_clear_removes_only_finished_jobs() {
+        let server = TestServer::start(None);
+        let store = SpoolStore::open(&server.paths.db_path).unwrap();
+
+        let completed_id = JobId::new();
+        let failed_id = JobId::new();
+        let cancelled_id = JobId::new();
+        let queued_id = JobId::new();
+        let active_id = JobId::new();
+
+        for (id, state) in [
+            (completed_id, JobState::Completed),
+            (failed_id, JobState::Failed),
+            (cancelled_id, JobState::Cancelled),
+            (queued_id, JobState::Queued),
+            (active_id, JobState::Downloading),
+        ] {
+            store
+                .insert_job(&sample_job(id, "invalid://job", state, None))
+                .unwrap();
+        }
+
+        let (status, body) = server.post_json("/v1/queue/clear", "", None);
+        assert_eq!(status, 200);
+        let cleared: ApiClearQueueResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(cleared.cleared, 3);
+
+        assert!(store.get_job(completed_id).unwrap().is_none());
+        assert!(store.get_job(failed_id).unwrap().is_none());
+        assert!(store.get_job(cancelled_id).unwrap().is_none());
+        assert!(store.get_job(queued_id).unwrap().is_some());
+        assert!(store.get_job(active_id).unwrap().is_some());
+    }
+
+    #[test]
+    fn clip_file_streams_and_rejects_traversal_and_missing_head() {
+        let server = TestServer::start(None);
+        let store = SpoolStore::open(&server.paths.db_path).unwrap();
+
+        let media_id = MediaId::new();
+        let media_file = server.paths.library_dir.join("source.mp4");
+        spool_store::durable::write_atomic(&media_file, b"source-bytes").unwrap();
+        store
+            .insert_media(&sample_media(media_id, "Source", &media_file))
+            .unwrap();
+
+        let good_clip_id = ClipId::new();
+        let good_clip_file = server.paths.library_dir.join("segment.mp4");
+        let clip_payload = b"clip-content-bytes-67890";
+        spool_store::durable::write_atomic(&good_clip_file, clip_payload).unwrap();
+        store
+            .insert_clip(&ClipRecord {
+                id: good_clip_id,
+                media_id,
+                start_seconds: 10,
+                end_seconds: 20,
+                file_path: good_clip_file.display().to_string(),
+                created_at_ms: now_ms(),
+            })
+            .unwrap();
+
+        let req = format!("GET /v1/clips/{good_clip_id}/file HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let (status, headers, body) = server.send_raw(req.as_bytes());
+        assert_eq!(status, 200);
+        assert_eq!(body, clip_payload);
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "content-type" && v == "video/mp4")
+        );
+
+        let head_req =
+            format!("HEAD /v1/clips/{good_clip_id}/file HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let (status, headers, body) = server.send_raw(head_req.as_bytes());
+        assert_eq!(status, 200);
+        assert!(body.is_empty());
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "content-length" && v == &clip_payload.len().to_string())
+        );
+
+        // Escape outside library_dir must return 403.
+        let outside_clip_file = server.paths.data_dir.join("escape-clip.mp4");
+        spool_store::durable::write_atomic(&outside_clip_file, b"secret").unwrap();
+        let bad_clip_id = ClipId::new();
+        store
+            .insert_clip(&ClipRecord {
+                id: bad_clip_id,
+                media_id,
+                start_seconds: 0,
+                end_seconds: 5,
+                file_path: outside_clip_file.display().to_string(),
+                created_at_ms: now_ms(),
+            })
+            .unwrap();
+
+        let (status, body) = server.get(&format!("/v1/clips/{bad_clip_id}/file"), None);
+        assert_eq!(status, 403);
+        let err: ApiErrorBody = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err.code, "forbidden");
+
+        // HEAD on missing clip returns bodyless 404.
+        let missing_clip_id = ClipId::new();
+        let missing_head =
+            format!("HEAD /v1/clips/{missing_clip_id}/file HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let (status, _headers, body) = server.send_raw(missing_head.as_bytes());
+        assert_eq!(status, 404);
+        assert!(body.is_empty());
+
+        // Invalid UUID returns 400.
+        let (status, _body) = server.get("/v1/clips/not-a-uuid/file", None);
+        assert_eq!(status, 400);
+    }
+
     #[test]
     fn oversized_body_chunked_and_missing_content_length_rejected() {
         let server = TestServer::start(None);
@@ -2146,6 +2541,43 @@ mod tests {
         let chunked = "POST /v1/probe HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
         let (status, _body) = server.send_raw(chunked.as_bytes()).pipe_status_body();
         assert_eq!(status, 400);
+    }
+
+    #[test]
+    fn resolve_job_cookies_respects_explicit_none_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SpoolStore::open(dir.path().join("spool.sqlite")).unwrap();
+
+        // When ui.cookies is absent, legacy job.cookies still falls back with Always policy.
+        let (src, policy, _) = resolve_job_cookies(&store, dir.path(), BrowserCookies::Firefox);
+        assert_eq!(
+            src,
+            spool_protocol::CookieSource::from_browser(BrowserCookies::Firefox, None)
+        );
+        assert_eq!(policy, spool_protocol::CookiePolicy::Always);
+
+        // When ui.cookies is explicitly "none" (e.g. after `spool cookies clear`),
+        // job.cookies must NOT be reactivated.
+        store
+            .set_setting(crate::ops::SETTING_UI_COOKIES, "none", now_ms())
+            .unwrap();
+        let (src, policy, _) = resolve_job_cookies(&store, dir.path(), BrowserCookies::Firefox);
+        assert_eq!(src, spool_protocol::CookieSource::None);
+        assert_eq!(policy, spool_protocol::CookiePolicy::Auto);
+
+        // Explicit saved browser overrides job.cookies as well.
+        store
+            .set_setting(crate::ops::SETTING_UI_COOKIES, "brave", now_ms())
+            .unwrap();
+        store
+            .set_setting(crate::ops::SETTING_UI_COOKIE_POLICY, "always", now_ms())
+            .unwrap();
+        let (src, policy, _) = resolve_job_cookies(&store, dir.path(), BrowserCookies::Firefox);
+        assert_eq!(
+            src,
+            spool_protocol::CookieSource::from_browser(BrowserCookies::Brave, None)
+        );
+        assert_eq!(policy, spool_protocol::CookiePolicy::Always);
     }
 
     trait StatusBodyExt {
