@@ -4,7 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use spool_protocol::{
-    BrowserCookies, EventKind, HookId, HookRecord, JobState, OutputFormat, Preset, ProgressEvent,
+    BrowserCookies, BrowserProfile, CookieAccessState, CookieHealthReport, CookiePolicy,
+    CookieSource, EventKind, HookId, HookRecord, JobState, OutputFormat, Preset, ProgressEvent,
     SubscriptionId, SubscriptionRecord, ToolKind, TranscriptRecord, VideoQuality,
 };
 
@@ -780,4 +781,337 @@ fn hook_validation_preserves_invalid_input_and_updates_sidebar_count() {
     }];
     assert!(state.apply_backend_event(BackendEvent::HooksUpdated(updated), None));
     assert_eq!(state.sidebar_counts().enabled_hooks_count, 1);
+}
+
+#[test]
+fn cookie_source_profile_policy_and_open_cookie_settings() {
+    let mut state = scene_queue_active();
+    let (mock, cmd_rx, _evt_tx) = BackendHandle::mock();
+    state.set_backend_for_test(mock);
+
+    // Switch to Chrome and simulate discovered profiles.
+    state.set_cookies_by_label("Chrome");
+    assert_eq!(
+        state.cookie_source,
+        CookieSource::Browser {
+            browser: BrowserCookies::Chrome,
+            profile: None,
+        }
+    );
+    assert_eq!(state.cookie_source_label(), "Chrome");
+    assert_eq!(state.cookie_profile_label(), "Auto (most recent)");
+
+    // Drain SaveSetting(cookies), SaveSetting(profile), CheckCookieAccess.
+    assert!(matches!(
+        cmd_rx.try_recv().unwrap(),
+        BackendCommand::SaveSetting { key, value } if key == "ui.cookies" && value == "chrome"
+    ));
+    assert!(matches!(
+        cmd_rx.try_recv().unwrap(),
+        BackendCommand::SaveSetting { key, value } if key == "ui.cookie_profile" && value.is_empty()
+    ));
+    assert!(matches!(
+        cmd_rx.try_recv().unwrap(),
+        BackendCommand::CheckCookieAccess { .. }
+    ));
+
+    let health = CookieHealthReport {
+        source: state.cookie_source.clone(),
+        policy: CookiePolicy::Auto,
+        status: CookieAccessState::Ready {
+            profiles: vec![
+                BrowserProfile {
+                    id: "Default".to_owned(),
+                    label: "Personal".to_owned(),
+                },
+                BrowserProfile {
+                    id: "Profile 2".to_owned(),
+                    label: "Work".to_owned(),
+                },
+            ],
+            note: None,
+        },
+        ad_hoc_signed: false,
+    };
+    assert!(state.apply_backend_event(BackendEvent::CookieHealth(health), None));
+    assert_eq!(
+        state.cookie_profile_options(),
+        vec!["Auto (most recent)", "Personal", "Work"]
+    );
+
+    // Selecting profile by label persists its profile ID.
+    state.set_cookie_profile_by_label("Work");
+    assert_eq!(
+        state.cookie_source,
+        CookieSource::Browser {
+            browser: BrowserCookies::Chrome,
+            profile: Some("Profile 2".to_owned()),
+        }
+    );
+    assert_eq!(state.cookie_profile_label(), "Work");
+    assert!(matches!(
+        cmd_rx.try_recv().unwrap(),
+        BackendCommand::SaveSetting { key, value } if key == "ui.cookie_profile" && value == "Profile 2"
+    ));
+    assert!(matches!(
+        cmd_rx.try_recv().unwrap(),
+        BackendCommand::CheckCookieAccess { .. }
+    ));
+
+    // Switching policy to Always persists and re-checks.
+    state.set_cookie_policy_by_label("Always");
+    assert_eq!(state.cookie_policy, CookiePolicy::Always);
+    assert_eq!(state.cookie_policy_label(), "Always");
+    assert!(matches!(
+        cmd_rx.try_recv().unwrap(),
+        BackendCommand::SaveSetting { key, value } if key == "ui.cookie_policy" && value == "always"
+    ));
+    assert!(matches!(
+        cmd_rx.try_recv().unwrap(),
+        BackendCommand::CheckCookieAccess {
+            policy: CookiePolicy::Always,
+            ..
+        }
+    ));
+
+    // New cookie dropdown flags close on close_selects().
+    state.cookie_profile_select_open = true;
+    state.cookie_policy_select_open = true;
+    assert!(state.any_select_open());
+    state.close_selects();
+    assert!(!state.any_select_open());
+
+    // Switch to cookies.txt file mode and import/clear.
+    state.set_cookies_by_label("cookies.txt file");
+    assert!(state.cookie_file_draft);
+    assert_eq!(state.cookie_source, CookieSource::None);
+    assert_eq!(state.selected_cookies, BrowserCookies::None);
+    assert_eq!(state.cookie_source_label(), "cookies.txt file");
+    assert!(matches!(
+        cmd_rx.try_recv().unwrap(),
+        BackendCommand::SaveSetting { key, value } if key == "ui.cookies" && value == "none"
+    ));
+    assert!(matches!(
+        cmd_rx.try_recv().unwrap(),
+        BackendCommand::SaveSetting { key, value } if key == "ui.cookie_profile" && value.is_empty()
+    ));
+
+    // Backend confirmation of disabled browser keeps draft mode visible.
+    state.apply_backend_event(
+        BackendEvent::CookieHealth(CookieHealthReport {
+            source: CookieSource::None,
+            policy: CookiePolicy::Always,
+            status: CookieAccessState::Disabled,
+            ad_hoc_signed: false,
+        }),
+        None,
+    );
+    assert!(state.cookie_file_draft);
+    assert_eq!(state.cookie_source_label(), "cookies.txt file");
+
+    state.cookie_file_input = rune::TextEdit::new("/tmp/test-cookies.txt");
+    state.import_cookie_file_from_input();
+    // Import must not optimistically commit the raw input path.
+    assert_eq!(state.cookie_source, CookieSource::None);
+    assert!(matches!(
+        cmd_rx.try_recv().unwrap(),
+        BackendCommand::ImportCookieFile { src_path }
+            if src_path.as_os_str() == "/tmp/test-cookies.txt"
+    ));
+
+    // Backend commits the managed path once import succeeds.
+    state.apply_backend_event(
+        BackendEvent::CookieHealth(CookieHealthReport {
+            source: CookieSource::File {
+                path: "/managed/cookies.txt".to_owned(),
+            },
+            policy: CookiePolicy::Always,
+            status: CookieAccessState::FileReady {
+                path: "/managed/cookies.txt".to_owned(),
+                domains: vec!["youtube.com".to_owned()],
+                cookie_count: 3,
+                expired_count: 0,
+                earliest_expiry_secs: None,
+                world_readable: false,
+            },
+            ad_hoc_signed: false,
+        }),
+        None,
+    );
+    assert!(!state.cookie_file_draft);
+    assert_eq!(
+        state.cookie_source,
+        CookieSource::File {
+            path: "/managed/cookies.txt".to_owned(),
+        }
+    );
+    assert_eq!(state.cookie_file_input.text, "/managed/cookies.txt");
+
+    state.clear_cookie_file();
+    assert!(!state.cookie_file_draft);
+    assert!(matches!(
+        cmd_rx.try_recv().unwrap(),
+        BackendCommand::ClearCookieFile
+    ));
+    // Clear waits for backend confirmation before resetting cookie_source.
+    assert_eq!(
+        state.cookie_source,
+        CookieSource::File {
+            path: "/managed/cookies.txt".to_owned(),
+        }
+    );
+    state.apply_backend_event(
+        BackendEvent::CookieHealth(CookieHealthReport {
+            source: CookieSource::None,
+            policy: CookiePolicy::Always,
+            status: CookieAccessState::Disabled,
+            ad_hoc_signed: false,
+        }),
+        None,
+    );
+    assert_eq!(state.cookie_source, CookieSource::None);
+    assert!(state.cookie_file_input.text.is_empty());
+
+    // open_cookie_settings navigates to Tools and triggers CheckCookieAccess.
+    state.set_section(Section::QueueFailed);
+    state.open_cookie_settings();
+    assert_eq!(state.section, Section::Tools);
+    assert!(matches!(
+        cmd_rx.try_recv().unwrap(),
+        BackendCommand::CheckCookieAccess { .. }
+    ));
+}
+
+#[test]
+fn selecting_cookie_file_mode_disables_previous_browser_and_keeps_draft() {
+    let mut state = scene_queue_active();
+    let (mock, cmd_rx, _evt_tx) = BackendHandle::mock();
+    state.set_backend_for_test(mock);
+
+    state.set_cookies_by_label("Brave");
+    assert_eq!(state.selected_cookies, BrowserCookies::Brave);
+    while cmd_rx.try_recv().is_ok() {}
+
+    assert!(state.cookie_file_input.text.is_empty());
+    state.set_cookies_by_label("cookies.txt file");
+
+    assert!(state.cookie_file_draft);
+    assert_eq!(state.cookie_source_label(), "cookies.txt file");
+    assert_eq!(state.cookie_source, CookieSource::None);
+    assert_eq!(state.selected_cookies, BrowserCookies::None);
+    assert!(matches!(
+        cmd_rx.try_recv().unwrap(),
+        BackendCommand::SaveSetting { key, value } if key == "ui.cookies" && value == "none"
+    ));
+    assert!(matches!(
+        cmd_rx.try_recv().unwrap(),
+        BackendCommand::SaveSetting { key, value } if key == "ui.cookie_profile" && value.is_empty()
+    ));
+    assert!(cmd_rx.try_recv().is_err());
+
+    // Switching back to a browser clears draft mode.
+    state.set_cookies_by_label("No cookies");
+    assert!(!state.cookie_file_draft);
+    assert_eq!(state.cookie_source_label(), "No cookies");
+}
+
+#[test]
+fn cookie_import_commits_managed_path_and_failure_keeps_persisted_state() {
+    let mut state = scene_queue_active();
+    let (mock, cmd_rx, _evt_tx) = BackendHandle::mock();
+    state.set_backend_for_test(mock);
+
+    // Failed import from draft mode leaves state at persisted None and keeps input text.
+    state.set_cookies_by_label("cookies.txt file");
+    while cmd_rx.try_recv().is_ok() {}
+
+    state.cookie_file_input = rune::TextEdit::new("/tmp/bad-export.txt");
+    state.import_cookie_file_from_input();
+    assert_eq!(state.cookie_source, CookieSource::None);
+    assert!(matches!(
+        cmd_rx.try_recv().unwrap(),
+        BackendCommand::ImportCookieFile { src_path }
+            if src_path.as_os_str() == "/tmp/bad-export.txt"
+    ));
+    state.apply_backend_event(
+        BackendEvent::Error("Failed to import cookie file: invalid format".to_owned()),
+        None,
+    );
+    state.apply_backend_event(
+        BackendEvent::CookieHealth(CookieHealthReport {
+            source: CookieSource::None,
+            policy: CookiePolicy::Auto,
+            status: CookieAccessState::Disabled,
+            ad_hoc_signed: false,
+        }),
+        None,
+    );
+    assert_eq!(state.cookie_source, CookieSource::None);
+    assert!(state.cookie_file_draft);
+    assert_eq!(state.cookie_file_input.text, "/tmp/bad-export.txt");
+
+    // Successful import commits the managed path, not the raw export path.
+    let managed = "/Users/test/.local/share/spool/cookies.txt".to_owned();
+    state.cookie_file_input = rune::TextEdit::new("/tmp/raw-export.txt");
+    state.import_cookie_file_from_input();
+    assert_eq!(state.cookie_source, CookieSource::None);
+    assert!(matches!(
+        cmd_rx.try_recv().unwrap(),
+        BackendCommand::ImportCookieFile { src_path }
+            if src_path.as_os_str() == "/tmp/raw-export.txt"
+    ));
+    let ready_report = CookieHealthReport {
+        source: CookieSource::File {
+            path: managed.clone(),
+        },
+        policy: CookiePolicy::Auto,
+        status: CookieAccessState::FileReady {
+            path: managed.clone(),
+            domains: vec!["youtube.com".to_owned()],
+            cookie_count: 5,
+            expired_count: 0,
+            earliest_expiry_secs: None,
+            world_readable: false,
+        },
+        ad_hoc_signed: false,
+    };
+    assert!(state.apply_backend_event(BackendEvent::CookieHealth(ready_report.clone()), None));
+    assert!(!state.cookie_file_draft);
+    assert_eq!(
+        state.cookie_source,
+        CookieSource::File {
+            path: managed.clone(),
+        }
+    );
+    assert_eq!(state.cookie_file_input.text, managed);
+
+    // Changing policy checks the committed managed path, never the raw pending input box.
+    state.cookie_file_input = rune::TextEdit::new("/tmp/pending-export.txt");
+    state.set_cookie_policy_by_label("Always");
+    assert!(matches!(
+        cmd_rx.try_recv().unwrap(),
+        BackendCommand::SaveSetting { key, value } if key == "ui.cookie_policy" && value == "always"
+    ));
+    assert!(matches!(
+        cmd_rx.try_recv().unwrap(),
+        BackendCommand::CheckCookieAccess {
+            source: CookieSource::File { path },
+            policy: CookiePolicy::Always,
+        } if path == managed
+    ));
+
+    // A failed import while managed cookies are active keeps the managed path committed.
+    state.import_cookie_file_from_input();
+    assert!(matches!(
+        cmd_rx.try_recv().unwrap(),
+        BackendCommand::ImportCookieFile { src_path }
+            if src_path.as_os_str() == "/tmp/pending-export.txt"
+    ));
+    state.apply_backend_event(
+        BackendEvent::Error("Failed to import cookie file: missing".to_owned()),
+        None,
+    );
+    state.apply_backend_event(BackendEvent::CookieHealth(ready_report), None);
+    assert_eq!(state.cookie_source, CookieSource::File { path: managed });
+    assert_eq!(state.cookie_file_input.text, "/tmp/pending-export.txt");
 }

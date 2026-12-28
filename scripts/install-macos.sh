@@ -207,6 +207,7 @@ PLIST
 
 echo "Signing $APP_NAME ($CODESIGN_IDENTITY)..."
 if [[ "$CODESIGN_IDENTITY" == "-" ]]; then
+  echo "Warning: ad-hoc signing ('-') does not preserve macOS Full Disk Access across rebuilds; install a local dev cert or Developer ID to keep browser cookie permissions." >&2
   codesign --force --deep --identifier "$BUNDLE_ID" --sign "-" "$STAGED_APP" >/dev/null
 else
   codesign --force --deep --options runtime --identifier "$BUNDLE_ID" --sign "$CODESIGN_IDENTITY" "$STAGED_APP" >/dev/null

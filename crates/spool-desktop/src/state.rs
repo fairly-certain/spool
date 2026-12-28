@@ -8,14 +8,15 @@ use rune::{ColorScheme, Image, TextEdit};
 use spool_core::{parse_timestamp_seconds, validate_clip_range, validate_media_url};
 use spool_engine::validate_hook_command;
 use spool_protocol::{
-    BrowserCookies, ClipRecord, EventKind, HookId, HookRecord, JobId, JobRecord, JobState, MediaId,
-    MediaRecord, MediaSummaryMeta, OutputFormat, Preset, ProgressEvent, SpoolEvent, SubscriptionId,
+    BrowserCookies, ClipRecord, CookieAccessState, CookieHealthReport, CookiePolicy, CookieSource,
+    EventKind, HookId, HookRecord, JobId, JobRecord, JobState, MediaId, MediaRecord,
+    MediaSummaryMeta, OutputFormat, Preset, ProgressEvent, SpoolEvent, SubscriptionId,
     SubscriptionRecord, ToolStatus, TranscriptRecord, VideoQuality,
 };
 
 use crate::backend::{
-    BackendCommand, BackendEvent, BackendHandle, SETTING_APPEARANCE, SETTING_COOKIES,
-    SETTING_FORMAT, SETTING_QUALITY, SETTING_TRANSCRIBER,
+    BackendCommand, BackendEvent, BackendHandle, SETTING_APPEARANCE, SETTING_COOKIE_POLICY,
+    SETTING_COOKIE_PROFILE, SETTING_COOKIES, SETTING_FORMAT, SETTING_QUALITY, SETTING_TRANSCRIBER,
 };
 
 pub(crate) const TRANSCRIPT_SNIPPET_CHARS: usize = 240;
@@ -169,6 +170,21 @@ pub(crate) const COOKIES_OPTIONS: [(BrowserCookies, &str); 6] = [
     (BrowserCookies::Edge, "Edge"),
 ];
 
+pub(crate) const COOKIE_FILE_LABEL: &str = "cookies.txt file";
+pub(crate) const COOKIE_PROFILE_AUTO_LABEL: &str = "Auto (most recent)";
+
+pub(crate) const COOKIE_SOURCE_LABELS: &[&str] = &[
+    "No cookies",
+    "Brave",
+    "Chrome",
+    "Firefox",
+    "Safari",
+    "Edge",
+    COOKIE_FILE_LABEL,
+];
+
+pub(crate) const COOKIE_POLICY_LABELS: &[&str] = &["Auto (on auth error)", "Always"];
+
 /// Lazily loaded transcript, pre-computed snippet, and clips for a single media item.
 #[derive(Debug, Clone)]
 pub(crate) struct MediaDetails {
@@ -218,12 +234,20 @@ pub(crate) struct AppState {
     pub(crate) selected_quality: VideoQuality,
     pub(crate) selected_format: OutputFormat,
     pub(crate) selected_cookies: BrowserCookies,
+    pub(crate) cookie_source: CookieSource,
+    pub(crate) cookie_policy: CookiePolicy,
+    pub(crate) cookie_health: CookieHealthReport,
     pub(crate) selected_transcriber: LocalTranscriber,
     pub(crate) quality_select_open: bool,
     pub(crate) format_select_open: bool,
     pub(crate) cookies_select_open: bool,
+    pub(crate) cookie_profile_select_open: bool,
+    pub(crate) cookie_policy_select_open: bool,
     pub(crate) transcriber_select_open: bool,
     pub(crate) hook_event_select_open: bool,
+    pub(crate) cookie_file_input: TextEdit,
+    pub(crate) cookie_file_draft: bool,
+    cookie_file_import_pending: bool,
     pub(crate) inspector_open: bool,
     pub(crate) search_query: TextEdit,
     pub(crate) clip_from_input: TextEdit,
@@ -285,12 +309,25 @@ impl Default for AppState {
             selected_quality: VideoQuality::Best,
             selected_format: OutputFormat::Mp4,
             selected_cookies: BrowserCookies::None,
+            cookie_source: CookieSource::None,
+            cookie_policy: CookiePolicy::Auto,
+            cookie_health: CookieHealthReport {
+                source: CookieSource::None,
+                policy: CookiePolicy::Auto,
+                status: CookieAccessState::Disabled,
+                ad_hoc_signed: false,
+            },
             selected_transcriber: LocalTranscriber::Off,
             quality_select_open: false,
             format_select_open: false,
             cookies_select_open: false,
+            cookie_profile_select_open: false,
+            cookie_policy_select_open: false,
             transcriber_select_open: false,
             hook_event_select_open: false,
+            cookie_file_input: TextEdit::default(),
+            cookie_file_draft: false,
+            cookie_file_import_pending: false,
             inspector_open: false,
             search_query: TextEdit::default(),
             clip_from_input: TextEdit::default(),
@@ -375,8 +412,17 @@ impl AppState {
     ) -> bool {
         match event {
             BackendEvent::SettingsLoaded(settings) => {
-                if let Some(cookies) = settings.cookies {
-                    self.selected_cookies = cookies;
+                self.cookie_source = settings.cookie_source;
+                self.selected_cookies = settings
+                    .cookies
+                    .unwrap_or_else(|| self.cookie_source.browser());
+                self.cookie_policy = settings.cookie_policy;
+                self.cookie_health = settings.cookie_health;
+                if let CookieSource::File { ref path } = self.cookie_source {
+                    self.cookie_file_draft = false;
+                    if self.cookie_file_input.text.is_empty() {
+                        self.cookie_file_input = TextEdit::new(path);
+                    }
                 }
                 if let Some(quality) = settings.quality {
                     self.selected_quality = quality;
@@ -392,6 +438,66 @@ impl AppState {
                 }
                 self.sync_preset();
                 true
+            }
+            BackendEvent::CookieHealth(report) => {
+                let source_changed = self.cookie_source != report.source;
+                let health_changed = self.cookie_health != report;
+                let policy_changed = self.cookie_policy != report.policy;
+                let browser_changed = self.selected_cookies != report.source.browser();
+                let draft_was_active = self.cookie_file_draft;
+                let import_pending = self.cookie_file_import_pending;
+
+                self.cookie_source = report.source.clone();
+                self.cookie_policy = report.policy;
+                self.selected_cookies = report.source.browser();
+                self.cookie_health = report;
+
+                let mut input_changed = false;
+                match &self.cookie_source {
+                    CookieSource::File { path } => {
+                        self.cookie_file_draft = false;
+                        if self.cookie_health.status.is_ready()
+                            && (import_pending || source_changed)
+                        {
+                            let managed = if let CookieAccessState::FileReady {
+                                path: ready_path,
+                                ..
+                            } = &self.cookie_health.status
+                            {
+                                ready_path.as_str()
+                            } else {
+                                path.as_str()
+                            };
+                            if self.cookie_file_input.text != managed {
+                                self.cookie_file_input = TextEdit::new(managed);
+                                input_changed = true;
+                            }
+                        }
+                        if import_pending {
+                            self.cookie_file_import_pending = false;
+                        }
+                    }
+                    CookieSource::Browser { .. } => {
+                        self.cookie_file_draft = false;
+                        self.cookie_file_import_pending = false;
+                    }
+                    CookieSource::None => {
+                        if !self.cookie_file_draft && !self.cookie_file_input.text.is_empty() {
+                            self.cookie_file_input = TextEdit::default();
+                            input_changed = true;
+                        }
+                        if import_pending {
+                            self.cookie_file_import_pending = false;
+                        }
+                    }
+                }
+
+                source_changed
+                    || health_changed
+                    || policy_changed
+                    || browser_changed
+                    || draft_was_active != self.cookie_file_draft
+                    || input_changed
             }
             BackendEvent::Loaded(snapshot) => {
                 if snapshot.seq < self.last_snapshot_seq {
@@ -702,6 +808,7 @@ impl AppState {
                 changed
             }
             BackendEvent::Error(err) => {
+                self.cookie_file_import_pending = false;
                 let changed = self.error.as_deref() != Some(err.as_str()) || self.notice.is_some();
                 self.error = Some(err);
                 self.notice = None;
@@ -816,11 +923,25 @@ impl AppState {
         self.ensure_selection();
     }
 
+    /// Returns `true` when any dropdown select menu is currently open.
+    #[must_use]
+    pub(crate) const fn any_select_open(&self) -> bool {
+        self.quality_select_open
+            || self.format_select_open
+            || self.cookies_select_open
+            || self.cookie_profile_select_open
+            || self.cookie_policy_select_open
+            || self.transcriber_select_open
+            || self.hook_event_select_open
+    }
+
     /// Closes all dropdown select menus.
     pub(crate) const fn close_selects(&mut self) {
         self.quality_select_open = false;
         self.format_select_open = false;
         self.cookies_select_open = false;
+        self.cookie_profile_select_open = false;
+        self.cookie_policy_select_open = false;
         self.transcriber_select_open = false;
         self.hook_event_select_open = false;
     }
@@ -859,7 +980,6 @@ impl AppState {
                 preset: self.selected_preset,
                 quality: self.selected_quality,
                 output_format: self.selected_format,
-                cookies: self.selected_cookies,
             });
             self.set_section(Section::QueueActive);
             self.notice = Some("Re-downloading missing media item...".to_owned());
@@ -1051,19 +1171,155 @@ impl AppState {
     /// Sets the selected browser cookie source from index and persists it.
     pub(crate) fn set_cookies_index(&mut self, idx: usize) {
         if let Some((cookies, _)) = COOKIES_OPTIONS.get(idx) {
-            self.selected_cookies = *cookies;
-            self.save_setting(SETTING_COOKIES, self.selected_cookies.as_str());
+            self.set_cookie_source_browser(*cookies);
         }
     }
 
-    /// Sets the selected browser cookie source from a dropdown display label.
+    /// Sets the active cookie source (browser or `cookies.txt file`) from a dropdown label.
     pub(crate) fn set_cookies_by_label(&mut self, label: &str) {
+        if label == COOKIE_FILE_LABEL {
+            self.select_cookie_file_mode();
+            return;
+        }
         if let Some(idx) = COOKIES_OPTIONS.iter().position(|(_, l)| *l == label) {
             self.set_cookies_index(idx);
         }
     }
 
+    /// Switches cookie source to a browser (or `None`), clears profile, persists, and re-checks.
+    pub(crate) fn set_cookie_source_browser(&mut self, browser: BrowserCookies) {
+        self.cookie_file_draft = false;
+        self.cookie_file_import_pending = false;
+        self.selected_cookies = browser;
+        self.cookie_source = CookieSource::from_browser(browser, None);
+        self.save_setting(SETTING_COOKIES, browser.as_str());
+        self.save_setting(SETTING_COOKIE_PROFILE, "");
+        self.check_cookie_access();
+    }
+
+    /// Switches cookie source to Netscape `cookies.txt` draft mode and disables any active browser.
+    pub(crate) fn select_cookie_file_mode(&mut self) {
+        if matches!(self.cookie_source, CookieSource::File { .. }) {
+            return;
+        }
+        self.cookie_file_draft = true;
+        self.selected_cookies = BrowserCookies::None;
+        self.cookie_source = CookieSource::None;
+        self.cookie_health = CookieHealthReport {
+            source: CookieSource::None,
+            policy: self.cookie_policy,
+            status: CookieAccessState::Disabled,
+            ad_hoc_signed: self.cookie_health.ad_hoc_signed,
+        };
+        self.save_setting(SETTING_COOKIES, "none");
+        self.save_setting(SETTING_COOKIE_PROFILE, "");
+    }
+
+    /// Sets the selected browser profile from a dropdown label, persists it, and re-checks.
+    pub(crate) fn set_cookie_profile_by_label(&mut self, label: &str) {
+        let CookieSource::Browser { browser, .. } = self.cookie_source else {
+            return;
+        };
+        let profile = if label == COOKIE_PROFILE_AUTO_LABEL {
+            None
+        } else if let CookieAccessState::Ready { profiles, .. } = &self.cookie_health.status {
+            profiles
+                .iter()
+                .find(|p| p.label == label || p.id == label)
+                .map(|p| p.id.clone())
+                .or_else(|| {
+                    let trimmed = label.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                })
+        } else {
+            let trimmed = label.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        self.cookie_source = CookieSource::from_browser(browser, profile.clone());
+        self.save_setting(SETTING_COOKIE_PROFILE, profile.as_deref().unwrap_or(""));
+        self.check_cookie_access();
+    }
+
+    /// Sets the cookie attachment policy (`Auto` or `Always`), persists it, and re-checks.
+    pub(crate) fn set_cookie_policy_by_label(&mut self, label: &str) {
+        let policy = if label == CookiePolicy::Always.label() {
+            CookiePolicy::Always
+        } else {
+            CookiePolicy::Auto
+        };
+        self.cookie_policy = policy;
+        self.save_setting(SETTING_COOKIE_POLICY, policy.as_str());
+        self.check_cookie_access();
+    }
+
+    /// Dispatches a preflight cookie accessibility check to the backend.
+    pub(crate) fn check_cookie_access(&mut self) {
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::CheckCookieAccess {
+                source: self.cookie_source.clone(),
+                policy: self.cookie_policy,
+            });
+        }
+    }
+
+    /// Opens macOS System Settings directly on the Full Disk Access pane.
+    pub(crate) fn open_full_disk_access_settings(&mut self) {
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::OpenFullDiskAccessSettings);
+        } else {
+            self.notice = Some("Preview mode: Full Disk Access settings not opened.".to_owned());
+        }
+    }
+
+    /// Imports the Netscape `cookies.txt` file typed into `cookie_file_input`.
+    pub(crate) fn import_cookie_file_from_input(&mut self) {
+        let expanded = expand_home_prefix(&self.cookie_file_input.text);
+        if expanded.is_empty() {
+            self.error = Some("Enter a path to a Netscape cookies.txt file.".to_owned());
+            self.notice = None;
+            return;
+        }
+        self.error = None;
+        if let Some(backend) = &self.backend {
+            self.cookie_file_import_pending = true;
+            backend.send(BackendCommand::ImportCookieFile {
+                src_path: std::path::PathBuf::from(expanded),
+            });
+            self.notice = Some("Importing cookie file...".to_owned());
+        } else {
+            self.notice = Some("Preview mode: cookie file not imported.".to_owned());
+        }
+    }
+
+    /// Clears the managed `cookies.txt` file and disables cookie auth.
+    pub(crate) fn clear_cookie_file(&mut self) {
+        self.error = None;
+        self.cookie_file_draft = false;
+        self.cookie_file_import_pending = false;
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::ClearCookieFile);
+        } else {
+            self.cookie_file_input = TextEdit::default();
+            self.cookie_source = CookieSource::None;
+            self.selected_cookies = BrowserCookies::None;
+            self.cookie_health = CookieHealthReport {
+                source: CookieSource::None,
+                policy: self.cookie_policy,
+                status: CookieAccessState::Disabled,
+                ad_hoc_signed: false,
+            };
+            self.notice = Some("Preview mode: cleared cookie file.".to_owned());
+        }
+    }
+
+    /// Navigates to Tools and refreshes cookie access status.
+    pub(crate) fn open_cookie_settings(&mut self) {
+        self.set_section(Section::Tools);
+        self.check_cookie_access();
+    }
+
     /// Returns the active index for the browser cookies dropdown.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn cookies_index(&self) -> usize {
         COOKIES_OPTIONS
@@ -1073,11 +1329,59 @@ impl AppState {
     }
 
     /// Returns the active display label for the browser cookies dropdown.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn cookies_label(&self) -> &'static str {
         COOKIES_OPTIONS
             .get(self.cookies_index())
             .map_or("No cookies", |(_, label)| *label)
+    }
+
+    /// Returns the active display label for the Tools cookie source dropdown.
+    #[must_use]
+    pub(crate) const fn cookie_source_label(&self) -> &'static str {
+        if self.cookie_file_draft {
+            return COOKIE_FILE_LABEL;
+        }
+        match self.cookie_source {
+            CookieSource::None => "No cookies",
+            CookieSource::Browser { browser, .. } => browser.label(),
+            CookieSource::File { .. } => COOKIE_FILE_LABEL,
+        }
+    }
+
+    /// Returns the active display label for the cookie policy dropdown.
+    #[must_use]
+    pub(crate) const fn cookie_policy_label(&self) -> &'static str {
+        self.cookie_policy.label()
+    }
+
+    /// Returns the list of profile dropdown options (`Auto (most recent)` plus discovered profiles).
+    #[must_use]
+    pub(crate) fn cookie_profile_options(&self) -> Vec<String> {
+        let mut options = vec![COOKIE_PROFILE_AUTO_LABEL.to_owned()];
+        if let CookieAccessState::Ready { profiles, .. } = &self.cookie_health.status {
+            for profile in profiles {
+                options.push(profile.label.clone());
+            }
+        }
+        options
+    }
+
+    /// Returns the active display label for the browser profile dropdown.
+    #[must_use]
+    pub(crate) fn cookie_profile_label(&self) -> String {
+        let Some(active_id) = self.cookie_source.profile() else {
+            return COOKIE_PROFILE_AUTO_LABEL.to_owned();
+        };
+        if let CookieAccessState::Ready { profiles, .. } = &self.cookie_health.status
+            && let Some(found) = profiles
+                .iter()
+                .find(|p| p.id == active_id || p.label == active_id)
+        {
+            return found.label.clone();
+        }
+        active_id.to_owned()
     }
 
     /// Sets the selected local audio transcriber and persists it.
@@ -1265,7 +1569,6 @@ impl AppState {
                 preset: self.selected_preset,
                 quality: self.selected_quality,
                 output_format: self.selected_format,
-                cookies: self.selected_cookies,
             });
             self.url_input = TextEdit::default();
             self.set_section(Section::QueueActive);
@@ -1418,7 +1721,6 @@ impl AppState {
             backend.send(BackendCommand::FetchTranscript {
                 media_id,
                 language: "en".to_owned(),
-                cookies: self.selected_cookies,
                 from_audio: false,
             });
             self.notice = Some("Fetching transcript...".to_owned());
@@ -1439,7 +1741,6 @@ impl AppState {
             backend.send(BackendCommand::FetchTranscript {
                 media_id,
                 language: "en".to_owned(),
-                cookies: self.selected_cookies,
                 from_audio: true,
             });
             self.notice = Some("Transcribing local audio...".to_owned());
@@ -1501,10 +1802,7 @@ impl AppState {
         }
         self.error = None;
         if let Some(backend) = &self.backend {
-            backend.send(BackendCommand::PollSubscriptions {
-                grab,
-                cookies: self.selected_cookies,
-            });
+            backend.send(BackendCommand::PollSubscriptions { grab });
             let msg = if grab {
                 "Polling subscriptions and queueing new items..."
             } else {
@@ -2056,6 +2354,16 @@ impl AppState {
             Section::Events | Section::Tools => {}
         }
     }
+}
+
+fn expand_home_prefix(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return std::path::Path::new(&home).join(rest).display().to_string();
+    }
+    trimmed.to_owned()
 }
 
 #[must_use]

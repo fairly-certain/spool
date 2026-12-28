@@ -563,18 +563,54 @@ fn job_details(job: &JobRecord, provenance: &str, p: Paint) -> El {
 
     if let Some(err) = &job.error {
         let danger = p.danger_colors();
-        details = details.child(
-            col()
-                .w_full()
-                .padding(METRICS.pad_sm)
-                .radius(p.k.radius.sm)
-                .fill(danger.bg)
-                .border(METRICS.border_w, danger.border)
-                .child(text(err).font(p.k.ty.mono).color(danger.fg).wrap().w_full()),
-        );
+        let mut err_box = col()
+            .w_full()
+            .padding(METRICS.pad_sm)
+            .gap(METRICS.gap_sm)
+            .radius(p.k.radius.sm)
+            .fill(danger.bg)
+            .border(METRICS.border_w, danger.border)
+            .child(text(err).font(p.k.ty.mono).color(danger.fg).wrap().w_full());
+        if is_auth_or_cookie_error(err) {
+            let job_id = job.id;
+            err_box = err_box.child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(METRICS.gap_sm)
+                    .child(
+                        Button::new("Cookie settings")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(AppState::open_cookie_settings)
+                            .build(p.k)
+                            .key(format!("job-cookie-settings-{job_id}")),
+                    )
+                    .child(
+                        Button::new("Retry")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut AppState| s.retry_job(job_id))
+                            .build(p.k)
+                            .key(format!("job-err-retry-{job_id}")),
+                    ),
+            );
+        }
+        details = details.child(err_box);
     }
 
     details
+}
+
+fn is_auth_or_cookie_error(err: &str) -> bool {
+    if !matches!(
+        spool_core::classify_ytdlp_error(err),
+        spool_core::YtdlpErrorClass::Other
+    ) {
+        return true;
+    }
+    let lower = err.to_ascii_lowercase();
+    lower.contains("authentication required") || lower.contains("cookie access error")
 }
 
 fn detail_kv(label: &str, value: &str, elide_path: bool, p: Paint) -> El {

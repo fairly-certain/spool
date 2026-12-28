@@ -101,12 +101,7 @@ pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
 
 fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == Key::Escape {
-        if state.quality_select_open
-            || state.format_select_open
-            || state.cookies_select_open
-            || state.transcriber_select_open
-            || state.hook_event_select_open
-        {
+        if state.any_select_open() {
             state.close_selects();
             return true;
         }
@@ -185,13 +180,7 @@ fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> b
         return true;
     }
 
-    if !tx.text_focused()
-        && !state.quality_select_open
-        && !state.format_select_open
-        && !state.cookies_select_open
-        && !state.transcriber_select_open
-        && !state.hook_event_select_open
-    {
+    if !tx.text_focused() && !state.any_select_open() {
         if ev.key == Key::Down {
             state.move_selection(true);
             return true;

@@ -17,20 +17,22 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rune::{ColorScheme, Image, ImageCache, ImageLimits, SurfaceFit, Waker};
 use spool_core::{
-    clean_subtitles, parse_timestamp_seconds, parse_transcript_text, validate_clip_range,
-    validate_media_url,
+    clean_subtitles, cookie_domain_for_url, parse_cookie_auth_domains, parse_timestamp_seconds,
+    parse_transcript_text, validate_clip_range, validate_media_url,
 };
 use spool_engine::{
     AudioExtractFormat, DEFAULT_HOOK_TIMEOUT, EngineError, HookContext, InlineMediaMeta,
-    ToolDoctor, clip_media, extract_audio, fetch_subtitles_with_cookies, fetch_thumbnail,
-    grab_url_single_pass, list_playlist_entries, probe_media_codec, run_external_transcriber,
-    run_hook_command, validate_hook_command,
+    ToolDoctor, check_cookie_access, clear_cookie_file, clip_media, extract_audio,
+    fetch_subtitles_with_cookie_source, fetch_thumbnail, grab_url_single_pass_with_cookie_source,
+    import_cookie_file, is_current_app_ad_hoc_signed, list_playlist_entries_with_cookie_source,
+    open_full_disk_access_settings, probe_media_codec, run_external_transcriber, run_hook_command,
+    validate_hook_command,
 };
 use spool_protocol::{
-    BrowserCookies, ClipId, ClipRecord, EventKind, HookId, HookRecord, JobId, JobRecord, JobState,
-    MediaId, MediaRecord, MediaSummaryMeta, OutputFormat, Preset, ProgressEvent, PushFrame,
-    SpoolEvent, SubscriptionId, SubscriptionRecord, ToolKind, ToolStatus, TranscriptRecord,
-    TranscriptSegment, VideoQuality,
+    BrowserCookies, ClipId, ClipRecord, CookieAccessState, CookieHealthReport, CookiePolicy,
+    CookieSource, EventKind, HookId, HookRecord, JobId, JobRecord, JobState, MediaId, MediaRecord,
+    MediaSummaryMeta, OutputFormat, Preset, ProgressEvent, PushFrame, SpoolEvent, SubscriptionId,
+    SubscriptionRecord, ToolKind, ToolStatus, TranscriptRecord, TranscriptSegment, VideoQuality,
 };
 use spool_store::{EventFilter, SpoolStore, StoreError};
 
@@ -62,6 +64,10 @@ const STOP_PAUSE: u8 = 1;
 const STOP_CANCEL: u8 = 2;
 
 pub(crate) const SETTING_COOKIES: &str = "ui.cookies";
+pub(crate) const SETTING_COOKIE_PROFILE: &str = "ui.cookie_profile";
+pub(crate) const SETTING_COOKIE_FILE: &str = "ui.cookie_file";
+pub(crate) const SETTING_COOKIE_POLICY: &str = "ui.cookie_policy";
+pub(crate) const SETTING_COOKIE_AUTH_DOMAINS: &str = "ui.cookie_auth_domains";
 pub(crate) const SETTING_QUALITY: &str = "ui.quality";
 pub(crate) const SETTING_FORMAT: &str = "ui.format";
 pub(crate) const SETTING_APPEARANCE: &str = "ui.appearance";
@@ -273,13 +279,36 @@ impl SpoolPaths {
 }
 
 /// Persisted UI preferences loaded once at startup from `SpoolStore`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct PersistedSettings {
     pub(crate) cookies: Option<BrowserCookies>,
+    pub(crate) cookie_source: CookieSource,
+    pub(crate) cookie_policy: CookiePolicy,
+    pub(crate) cookie_health: CookieHealthReport,
     pub(crate) quality: Option<VideoQuality>,
     pub(crate) format: Option<OutputFormat>,
     pub(crate) appearance: Option<ColorScheme>,
     pub(crate) transcriber: Option<LocalTranscriber>,
+}
+
+impl Default for PersistedSettings {
+    fn default() -> Self {
+        Self {
+            cookies: None,
+            cookie_source: CookieSource::None,
+            cookie_policy: CookiePolicy::Auto,
+            cookie_health: CookieHealthReport {
+                source: CookieSource::None,
+                policy: CookiePolicy::Auto,
+                status: CookieAccessState::Disabled,
+                ad_hoc_signed: false,
+            },
+            quality: None,
+            format: None,
+            appearance: None,
+            transcriber: None,
+        }
+    }
 }
 
 /// Complete store snapshot sent to the UI after load or reload.
@@ -318,12 +347,20 @@ pub(crate) enum BackendCommand {
         key: String,
         value: String,
     },
+    CheckCookieAccess {
+        source: CookieSource,
+        policy: CookiePolicy,
+    },
+    OpenFullDiskAccessSettings,
+    ImportCookieFile {
+        src_path: PathBuf,
+    },
+    ClearCookieFile,
     Grab {
         url: String,
         preset: Preset,
         quality: VideoQuality,
         output_format: OutputFormat,
-        cookies: BrowserCookies,
     },
     CancelJob(JobId),
     ResumeJob(JobId),
@@ -334,7 +371,6 @@ pub(crate) enum BackendCommand {
     FetchTranscript {
         media_id: MediaId,
         language: String,
-        cookies: BrowserCookies,
         from_audio: bool,
     },
     CreateClip {
@@ -349,7 +385,6 @@ pub(crate) enum BackendCommand {
     DeleteSubscription(SubscriptionId),
     PollSubscriptions {
         grab: bool,
-        cookies: BrowserCookies,
     },
     AddHook {
         name: String,
@@ -413,6 +448,7 @@ pub(crate) enum BackendEvent {
     SubsPollStarted,
     SubsPollFinished,
     ToolsUpdated(Vec<ToolStatus>),
+    CookieHealth(CookieHealthReport),
     Progress(ProgressEvent),
     Notice(String),
     Error(String),
@@ -425,7 +461,8 @@ enum WorkerWork {
     FetchTranscript {
         media_id: MediaId,
         language: String,
-        cookies: BrowserCookies,
+        cookie_source: CookieSource,
+        cookie_policy: CookiePolicy,
         from_audio: bool,
     },
     CreateClip {
@@ -443,6 +480,8 @@ struct DownloadWork {
     quality: Option<VideoQuality>,
     output_format: Option<OutputFormat>,
     cookies: BrowserCookies,
+    cookie_source: CookieSource,
+    cookie_policy: CookiePolicy,
 }
 
 /// RAII guard ensuring active job cancellation entries are always removed on exit.
@@ -1205,7 +1244,8 @@ fn run_download_worker(
             WorkerWork::FetchTranscript {
                 media_id,
                 language,
-                cookies,
+                cookie_source,
+                cookie_policy,
                 from_audio,
             } => {
                 handle_fetch_transcript(
@@ -1214,7 +1254,8 @@ fn run_download_worker(
                     paths,
                     media_id,
                     &language,
-                    cookies,
+                    &cookie_source,
+                    cookie_policy,
                     from_audio,
                     coord_tx,
                     hook_tx,
@@ -1285,6 +1326,8 @@ fn run_download_worker(
                 quality: work.quality,
                 output_format: work.output_format,
                 cookies: work.cookies,
+                cookie_source: &work.cookie_source,
+                cookie_policy: work.cookie_policy,
             },
             coord_tx,
             hook_tx,
@@ -1301,26 +1344,145 @@ fn run_download_worker(
     }
 }
 
-fn load_persisted_settings(store: &SpoolStore) -> PersistedSettings {
-    let read = |key: &str| match store.get_setting(key) {
+fn managed_cookie_file_path(paths: &SpoolPaths) -> PathBuf {
+    paths.data_dir.join("cookies.txt")
+}
+
+fn is_cookie_setting_key(key: &str) -> bool {
+    matches!(
+        key,
+        SETTING_COOKIES
+            | SETTING_COOKIE_PROFILE
+            | SETTING_COOKIE_FILE
+            | SETTING_COOKIE_POLICY
+            | SETTING_COOKIE_AUTH_DOMAINS
+    )
+}
+
+fn read_setting_logged(store: &SpoolStore, key: &str) -> Option<String> {
+    match store.get_setting(key) {
         Ok(val) => val,
         Err(err) => {
             eprintln!("spool-desktop: failed to read setting '{key}': {err}");
             None
         }
+    }
+}
+
+fn load_cookie_config(store: &SpoolStore, paths: &SpoolPaths) -> (CookieSource, CookiePolicy) {
+    let raw_cookies = read_setting_logged(store, SETTING_COOKIES);
+    let raw_profile = read_setting_logged(store, SETTING_COOKIE_PROFILE);
+    let raw_file = read_setting_logged(store, SETTING_COOKIE_FILE);
+    let raw_policy = read_setting_logged(store, SETTING_COOKIE_POLICY);
+
+    let source = match raw_cookies
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("file") => {
+            let file_path = raw_file
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| managed_cookie_file_path(paths).display().to_string());
+            CookieSource::from_file(file_path)
+        }
+        Some(other) => {
+            let browser = BrowserCookies::parse(other).unwrap_or(BrowserCookies::None);
+            CookieSource::from_browser(browser, raw_profile)
+        }
+        None => CookieSource::None,
     };
-    let cookies = read(SETTING_COOKIES).and_then(|v| BrowserCookies::parse(&v));
-    let quality = read(SETTING_QUALITY).and_then(|v| VideoQuality::parse(&v));
-    let format = read(SETTING_FORMAT).and_then(|v| OutputFormat::parse(&v));
-    let appearance = read(SETTING_APPEARANCE).and_then(|v| match v.as_str() {
-        "dark" => Some(ColorScheme::Dark),
-        "light" => Some(ColorScheme::Light),
-        "system" => Some(ColorScheme::System),
-        _ => None,
-    });
-    let transcriber = read(SETTING_TRANSCRIBER).map(|v| LocalTranscriber::from_str_lossy(&v));
+
+    let policy = raw_policy
+        .as_deref()
+        .and_then(CookiePolicy::parse)
+        .unwrap_or(CookiePolicy::Auto);
+
+    (source, policy)
+}
+
+fn load_cookie_auth_domains(store: &SpoolStore) -> Vec<String> {
+    read_setting_logged(store, SETTING_COOKIE_AUTH_DOMAINS)
+        .map_or_else(Vec::new, |raw| parse_cookie_auth_domains(&raw))
+}
+
+fn domain_for_url_str(raw_url: &str) -> Option<String> {
+    validate_media_url(raw_url)
+        .ok()
+        .and_then(|parsed| cookie_domain_for_url(&parsed))
+}
+
+fn remember_cookie_auth_domain(store: &SpoolStore, raw_url: &str) {
+    let Some(domain) = domain_for_url_str(raw_url) else {
+        return;
+    };
+    if let Err(err) = store.add_setting_csv_item(SETTING_COOKIE_AUTH_DOMAINS, &domain, now_ms()) {
+        eprintln!("spool-desktop: failed to save cookie auth domain: {err}");
+    }
+}
+
+fn should_send_cookies_first(
+    store: &SpoolStore,
+    source: &CookieSource,
+    policy: CookiePolicy,
+    raw_url: &str,
+) -> bool {
+    if !source.is_configured() {
+        return false;
+    }
+    if policy == CookiePolicy::Always {
+        return true;
+    }
+    let Some(domain) = domain_for_url_str(raw_url) else {
+        return false;
+    };
+    load_cookie_auth_domains(store)
+        .iter()
+        .any(|saved| saved == &domain)
+}
+
+fn emit_cookie_health_for_store(
+    store: &SpoolStore,
+    paths: &SpoolPaths,
+    evt_tx: &Sender<BackendEvent>,
+    waker: &SharedWaker,
+) {
+    let (source, policy) = load_cookie_config(store, paths);
+    let report = check_cookie_access(&source, policy);
+    emit(evt_tx, waker, BackendEvent::CookieHealth(report));
+}
+
+fn prepare_job_requeue(
+    store: &SpoolStore,
+    paths: &SpoolPaths,
+    job_id: JobId,
+) -> Result<(CookieSource, CookiePolicy), StoreError> {
+    let (cookie_source, cookie_policy) = load_cookie_config(store, paths);
+    store.update_job_cookies(job_id, cookie_source.browser(), now_ms())?;
+    Ok((cookie_source, cookie_policy))
+}
+
+fn load_persisted_settings(store: &SpoolStore, paths: &SpoolPaths) -> PersistedSettings {
+    let (cookie_source, cookie_policy) = load_cookie_config(store, paths);
+    let cookie_health = check_cookie_access(&cookie_source, cookie_policy);
+    let cookies = Some(cookie_source.browser());
+    let quality = read_setting_logged(store, SETTING_QUALITY).and_then(|v| VideoQuality::parse(&v));
+    let format = read_setting_logged(store, SETTING_FORMAT).and_then(|v| OutputFormat::parse(&v));
+    let appearance =
+        read_setting_logged(store, SETTING_APPEARANCE).and_then(|v| match v.as_str() {
+            "dark" => Some(ColorScheme::Dark),
+            "light" => Some(ColorScheme::Light),
+            "system" => Some(ColorScheme::System),
+            _ => None,
+        });
+    let transcriber = read_setting_logged(store, SETTING_TRANSCRIBER)
+        .map(|v| LocalTranscriber::from_str_lossy(&v));
     PersistedSettings {
         cookies,
+        cookie_source,
+        cookie_policy,
+        cookie_health,
         quality,
         format,
         appearance,
@@ -1538,7 +1700,7 @@ fn run_worker(
     let _: Vec<SpoolEvent> = push_hub.broadcast_new_from_store(&store);
 
     // Load persisted UI settings once at startup so later reloads never overwrite active choices.
-    let settings = load_persisted_settings(&store);
+    let settings = load_persisted_settings(&store, paths);
     if let Some(transcriber) = settings.transcriber
         && let Ok(mut guard) = transcriber_cache.write()
     {
@@ -1597,6 +1759,10 @@ fn run_worker(
                         | BackendCommand::CopyTranscript(_)
                         | BackendCommand::SearchTranscripts { .. }
                         | BackendCommand::SaveSetting { .. }
+                        | BackendCommand::CheckCookieAccess { .. }
+                        | BackendCommand::OpenFullDiskAccessSettings
+                        | BackendCommand::ImportCookieFile { .. }
+                        | BackendCommand::ClearCookieFile
                         | BackendCommand::Grab { .. }
                         | BackendCommand::CancelJob(_)
                         | BackendCommand::ResumeJob(_)
@@ -1627,6 +1793,7 @@ fn run_worker(
                 }
                 if should_reload {
                     broadcast_and_dispatch(push_hub, hook_tx, &store);
+                    emit_cookie_health_for_store(&store, paths, evt_tx, waker);
                     emit_snapshot(
                         &store,
                         &image_cache,
@@ -1702,6 +1869,10 @@ fn run_worker(
                         | BackendCommand::MediaUpdated(_)
                         | BackendCommand::CopyTranscript(_)
                         | BackendCommand::SaveSetting { .. }
+                        | BackendCommand::CheckCookieAccess { .. }
+                        | BackendCommand::OpenFullDiskAccessSettings
+                        | BackendCommand::ImportCookieFile { .. }
+                        | BackendCommand::ClearCookieFile
                         | BackendCommand::Grab { .. }
                         | BackendCommand::CancelJob(_)
                         | BackendCommand::ResumeJob(_)
@@ -1765,6 +1936,116 @@ fn run_worker(
                         &err,
                     );
                 }
+                if is_cookie_setting_key(&key) {
+                    emit_cookie_health_for_store(&store, paths, evt_tx, waker);
+                }
+            }
+            BackendCommand::CheckCookieAccess { source, policy } => {
+                let report = check_cookie_access(&source, policy);
+                emit(evt_tx, waker, BackendEvent::CookieHealth(report));
+            }
+            BackendCommand::OpenFullDiskAccessSettings => match open_full_disk_access_settings() {
+                Ok(()) => emit(
+                    evt_tx,
+                    waker,
+                    BackendEvent::Notice("Opened System Settings -> Full Disk Access.".to_owned()),
+                ),
+                Err(err) => emit(
+                    evt_tx,
+                    waker,
+                    BackendEvent::Error(format!("Could not open Full Disk Access settings: {err}")),
+                ),
+            },
+            BackendCommand::ImportCookieFile { src_path } => {
+                let dest = managed_cookie_file_path(paths);
+                match import_cookie_file(&src_path, &dest) {
+                    Ok(status) => {
+                        let dest_str = dest.display().to_string();
+                        let now = now_ms();
+                        let mut save_ok = true;
+                        for (k, v) in [
+                            (SETTING_COOKIE_PROFILE, ""),
+                            (SETTING_COOKIE_FILE, dest_str.as_str()),
+                            (SETTING_COOKIES, "file"),
+                        ] {
+                            if let Err(err) = store.set_setting(k, v, now) {
+                                save_ok = false;
+                                report_store_err(
+                                    evt_tx,
+                                    waker,
+                                    &format!("Failed to save setting '{k}'"),
+                                    &err,
+                                );
+                            }
+                        }
+                        if save_ok {
+                            let (_, persisted_policy) = load_cookie_config(&store, paths);
+                            let report = CookieHealthReport {
+                                source: CookieSource::from_file(dest_str.clone()),
+                                policy: persisted_policy,
+                                status,
+                                ad_hoc_signed: is_current_app_ad_hoc_signed(),
+                            };
+                            emit(evt_tx, waker, BackendEvent::CookieHealth(report));
+                            emit(
+                                evt_tx,
+                                waker,
+                                BackendEvent::Notice(format!("Imported cookies to {dest_str}.")),
+                            );
+                        } else {
+                            emit_cookie_health_for_store(&store, paths, evt_tx, waker);
+                        }
+                    }
+                    Err(err) => {
+                        emit(
+                            evt_tx,
+                            waker,
+                            BackendEvent::Error(format!("Failed to import cookie file: {err}")),
+                        );
+                        emit_cookie_health_for_store(&store, paths, evt_tx, waker);
+                    }
+                }
+            }
+            BackendCommand::ClearCookieFile => {
+                let dest = managed_cookie_file_path(paths);
+                match clear_cookie_file(&dest) {
+                    Ok(removed) => {
+                        let now = now_ms();
+                        let mut save_ok = true;
+                        for (k, v) in [
+                            (SETTING_COOKIES, "none"),
+                            (SETTING_COOKIE_PROFILE, ""),
+                            (SETTING_COOKIE_FILE, ""),
+                        ] {
+                            if let Err(err) = store.set_setting(k, v, now) {
+                                save_ok = false;
+                                report_store_err(
+                                    evt_tx,
+                                    waker,
+                                    &format!("Failed to save setting '{k}'"),
+                                    &err,
+                                );
+                            }
+                        }
+                        emit_cookie_health_for_store(&store, paths, evt_tx, waker);
+                        if save_ok {
+                            let msg = if removed {
+                                "Cleared imported cookie file."
+                            } else {
+                                "Cookie file setting cleared."
+                            };
+                            emit(evt_tx, waker, BackendEvent::Notice(msg.to_owned()));
+                        }
+                    }
+                    Err(err) => {
+                        emit(
+                            evt_tx,
+                            waker,
+                            BackendEvent::Error(format!("Failed to clear cookie file: {err}")),
+                        );
+                        emit_cookie_health_for_store(&store, paths, evt_tx, waker);
+                    }
+                }
             }
             BackendCommand::RefreshTools => {
                 reap_finished_threads(&mut bg_threads);
@@ -1774,7 +2055,7 @@ fn run_worker(
                 {
                     continue;
                 }
-                let db_path = paths.db_path.clone();
+                let bg_paths = paths.clone();
                 let flag = Arc::clone(&tools_refreshing);
                 let yt_dlp = Arc::clone(yt_dlp_cache);
                 let ffmpeg = Arc::clone(ffmpeg_cache);
@@ -1791,7 +2072,7 @@ fn run_worker(
                     emit(&tx, &wk, BackendEvent::ToolsRefreshStarted);
                     let doctor = ToolDoctor::standard();
                     let report = doctor.probe_all();
-                    match SpoolStore::open(&db_path) {
+                    match SpoolStore::open(&bg_paths.db_path) {
                         Ok(bg_store) => {
                             record_tool_statuses(
                                 &bg_store,
@@ -1803,6 +2084,7 @@ fn run_worker(
                                 &tx,
                                 &wk,
                             );
+                            emit_cookie_health_for_store(&bg_store, &bg_paths, &tx, &wk);
                         }
                         Err(err) => {
                             update_tool_caches(&yt_dlp, &ffmpeg, &js_rt, &doctor, &report.tools);
@@ -1926,7 +2208,6 @@ fn run_worker(
                 preset,
                 quality,
                 output_format,
-                cookies,
             } => {
                 let validated_url = match validate_media_url(&url) {
                     Ok(url) => url,
@@ -1939,6 +2220,8 @@ fn run_worker(
                         continue;
                     }
                 };
+                let (cookie_source, cookie_policy) = load_cookie_config(&store, paths);
+                let cookies = cookie_source.browser();
                 let now = now_ms();
                 let job_id = JobId::new();
                 let job = JobRecord {
@@ -1982,6 +2265,8 @@ fn run_worker(
                     quality: Some(quality),
                     output_format: Some(output_format),
                     cookies,
+                    cookie_source,
+                    cookie_policy,
                 })) {
                     cleanup_cancel_state(cancel_flags, stop_modes, job_id);
                     emit(
@@ -2010,6 +2295,20 @@ fn run_worker(
             }
             BackendCommand::ResumeJob(job_id) => match store.get_job(job_id) {
                 Ok(Some(job)) if job.state == JobState::Paused => {
+                    let (cookie_source, cookie_policy) =
+                        match prepare_job_requeue(&store, paths, job_id) {
+                            Ok(cfg) => cfg,
+                            Err(err) => {
+                                report_store_err(
+                                    evt_tx,
+                                    waker,
+                                    "Could not update job cookies",
+                                    &err,
+                                );
+                                continue;
+                            }
+                        };
+                    let cookies = cookie_source.browser();
                     match transition_job_logged(&store, job_id, JobState::Queued, None, None, None)
                     {
                         Ok(_) => {
@@ -2030,7 +2329,9 @@ fn run_worker(
                                 preset: job.preset,
                                 quality: job.quality,
                                 output_format: job.output_format,
-                                cookies: job.cookies,
+                                cookies,
+                                cookie_source,
+                                cookie_policy,
                             })) {
                                 cleanup_cancel_state(cancel_flags, stop_modes, job_id);
                                 emit(
@@ -2065,6 +2366,20 @@ fn run_worker(
             },
             BackendCommand::RetryJob(job_id) => match store.get_job(job_id) {
                 Ok(Some(job)) => {
+                    let (cookie_source, cookie_policy) =
+                        match prepare_job_requeue(&store, paths, job_id) {
+                            Ok(cfg) => cfg,
+                            Err(err) => {
+                                report_store_err(
+                                    evt_tx,
+                                    waker,
+                                    "Could not update job cookies",
+                                    &err,
+                                );
+                                continue;
+                            }
+                        };
+                    let cookies = cookie_source.browser();
                     match transition_job_logged(&store, job_id, JobState::Queued, None, None, None)
                     {
                         Ok(_) => {
@@ -2085,7 +2400,9 @@ fn run_worker(
                                 preset: job.preset,
                                 quality: job.quality,
                                 output_format: job.output_format,
-                                cookies: job.cookies,
+                                cookies,
+                                cookie_source,
+                                cookie_policy,
                             })) {
                                 cleanup_cancel_state(cancel_flags, stop_modes, job_id);
                                 emit(
@@ -2168,9 +2485,9 @@ fn run_worker(
             BackendCommand::FetchTranscript {
                 media_id,
                 language,
-                cookies,
                 from_audio,
             } => {
+                let (cookie_source, cookie_policy) = load_cookie_config(&store, paths);
                 let notice = if from_audio {
                     "Transcribing local audio..."
                 } else {
@@ -2180,7 +2497,8 @@ fn run_worker(
                 if let Err(err) = dl_tx.send(WorkerWork::FetchTranscript {
                     media_id,
                     language,
-                    cookies,
+                    cookie_source,
+                    cookie_policy,
                     from_audio,
                 }) {
                     emit(
@@ -2252,7 +2570,7 @@ fn run_worker(
                     report_store_err(evt_tx, waker, "Could not remove subscription", &err);
                 }
             },
-            BackendCommand::PollSubscriptions { grab, cookies } => {
+            BackendCommand::PollSubscriptions { grab } => {
                 reap_finished_threads(&mut bg_threads);
                 if subs_polling
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -2265,6 +2583,7 @@ fn run_worker(
                     );
                     continue;
                 }
+                let (cookie_source, cookie_policy) = load_cookie_config(&store, paths);
                 let db_path = paths.db_path.clone();
                 let flag = Arc::clone(&subs_polling);
                 let poll_dl_tx = dl_tx.clone();
@@ -2311,7 +2630,8 @@ fn run_worker(
                         &poll_coord_tx,
                         &poll_hook_tx,
                         grab,
-                        cookies,
+                        &cookie_source,
+                        cookie_policy,
                         &poll_cancels,
                         &poll_stop_modes,
                         &poll_push_hub,
@@ -2554,6 +2874,8 @@ struct GrabRequest<'a> {
     quality: Option<VideoQuality>,
     output_format: Option<OutputFormat>,
     cookies: BrowserCookies,
+    cookie_source: &'a CookieSource,
+    cookie_policy: CookiePolicy,
 }
 
 #[expect(
@@ -2612,6 +2934,8 @@ fn handle_grab(
         quality,
         output_format,
         cookies,
+        cookie_source,
+        cookie_policy,
     } = *req;
 
     // Install RAII cleanup immediately when an existing job ID was already registered.
@@ -2785,112 +3109,155 @@ fn handle_grab(
     let meta_waker = Arc::clone(waker);
     let thumb_dest = paths.data_dir.join("thumbs").join(format!("{job_id}.img"));
 
-    let result = grab_url_single_pass(
-        &yt_dlp,
-        job_id,
-        &url,
-        preset,
-        quality,
-        output_format,
-        &paths.library_dir,
-        None,
-        js_runtime
-            .as_ref()
-            .map(|(tool, path)| (*tool, path.as_path())),
-        ffmpeg_path.as_deref(),
-        None,
-        cookies,
-        None,
-        DEFAULT_GRAB_TIMEOUT,
-        Some(&cancel_flag),
-        |event| {
-            let state_changed = last_progress_state != Some(event.state);
-            if state_changed {
-                let current_state = current_job.borrow().state;
-                let should_transition = matches!(
-                    (current_state, event.state),
-                    (
-                        JobState::Probing | JobState::PostProcessing,
-                        JobState::Downloading
-                    ) | (JobState::Downloading, JobState::PostProcessing)
-                );
-                if should_transition
-                    && let Ok(updated) =
-                        transition_job_logged(store, job_id, event.state, None, None, None)
-                {
-                    broadcast_and_dispatch(push_hub, hook_tx, store);
-                    *current_job.borrow_mut() = updated.clone();
-                    emit(
-                        &progress_tx,
-                        &progress_waker,
-                        BackendEvent::JobUpdated(updated),
+    let try_with_cookies =
+        should_send_cookies_first(store, cookie_source, cookie_policy, url.as_str());
+    let initial_source = if try_with_cookies {
+        cookie_source
+    } else {
+        &CookieSource::None
+    };
+
+    let mut run_grab = |active_cookies: &CookieSource| {
+        grab_url_single_pass_with_cookie_source(
+            &yt_dlp,
+            job_id,
+            &url,
+            preset,
+            quality,
+            output_format,
+            &paths.library_dir,
+            None,
+            js_runtime
+                .as_ref()
+                .map(|(tool, path)| (*tool, path.as_path())),
+            ffmpeg_path.as_deref(),
+            None,
+            active_cookies,
+            None,
+            DEFAULT_GRAB_TIMEOUT,
+            Some(&cancel_flag),
+            |event| {
+                let state_changed = last_progress_state != Some(event.state);
+                if state_changed {
+                    let current_state = current_job.borrow().state;
+                    let should_transition = matches!(
+                        (current_state, event.state),
+                        (
+                            JobState::Probing | JobState::PostProcessing,
+                            JobState::Downloading
+                        ) | (JobState::Downloading, JobState::PostProcessing)
                     );
-                }
-            }
-
-            let is_complete = event.percent == Some(100);
-            let throttle_elapsed =
-                last_progress_emit.is_none_or(|prev| prev.elapsed() >= PROGRESS_THROTTLE_INTERVAL);
-            if state_changed || is_complete || throttle_elapsed {
-                last_progress_emit = Some(now_instant());
-                last_progress_state = Some(event.state);
-                emit(&progress_tx, &progress_waker, BackendEvent::Progress(event));
-            }
-        },
-        |meta| {
-            let mut job_ref = current_job.borrow_mut();
-            let title_owned = meta
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .map(str::to_owned)
-                .or_else(|| job_ref.title.clone());
-            let uploader_owned = meta.uploader.clone().or_else(|| job_ref.uploader.clone());
-            let duration_seconds = meta.duration_seconds.or(job_ref.duration_seconds);
-
-            if let Err(err) = store.update_job_metadata(
-                job_id,
-                title_owned.as_deref(),
-                uploader_owned.as_deref(),
-                duration_seconds,
-                job_ref.thumbnail_path.as_deref(),
-                now_ms(),
-            ) {
-                eprintln!("spool-desktop: failed to update metadata for job {job_id}: {err}");
-            } else {
-                job_ref.title = title_owned;
-                job_ref.uploader = uploader_owned;
-                job_ref.duration_seconds = duration_seconds;
-                emit(
-                    &meta_tx,
-                    &meta_waker,
-                    BackendEvent::JobUpdated(job_ref.clone()),
-                );
-            }
-
-            if initial_thumb_path.is_none()
-                && job_ref.thumbnail_path.is_none()
-                && thumb_handle.borrow().is_none()
-                && let Some(ref thumb_url) = meta.thumbnail_url
-            {
-                let url_owned = thumb_url.clone();
-                let dest = thumb_dest.clone();
-                match spawn_thumb_thread(job_id, url_owned, dest) {
-                    Ok(handle) => {
-                        *thumb_handle.borrow_mut() = Some(handle);
-                    }
-                    Err(err) => {
-                        eprintln!(
-                            "spool-desktop: failed to spawn thumbnail fetch for job {job_id}: {err}"
+                    if should_transition
+                        && let Ok(updated) =
+                            transition_job_logged(store, job_id, event.state, None, None, None)
+                    {
+                        broadcast_and_dispatch(push_hub, hook_tx, store);
+                        *current_job.borrow_mut() = updated.clone();
+                        emit(
+                            &progress_tx,
+                            &progress_waker,
+                            BackendEvent::JobUpdated(updated),
                         );
                     }
                 }
-            }
 
-            *inline_meta.borrow_mut() = Some(meta);
-        },
-    );
+                let is_complete = event.percent == Some(100);
+                let throttle_elapsed = last_progress_emit
+                    .is_none_or(|prev| prev.elapsed() >= PROGRESS_THROTTLE_INTERVAL);
+                if state_changed || is_complete || throttle_elapsed {
+                    last_progress_emit = Some(now_instant());
+                    last_progress_state = Some(event.state);
+                    emit(&progress_tx, &progress_waker, BackendEvent::Progress(event));
+                }
+            },
+            |meta| {
+                let mut job_ref = current_job.borrow_mut();
+                let title_owned = meta
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| job_ref.title.clone());
+                let uploader_owned = meta.uploader.clone().or_else(|| job_ref.uploader.clone());
+                let duration_seconds = meta.duration_seconds.or(job_ref.duration_seconds);
+
+                if let Err(err) = store.update_job_metadata(
+                    job_id,
+                    title_owned.as_deref(),
+                    uploader_owned.as_deref(),
+                    duration_seconds,
+                    job_ref.thumbnail_path.as_deref(),
+                    now_ms(),
+                ) {
+                    eprintln!("spool-desktop: failed to update metadata for job {job_id}: {err}");
+                } else {
+                    job_ref.title = title_owned;
+                    job_ref.uploader = uploader_owned;
+                    job_ref.duration_seconds = duration_seconds;
+                    emit(
+                        &meta_tx,
+                        &meta_waker,
+                        BackendEvent::JobUpdated(job_ref.clone()),
+                    );
+                }
+
+                if initial_thumb_path.is_none()
+                    && job_ref.thumbnail_path.is_none()
+                    && thumb_handle.borrow().is_none()
+                    && let Some(ref thumb_url) = meta.thumbnail_url
+                {
+                    let url_owned = thumb_url.clone();
+                    let dest = thumb_dest.clone();
+                    match spawn_thumb_thread(job_id, url_owned, dest) {
+                        Ok(handle) => {
+                            *thumb_handle.borrow_mut() = Some(handle);
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "spool-desktop: failed to spawn thumbnail fetch for job {job_id}: {err}"
+                            );
+                        }
+                    }
+                }
+
+                *inline_meta.borrow_mut() = Some(meta);
+            },
+        )
+    };
+
+    let mut result = run_grab(initial_source);
+    let mut retried_with_cookies = false;
+    if !try_with_cookies
+        && cookie_source.is_configured()
+        && !cancel_flag.load(Ordering::Acquire)
+        && matches!(result, Err(EngineError::AuthRequired { .. }))
+    {
+        retried_with_cookies = true;
+        emit(
+            evt_tx,
+            waker,
+            BackendEvent::Notice("Authentication required; retrying with cookies...".to_owned()),
+        );
+        emit(
+            evt_tx,
+            waker,
+            BackendEvent::Progress(ProgressEvent {
+                job_id,
+                state: JobState::Probing,
+                percent: None,
+                bytes_downloaded: 0,
+                total_bytes: None,
+                speed_bytes_per_sec: None,
+                eta_seconds: None,
+                message: Some("Authentication required; retrying with cookies...".to_owned()),
+            }),
+        );
+        result = run_grab(cookie_source);
+    }
+    if retried_with_cookies && result.is_ok() {
+        remember_cookie_auth_domain(store, url.as_str());
+    }
 
     let mode = stop_mode.load(Ordering::Acquire);
     let mut thumbnail_path = initial_thumb_path;
@@ -3221,7 +3588,8 @@ fn handle_fetch_transcript(
     paths: &SpoolPaths,
     media_id: MediaId,
     language: &str,
-    cookies: BrowserCookies,
+    cookie_source: &CookieSource,
+    cookie_policy: CookiePolicy,
     from_audio: bool,
     coord_tx: &Sender<BackendCommand>,
     hook_tx: &HookQueueTx,
@@ -3344,7 +3712,14 @@ fn handle_fetch_transcript(
         return;
     }
 
-    let result = fetch_subtitles_with_cookies(
+    let try_with_cookies =
+        should_send_cookies_first(store, cookie_source, cookie_policy, url.as_str());
+    let initial_source = if try_with_cookies {
+        cookie_source
+    } else {
+        &CookieSource::None
+    };
+    let mut result = fetch_subtitles_with_cookie_source(
         &yt_dlp,
         &url,
         language,
@@ -3352,9 +3727,34 @@ fn handle_fetch_transcript(
         js_runtime
             .as_ref()
             .map(|(tool, path)| (*tool, path.as_path())),
-        cookies,
+        initial_source,
         Some(shutdown),
     );
+    if !try_with_cookies
+        && cookie_source.is_configured()
+        && !shutdown.load(Ordering::Acquire)
+        && matches!(result, Err(EngineError::AuthRequired { .. }))
+    {
+        emit(
+            evt_tx,
+            waker,
+            BackendEvent::Notice("Authentication required; retrying with cookies...".to_owned()),
+        );
+        result = fetch_subtitles_with_cookie_source(
+            &yt_dlp,
+            &url,
+            language,
+            &work_dir,
+            js_runtime
+                .as_ref()
+                .map(|(tool, path)| (*tool, path.as_path())),
+            cookie_source,
+            Some(shutdown),
+        );
+        if result.is_ok() {
+            remember_cookie_auth_domain(store, url.as_str());
+        }
+    }
     if let Err(err) = std::fs::remove_dir_all(&work_dir) {
         eprintln!(
             "spool-desktop: failed to clean subtitle temp dir '{}': {err}",
@@ -3751,7 +4151,8 @@ fn handle_poll_subscriptions(
     coord_tx: &Sender<BackendCommand>,
     hook_tx: &HookQueueTx,
     grab: bool,
-    cookies: BrowserCookies,
+    cookie_source: &CookieSource,
+    cookie_policy: CookiePolicy,
     cancel_flags: &CancelMap,
     stop_modes: &StopModeMap,
     push_hub: &EventPushHub,
@@ -3803,6 +4204,9 @@ fn handle_poll_subscriptions(
     let worker_count = valid_subs.len().min(MAX_SUBSCRIPTION_POLL_WORKERS);
     let next_idx = AtomicUsize::new(0);
     let fetched_results = std::sync::Mutex::new(Vec::with_capacity(valid_subs.len()));
+    let cookies = cookie_source.browser();
+    let saved_auth_domains = load_cookie_auth_domains(store);
+    let remembered_domains = std::sync::Mutex::new(Vec::new());
 
     if worker_count > 0 {
         std::thread::scope(|scope| {
@@ -3813,13 +4217,42 @@ fn handle_poll_subscriptions(
                         let Some((sub, url)) = valid_subs.get(idx) else {
                             break;
                         };
-                        let res = list_playlist_entries(
+                        let domain_needs_auth = cookie_domain_for_url(url)
+                            .is_some_and(|d| saved_auth_domains.iter().any(|saved| saved == &d));
+                        let try_with_cookies = cookie_source.is_configured()
+                            && (cookie_policy == CookiePolicy::Always || domain_needs_auth);
+                        let initial_source = if try_with_cookies {
+                            cookie_source
+                        } else {
+                            &CookieSource::None
+                        };
+                        let mut res = list_playlist_entries_with_cookie_source(
                             &yt_dlp,
                             url,
                             DEFAULT_SUBSCRIPTION_POLL_LIMIT,
                             None,
+                            initial_source,
                             Some(shutdown),
                         );
+                        if !try_with_cookies
+                            && cookie_source.is_configured()
+                            && !shutdown.load(Ordering::Acquire)
+                            && matches!(res, Err(EngineError::AuthRequired { .. }))
+                        {
+                            res = list_playlist_entries_with_cookie_source(
+                                &yt_dlp,
+                                url,
+                                DEFAULT_SUBSCRIPTION_POLL_LIMIT,
+                                None,
+                                cookie_source,
+                                Some(shutdown),
+                            );
+                            if res.is_ok()
+                                && let Ok(mut guard) = remembered_domains.lock()
+                            {
+                                guard.push(url.clone());
+                            }
+                        }
                         if let Ok(mut guard) = fetched_results.lock() {
                             guard.push((sub, res));
                         }
@@ -3827,6 +4260,13 @@ fn handle_poll_subscriptions(
                 });
             }
         });
+    }
+
+    for url in remembered_domains
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        remember_cookie_auth_domain(store, url.as_str());
     }
 
     if shutdown.load(Ordering::Acquire) {
@@ -3913,6 +4353,8 @@ fn handle_poll_subscriptions(
                         quality: None,
                         output_format: None,
                         cookies,
+                        cookie_source: cookie_source.clone(),
+                        cookie_policy,
                     })) {
                         cleanup_cancel_state(cancel_flags, stop_modes, job_id);
                         eprintln!("spool-desktop: failed to dispatch subscription job: {err}");
@@ -4927,6 +5369,8 @@ mod tests {
                 quality: Some(VideoQuality::Best),
                 output_format: Some(OutputFormat::Mp4),
                 cookies: BrowserCookies::None,
+                cookie_source: CookieSource::None,
+                cookie_policy: CookiePolicy::Auto,
             }))
             .unwrap();
         dl_tx
@@ -4937,6 +5381,8 @@ mod tests {
                 quality: Some(VideoQuality::Best),
                 output_format: Some(OutputFormat::Mp4),
                 cookies: BrowserCookies::None,
+                cookie_source: CookieSource::None,
+                cookie_policy: CookiePolicy::Auto,
             }))
             .unwrap();
 
@@ -4997,11 +5443,28 @@ mod tests {
         assert_eq!(stored.cookies, BrowserCookies::Firefox);
     }
 
+    fn test_paths() -> SpoolPaths {
+        let data_dir = PathBuf::from(format!("/tmp/sp-desktop-test-{}", std::process::id()));
+        SpoolPaths {
+            db_path: data_dir.join("spool.sqlite"),
+            library_dir: data_dir.join("library"),
+            socket_path: data_dir.join("spool.sock"),
+            data_dir,
+        }
+    }
+
     #[test]
     fn persisted_settings_round_trip() {
         let store = SpoolStore::open_in_memory().unwrap();
+        let paths = test_paths();
         store
             .set_setting(SETTING_COOKIES, BrowserCookies::Brave.as_str(), 100)
+            .unwrap();
+        store
+            .set_setting(SETTING_COOKIE_PROFILE, "Profile 2", 100)
+            .unwrap();
+        store
+            .set_setting(SETTING_COOKIE_POLICY, CookiePolicy::Always.as_str(), 100)
             .unwrap();
         store
             .set_setting(SETTING_QUALITY, VideoQuality::Uhd4k.as_str(), 100)
@@ -5011,11 +5474,98 @@ mod tests {
             .unwrap();
         store.set_setting(SETTING_APPEARANCE, "dark", 100).unwrap();
 
-        let loaded = load_persisted_settings(&store);
+        let loaded = load_persisted_settings(&store, &paths);
         assert_eq!(loaded.cookies, Some(BrowserCookies::Brave));
+        assert_eq!(
+            loaded.cookie_source,
+            CookieSource::Browser {
+                browser: BrowserCookies::Brave,
+                profile: Some("Profile 2".to_owned()),
+            }
+        );
+        assert_eq!(loaded.cookie_policy, CookiePolicy::Always);
         assert_eq!(loaded.quality, Some(VideoQuality::Uhd4k));
         assert_eq!(loaded.format, Some(OutputFormat::Webm));
         assert_eq!(loaded.appearance, Some(ColorScheme::Dark));
+
+        // File mode defaults to managed path when ui.cookie_file is empty.
+        store.set_setting(SETTING_COOKIES, "file", 200).unwrap();
+        store.set_setting(SETTING_COOKIE_FILE, "", 200).unwrap();
+        let file_loaded = load_persisted_settings(&store, &paths);
+        assert_eq!(
+            file_loaded.cookie_source,
+            CookieSource::File {
+                path: managed_cookie_file_path(&paths).display().to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn retry_requeue_applies_live_cookie_setting_instead_of_stale_job_cookies() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let paths = test_paths();
+        let job_id = JobId::new();
+        let mut job = sample_queued_job(job_id);
+        job.cookies = BrowserCookies::None;
+        job.state = JobState::Failed;
+        store.insert_job(&job).unwrap();
+
+        store
+            .set_setting(SETTING_COOKIES, BrowserCookies::Chrome.as_str(), 2_000)
+            .unwrap();
+        store
+            .set_setting(SETTING_COOKIE_PROFILE, "Default", 2_000)
+            .unwrap();
+        store
+            .set_setting(SETTING_COOKIE_POLICY, CookiePolicy::Always.as_str(), 2_000)
+            .unwrap();
+
+        let (source, policy) = prepare_job_requeue(&store, &paths, job_id).unwrap();
+        assert_eq!(
+            source,
+            CookieSource::Browser {
+                browser: BrowserCookies::Chrome,
+                profile: Some("Default".to_owned()),
+            }
+        );
+        assert_eq!(policy, CookiePolicy::Always);
+
+        let updated = store.get_job(job_id).unwrap().unwrap();
+        assert_eq!(updated.cookies, BrowserCookies::Chrome);
+    }
+
+    #[test]
+    fn remember_cookie_auth_domain_merges_atomically_and_deduplicates() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        remember_cookie_auth_domain(&store, "https://www.youtube.com/watch?v=abc123");
+        remember_cookie_auth_domain(&store, "https://x.com/example/status/42");
+        remember_cookie_auth_domain(&store, "https://youtu.be/abc123");
+        let domains = load_cookie_auth_domains(&store);
+        assert!(domains.contains(&"youtube.com".to_owned()));
+        assert!(domains.contains(&"x.com".to_owned()));
+        assert_eq!(
+            domains
+                .iter()
+                .filter(|d| d.as_str() == "youtube.com")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn load_cookie_config_returns_none_when_cleared_in_sqlite() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let paths = test_paths();
+        let (unset_source, unset_policy) = load_cookie_config(&store, &paths);
+        assert_eq!(unset_source, CookieSource::None);
+        assert_eq!(unset_policy, CookiePolicy::Auto);
+
+        store.set_setting(SETTING_COOKIES, "none", 1_000).unwrap();
+        store
+            .set_setting(SETTING_COOKIE_PROFILE, "Default", 1_000)
+            .unwrap();
+        let (cleared_source, _) = load_cookie_config(&store, &paths);
+        assert_eq!(cleared_source, CookieSource::None);
     }
 
     #[test]
