@@ -841,6 +841,118 @@ pub struct WaitOutcome {
     pub event: Option<SpoolEvent>,
 }
 
+/// Wire protocol version served by `spool serve` under `/v1/...`.
+pub const HTTP_API_VERSION: u32 = 1;
+
+/// Structured JSON error payload returned by `spool serve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiErrorBody {
+    pub error: String,
+    pub code: String,
+}
+
+/// Response for `GET /v1/health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiHealthResponse {
+    pub status: String,
+    pub version: String,
+    pub api_version: u32,
+    pub tools_ready: bool,
+    pub active_jobs: usize,
+    pub media_count: usize,
+}
+
+/// Response for `GET /v1/doctor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiDoctorResponse {
+    pub all_available: bool,
+    pub tools: Vec<ToolStatus>,
+}
+
+/// Request body for `POST /v1/grab`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiGrabRequest {
+    pub url: String,
+    #[serde(default)]
+    pub preset: Option<Preset>,
+    #[serde(default)]
+    pub quality: Option<VideoQuality>,
+    #[serde(default)]
+    pub output_format: Option<OutputFormat>,
+}
+
+/// Response for `POST /v1/grab` (202 Accepted) and `POST /v1/queue/{job_id}/cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiJobResponse {
+    pub job: JobRecord,
+}
+
+/// Response for `GET /v1/queue`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiQueueResponse {
+    pub jobs: Vec<JobRecord>,
+    #[serde(default)]
+    pub progress: Vec<ProgressEvent>,
+}
+
+/// Request body for `POST /v1/probe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiProbeRequest {
+    pub url: String,
+}
+
+/// Response for `GET /v1/library`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiLibraryResponse {
+    pub media: Vec<MediaRecord>,
+    #[serde(default)]
+    pub summaries: Vec<MediaSummaryMeta>,
+}
+
+/// Response for `GET /v1/library/{media_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiMediaDetailResponse {
+    pub media: MediaRecord,
+    pub transcript: Option<TranscriptRecord>,
+    pub clips: Vec<ClipRecord>,
+}
+
+/// Request body for `POST /v1/library/{media_id}/transcript`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiTranscriptRequest {
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+/// Response for `POST /v1/library/{media_id}/transcript`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiTranscriptResponse {
+    pub transcript: TranscriptRecord,
+}
+
+/// Request body for `POST /v1/library/{media_id}/clip`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiClipRequest {
+    pub from: String,
+    pub to: String,
+}
+
+/// Response for `POST /v1/library/{media_id}/clip`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiClipResponse {
+    pub clip: ClipRecord,
+}
+
+/// Response for `GET /v1/events`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiEventsResponse {
+    pub boot_epoch: u64,
+    pub current_seq: i64,
+    pub events: Vec<SpoolEvent>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
