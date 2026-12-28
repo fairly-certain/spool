@@ -831,6 +831,8 @@ fn concise_probe_error(err: &EngineError) -> String {
         | EngineError::SpawnFailed { .. }
         | EngineError::TimedOut { .. }
         | EngineError::Cancelled { .. }
+        | EngineError::AuthRequired { .. }
+        | EngineError::CookieAccessDenied { .. }
         | EngineError::Io { .. }
         | EngineError::ParseError { .. }) => other.to_string(),
     }

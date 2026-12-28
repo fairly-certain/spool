@@ -7,12 +7,13 @@ use std::time::Duration;
 
 use serde_json::Value;
 use spool_protocol::{
-    BrowserCookies, Chapter, FormatDescriptor, JobId, JobState, MediaProbe, OutputFormat,
-    PlaylistEntry, Preset, ProgressEvent, ToolKind, VideoQuality,
+    BrowserCookies, Chapter, CookieSource, FormatDescriptor, JobId, JobState, MediaProbe,
+    OutputFormat, PlaylistEntry, Preset, ProgressEvent, ToolKind, VideoQuality,
 };
 use url::Url;
 
 use crate::EngineError;
+use crate::cookies::{enrich_ytdlp_error, preflight_cookie_source, stage_cookie_source};
 use crate::process::{
     CommandOutput, CommandSpec, DEFAULT_MAX_STDERR_BYTES, DEFAULT_MAX_STDOUT_BYTES, run_command,
     run_command_streaming,
@@ -132,6 +133,64 @@ pub fn with_cookies_from_browser(mut args: Vec<String>, cookies: BrowserCookies)
     args
 }
 
+/// Inserts explicit cookie flags before the `--` separator, validating profile names and
+/// cookie file paths against flag injection.
+///
+/// Always emits `--no-cookies` and/or `--no-cookies-from-browser` so user `yt-dlp` config
+/// files (such as `~/.config/yt-dlp/config`) cannot leak unintended cookies. For Chromium
+/// browser sources (`Chrome`, `Brave`, `Edge`), strips `--no-warnings` so macOS Keychain
+/// decryption diagnostics remain visible on stderr.
+pub fn with_cookie_source(
+    mut args: Vec<String>,
+    source: &CookieSource,
+) -> Result<Vec<String>, EngineError> {
+    let flags: Vec<String> = match source {
+        CookieSource::None => {
+            vec![
+                "--no-cookies".to_owned(),
+                "--no-cookies-from-browser".to_owned(),
+            ]
+        }
+        CookieSource::Browser { browser, profile } => {
+            let Some(browser_arg) = browser.ytdlp_arg() else {
+                return with_cookie_source(args, &CookieSource::None);
+            };
+            let arg_value = match profile.as_deref() {
+                Some(prof) => {
+                    let valid = spool_core::validate_cookie_profile(prof)?;
+                    format!("{browser_arg}:{valid}")
+                }
+                None => browser_arg.to_owned(),
+            };
+            if matches!(
+                browser,
+                BrowserCookies::Chrome | BrowserCookies::Brave | BrowserCookies::Edge
+            ) {
+                args.retain(|arg| arg != "--no-warnings");
+            }
+            vec![
+                "--no-cookies".to_owned(),
+                "--cookies-from-browser".to_owned(),
+                arg_value,
+            ]
+        }
+        CookieSource::File { path } => {
+            let valid_path = validate_option_value(path, "cookie file")?;
+            vec![
+                "--no-cookies-from-browser".to_owned(),
+                "--cookies".to_owned(),
+                valid_path.to_owned(),
+            ]
+        }
+    };
+    let insert_at = args
+        .iter()
+        .rposition(|arg| arg == "--")
+        .unwrap_or(args.len());
+    args.splice(insert_at..insert_at, flags);
+    Ok(args)
+}
+
 /// Inserts `--ffmpeg-location <path>` before the `--` separator when `ffmpeg_path` is `Some`,
 /// non-empty, does not start with `-`, and contains no control characters.
 #[must_use]
@@ -200,16 +259,38 @@ pub fn list_playlist_entries(
     proxy: Option<&str>,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<PlaylistEntry>, EngineError> {
+    list_playlist_entries_with_cookie_source(
+        yt_dlp_path,
+        url,
+        limit,
+        proxy,
+        &CookieSource::None,
+        cancel,
+    )
+}
+
+/// Lists entries from a playlist or channel URL with an optional [`CookieSource`].
+pub fn list_playlist_entries_with_cookie_source(
+    yt_dlp_path: &Path,
+    url: &Url,
+    limit: usize,
+    proxy: Option<&str>,
+    cookies: &CookieSource,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<PlaylistEntry>, EngineError> {
     let safe_proxy = validate_optional_proxy(proxy)?;
+    preflight_cookie_source(cookies)?;
+    let (staged_cookies, _staged_guard) = stage_cookie_source(cookies)?;
+    let args = with_cookie_source(build_playlist_args(url, limit, safe_proxy), &staged_cookies)?;
     let spec = CommandSpec {
         program: yt_dlp_path.to_path_buf(),
-        args: build_playlist_args(url, limit, safe_proxy),
+        args,
         cwd: None,
         timeout: PLAYLIST_TIMEOUT,
         max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
         max_stderr_bytes: DEFAULT_MAX_STDERR_BYTES,
     };
-    let output = run_command(&spec, cancel)?;
+    let output = run_command(&spec, cancel).map_err(|err| enrich_ytdlp_error(err, cookies))?;
     if output.stdout_truncated {
         return Err(EngineError::ParseError {
             context: "yt-dlp --flat-playlist output".to_owned(),
@@ -458,9 +539,42 @@ pub fn build_single_pass_grab_args(
     cookies: BrowserCookies,
     write_info_json_dir: Option<&Path>,
 ) -> Result<Vec<String>, EngineError> {
+    build_single_pass_grab_args_with_cookie_source(
+        url,
+        preset,
+        quality,
+        output_format,
+        output_dir,
+        clip,
+        js_runtime,
+        ffmpeg_path,
+        proxy,
+        &CookieSource::from_browser(cookies, None),
+        write_info_json_dir,
+    )
+}
+
+/// Builds single-pass `yt-dlp` arguments with a [`CookieSource`] (browser, profile, or file).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit inputs keep the builder stateless and easy to test"
+)]
+pub fn build_single_pass_grab_args_with_cookie_source(
+    url: &Url,
+    preset: Preset,
+    quality: Option<VideoQuality>,
+    output_format: Option<OutputFormat>,
+    output_dir: &Path,
+    clip: Option<(u64, u64)>,
+    js_runtime: Option<(ToolKind, &Path)>,
+    ffmpeg_path: Option<&Path>,
+    proxy: Option<&str>,
+    cookies: &CookieSource,
+    write_info_json_dir: Option<&Path>,
+) -> Result<Vec<String>, EngineError> {
     let safe_proxy = validate_optional_proxy(proxy)?;
     let safe_ffmpeg = validate_optional_ffmpeg(ffmpeg_path)?;
-    let mut args = with_cookies_from_browser(
+    let mut args = with_cookie_source(
         build_grab_args_full(
             url,
             preset,
@@ -473,7 +587,7 @@ pub fn build_single_pass_grab_args(
             safe_proxy,
         ),
         cookies,
-    );
+    )?;
 
     let insert_at = args
         .iter()
@@ -776,19 +890,40 @@ pub fn probe_url_with_options(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Result<MediaProbe, EngineError> {
-    probe_url_with_options_and_js_runtime(yt_dlp, url, proxy, None, cookies, timeout, cancel)
+    probe_url_with_cookie_source(
+        yt_dlp,
+        url,
+        proxy,
+        &CookieSource::from_browser(cookies, None),
+        timeout,
+        cancel,
+    )
 }
 
-fn probe_url_with_options_and_js_runtime(
+/// Runs `yt-dlp --dump-json` for `url` with optional `--proxy` and [`CookieSource`].
+pub fn probe_url_with_cookie_source(
+    yt_dlp: &Path,
+    url: &Url,
+    proxy: Option<&str>,
+    cookies: &CookieSource,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<MediaProbe, EngineError> {
+    probe_url_with_cookie_source_and_js_runtime(yt_dlp, url, proxy, None, cookies, timeout, cancel)
+}
+
+fn probe_url_with_cookie_source_and_js_runtime(
     yt_dlp: &Path,
     url: &Url,
     proxy: Option<&str>,
     js_runtime: Option<(ToolKind, &Path)>,
-    cookies: BrowserCookies,
+    cookies: &CookieSource,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Result<MediaProbe, EngineError> {
     let safe_proxy = validate_optional_proxy(proxy)?;
+    preflight_cookie_source(cookies)?;
+    let (staged_cookies, _staged_guard) = stage_cookie_source(cookies)?;
     let mut args = build_probe_args(url);
     if let Some((tool, path)) = js_runtime {
         let insert_at = args
@@ -803,13 +938,13 @@ fn probe_url_with_options_and_js_runtime(
     }
     let spec = CommandSpec {
         program: yt_dlp.to_path_buf(),
-        args: with_cookies_from_browser(with_proxy_arg(args, safe_proxy), cookies),
+        args: with_cookie_source(with_proxy_arg(args, safe_proxy), &staged_cookies)?,
         cwd: None,
         timeout,
         max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
         max_stderr_bytes: DEFAULT_MAX_STDERR_BYTES,
     };
-    let output = run_command(&spec, cancel)?;
+    let output = run_command(&spec, cancel).map_err(|err| enrich_ytdlp_error(err, cookies))?;
     if output.stdout_truncated {
         return Err(EngineError::ParseError {
             context: "yt-dlp --dump-json output".to_owned(),
@@ -1098,14 +1233,16 @@ pub fn grab_url_single_pass<FP, FM>(
     write_info_json_dir: Option<&Path>,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
-    mut on_progress: FP,
-    mut on_meta: FM,
+    on_progress: FP,
+    on_meta: FM,
 ) -> Result<SinglePassGrabOutcome, EngineError>
 where
     FP: FnMut(ProgressEvent),
     FM: FnMut(InlineMediaMeta),
 {
-    let args = build_single_pass_grab_args(
+    grab_url_single_pass_with_cookie_source(
+        yt_dlp,
+        job_id,
         url,
         preset,
         quality,
@@ -1115,7 +1252,57 @@ where
         js_runtime,
         ffmpeg_path,
         proxy,
-        cookies,
+        &CookieSource::from_browser(cookies, None),
+        write_info_json_dir,
+        timeout,
+        cancel,
+        on_progress,
+        on_meta,
+    )
+}
+
+/// Runs `yt-dlp` once with a [`CookieSource`] (browser, profile, or `cookies.txt` file),
+/// performing preflight cookie checks and classifying `yt-dlp` errors.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit inputs keep the runner stateless and easy to test without a builder"
+)]
+pub fn grab_url_single_pass_with_cookie_source<FP, FM>(
+    yt_dlp: &Path,
+    job_id: JobId,
+    url: &Url,
+    preset: Preset,
+    quality: Option<VideoQuality>,
+    output_format: Option<OutputFormat>,
+    output_dir: &Path,
+    clip: Option<(u64, u64)>,
+    js_runtime: Option<(ToolKind, &Path)>,
+    ffmpeg_path: Option<&Path>,
+    proxy: Option<&str>,
+    cookies: &CookieSource,
+    write_info_json_dir: Option<&Path>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    mut on_progress: FP,
+    mut on_meta: FM,
+) -> Result<SinglePassGrabOutcome, EngineError>
+where
+    FP: FnMut(ProgressEvent),
+    FM: FnMut(InlineMediaMeta),
+{
+    preflight_cookie_source(cookies)?;
+    let (staged_cookies, _staged_guard) = stage_cookie_source(cookies)?;
+    let args = build_single_pass_grab_args_with_cookie_source(
+        url,
+        preset,
+        quality,
+        output_format,
+        output_dir,
+        clip,
+        js_runtime,
+        ffmpeg_path,
+        proxy,
+        &staged_cookies,
         write_info_json_dir,
     )?;
 
@@ -1136,7 +1323,8 @@ where
             meta = Some(parsed_meta.clone());
             on_meta(parsed_meta);
         }
-    })?;
+    })
+    .map_err(|err| enrich_ytdlp_error(err, cookies))?;
     let file_path = parse_filepath_from_stdout(&output.stdout);
     let probe = write_info_json_dir.and_then(read_info_json_probe);
     Ok(SinglePassGrabOutcome {
@@ -1325,21 +1513,49 @@ pub fn fetch_subtitles_with_cookies(
     cookies: BrowserCookies,
     cancel: Option<&AtomicBool>,
 ) -> Result<FetchedSubtitles, EngineError> {
+    fetch_subtitles_with_cookie_source(
+        yt_dlp_path,
+        url,
+        language,
+        work_dir,
+        js_runtime,
+        &CookieSource::from_browser(cookies, None),
+        cancel,
+    )
+}
+
+/// Runs `yt-dlp` to download subtitles for `url` using an explicit JS runtime and [`CookieSource`].
+///
+/// Performs preflight cookie checks, classifies `yt-dlp` errors, and retries once with the best
+/// regional variant when a bare base code (such as `"en"`) produces no subtitle file.
+pub fn fetch_subtitles_with_cookie_source(
+    yt_dlp_path: &Path,
+    url: &Url,
+    language: &str,
+    work_dir: &Path,
+    js_runtime: Option<(ToolKind, &Path)>,
+    cookies: &CookieSource,
+    cancel: Option<&AtomicBool>,
+) -> Result<FetchedSubtitles, EngineError> {
     let valid_lang = spool_core::validate_sub_langs(language)?;
+    preflight_cookie_source(cookies)?;
     let output_template = work_dir.join("%(id)s.%(ext)s");
     let run_sub_fetch = |sub_lang: &str| -> Result<(), EngineError> {
+        let (staged_cookies, _staged_guard) = stage_cookie_source(cookies)?;
+        let args = with_cookie_source(
+            build_subtitle_args_with_js_runtime(url, sub_lang, &output_template, js_runtime),
+            &staged_cookies,
+        )?;
         let spec = CommandSpec {
             program: yt_dlp_path.to_path_buf(),
-            args: with_cookies_from_browser(
-                build_subtitle_args_with_js_runtime(url, sub_lang, &output_template, js_runtime),
-                cookies,
-            ),
+            args,
             cwd: None,
             timeout: SUBTITLE_TIMEOUT,
             max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
             max_stderr_bytes: DEFAULT_MAX_STDERR_BYTES,
         };
-        run_command(&spec, cancel)?;
+        let _: CommandOutput =
+            run_command(&spec, cancel).map_err(|err| enrich_ytdlp_error(err, cookies))?;
         Ok(())
     };
 
@@ -1349,7 +1565,7 @@ pub fn fetch_subtitles_with_cookies(
     let mut found_path = find_subtitle_file(work_dir, valid_lang)?;
 
     if found_path.is_none() && is_bare_subtitle_lang(valid_lang) {
-        let probe_result = probe_url_with_options_and_js_runtime(
+        let probe_result = probe_url_with_cookie_source_and_js_runtime(
             yt_dlp_path,
             url,
             None,
@@ -2002,6 +2218,107 @@ esac
         assert_eq!(with_cookies[len - 3], "brave");
         assert_eq!(with_cookies[len - 2], "--");
         assert_eq!(with_cookies[len - 1], url.as_str());
+    }
+
+    #[test]
+    fn with_cookie_source_handles_none_browser_profile_file_and_rejects_injection() {
+        let url = Url::parse("https://example.com/watch?v=1").unwrap();
+        let base = build_probe_args(&url);
+
+        let none = with_cookie_source(base.clone(), &CookieSource::None).expect("none source");
+        let len = none.len();
+        assert_eq!(none[len - 4], "--no-cookies");
+        assert_eq!(none[len - 3], "--no-cookies-from-browser");
+        assert_eq!(none[len - 2], "--");
+        assert_eq!(none[len - 1], url.as_str());
+        assert!(none.contains(&"--no-warnings".to_owned()));
+
+        let browser_none = with_cookie_source(
+            base.clone(),
+            &CookieSource::Browser {
+                browser: BrowserCookies::None,
+                profile: None,
+            },
+        )
+        .expect("browser none");
+        assert_eq!(browser_none, none);
+
+        let browser_only = with_cookie_source(
+            base.clone(),
+            &CookieSource::from_browser(BrowserCookies::Firefox, None),
+        )
+        .expect("browser without profile");
+        let len = browser_only.len();
+        assert_eq!(browser_only[len - 5], "--no-cookies");
+        assert_eq!(browser_only[len - 4], "--cookies-from-browser");
+        assert_eq!(browser_only[len - 3], "firefox");
+        assert_eq!(browser_only[len - 2], "--");
+        assert_eq!(browser_only[len - 1], url.as_str());
+        assert!(browser_only.contains(&"--no-warnings".to_owned()));
+
+        let safari = with_cookie_source(
+            base.clone(),
+            &CookieSource::from_browser(BrowserCookies::Safari, None),
+        )
+        .expect("safari source");
+        assert!(safari.contains(&"--no-warnings".to_owned()));
+        assert!(safari.contains(&"--no-cookies".to_owned()));
+
+        for chromium in [
+            BrowserCookies::Chrome,
+            BrowserCookies::Brave,
+            BrowserCookies::Edge,
+        ] {
+            let browser_profile = with_cookie_source(
+                base.clone(),
+                &CookieSource::from_browser(chromium, Some("Profile 1".to_owned())),
+            )
+            .expect("chromium browser with profile");
+            let len = browser_profile.len();
+            assert_eq!(browser_profile[len - 5], "--no-cookies");
+            assert_eq!(browser_profile[len - 4], "--cookies-from-browser");
+            assert_eq!(
+                browser_profile[len - 3],
+                format!("{}:Profile 1", chromium.ytdlp_arg().unwrap())
+            );
+            assert_eq!(browser_profile[len - 2], "--");
+            assert_eq!(browser_profile[len - 1], url.as_str());
+            assert!(
+                !browser_profile.contains(&"--no-warnings".to_owned()),
+                "{chromium:?} must keep warnings enabled for Keychain diagnostics"
+            );
+        }
+
+        let file_source = with_cookie_source(
+            base.clone(),
+            &CookieSource::from_file("/tmp/spool/cookies.txt"),
+        )
+        .expect("file source");
+        let len = file_source.len();
+        assert_eq!(file_source[len - 5], "--no-cookies-from-browser");
+        assert_eq!(file_source[len - 4], "--cookies");
+        assert_eq!(file_source[len - 3], "/tmp/spool/cookies.txt");
+        assert_eq!(file_source[len - 2], "--");
+        assert_eq!(file_source[len - 1], url.as_str());
+        assert!(file_source.contains(&"--no-warnings".to_owned()));
+
+        let bad_profile = with_cookie_source(
+            base.clone(),
+            &CookieSource::from_browser(BrowserCookies::Chrome, Some("../evil".to_owned())),
+        )
+        .expect_err("profile traversal must fail");
+        assert!(matches!(bad_profile, EngineError::InvalidUrl(_)));
+
+        let bad_profile_colon = with_cookie_source(
+            base.clone(),
+            &CookieSource::from_browser(BrowserCookies::Chrome, Some("a:b".to_owned())),
+        )
+        .expect_err("profile colon must fail");
+        assert!(matches!(bad_profile_colon, EngineError::InvalidUrl(_)));
+
+        let bad_file = with_cookie_source(base, &CookieSource::from_file("--exec"))
+            .expect_err("flag-like cookie file must fail");
+        assert!(matches!(bad_file, EngineError::InvalidArgument(_)));
     }
 
     #[test]
