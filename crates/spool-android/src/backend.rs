@@ -11,13 +11,17 @@ use std::time::{Duration, Instant};
 
 use rune::Waker;
 use spool_protocol::{
-    ApiClipRequest, ApiClipResponse, ApiDoctorResponse, ApiGrabRequest, ApiHealthResponse,
-    ApiLibraryResponse, ApiMediaDetailResponse, ApiQueueResponse, ApiTranscriptRequest,
-    ApiTranscriptResponse, JobId, JobRecord, JobState, MediaId,
+    ApiClearQueueResponse, ApiClipRequest, ApiClipResponse, ApiDoctorResponse,
+    ApiDoctorUpdateResponse, ApiGrabRequest, ApiHealthResponse, ApiLibraryResponse,
+    ApiMediaDetailResponse, ApiQueueResponse, ApiTranscriptRequest, ApiTranscriptResponse, ClipId,
+    JobId, JobRecord, JobState, MediaId,
 };
 
 use crate::client::{ClientError, SpoolClient};
-use crate::config::{SandboxConfig, save_config};
+use crate::config::{
+    MAX_EXPORTED_FILES, SandboxConfig, build_export_path, cleanup_stale_export_temps,
+    prune_export_dir, save_config,
+};
 
 const QUEUE_LIMIT: usize = 100;
 const LIBRARY_LIMIT: usize = 100;
@@ -35,12 +39,16 @@ pub(crate) enum BackendCommand {
         config: SandboxConfig,
         persist: bool,
     },
+    SaveConfig(SandboxConfig),
     CheckDoctor,
+    UpdateDoctor,
     RefreshLibrary {
         query: Option<String>,
     },
     Grab(ApiGrabRequest),
     CancelJob(JobId),
+    RetryJob(JobId),
+    ClearQueue,
     LoadMediaDetail(MediaId),
     FetchTranscript {
         id: MediaId,
@@ -49,6 +57,16 @@ pub(crate) enum BackendCommand {
     CreateClip {
         id: MediaId,
         req: ApiClipRequest,
+    },
+    ExportMedia {
+        id: MediaId,
+        title: String,
+        file_path: String,
+    },
+    ExportClip {
+        id: ClipId,
+        title: String,
+        file_path: String,
     },
     Shutdown,
 }
@@ -65,6 +83,7 @@ pub(crate) struct BackendMessage {
 pub(crate) enum BackendEvent {
     HealthUpdated(Result<ApiHealthResponse, String>),
     DoctorUpdated(Result<ApiDoctorResponse, String>),
+    DoctorUpdateFinished(Result<ApiDoctorUpdateResponse, String>),
     QueueUpdated(Result<ApiQueueResponse, String>),
     LibraryUpdated(Result<ApiLibraryResponse, String>),
     GrabFinished(Result<JobRecord, String>),
@@ -72,6 +91,11 @@ pub(crate) enum BackendEvent {
         job_id: JobId,
         result: Result<JobRecord, String>,
     },
+    RetryFinished {
+        job_id: JobId,
+        result: Result<JobRecord, String>,
+    },
+    QueueCleared(Result<ApiClearQueueResponse, String>),
     MediaDetailLoaded {
         media_id: MediaId,
         result: Result<ApiMediaDetailResponse, String>,
@@ -83,6 +107,10 @@ pub(crate) enum BackendEvent {
     ClipFinished {
         media_id: MediaId,
         result: Result<ApiClipResponse, String>,
+    },
+    ExportFinished {
+        title: String,
+        result: Result<PathBuf, String>,
     },
     ConfigPersistError(String),
 }
@@ -113,6 +141,7 @@ impl BackendHandle {
     pub(crate) fn spawn(
         initial_config: SandboxConfig,
         config_path: Option<PathBuf>,
+        export_dir: Option<PathBuf>,
         initial_generation: u64,
     ) -> Result<Self, String> {
         let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -125,9 +154,13 @@ impl BackendHandle {
         let worker = std::thread::Builder::new()
             .name("spool-android-net".to_owned())
             .spawn(move || {
+                let paths = WorkerPaths {
+                    config_path: config_path.as_deref(),
+                    export_dir: export_dir.as_deref(),
+                };
                 worker_loop(
                     &initial_config,
-                    config_path.as_deref(),
+                    &paths,
                     initial_generation,
                     &worker_shutdown,
                     &cmd_rx,
@@ -371,9 +404,14 @@ fn monotonic_now() -> Instant {
     Instant::now()
 }
 
+struct WorkerPaths<'a> {
+    config_path: Option<&'a Path>,
+    export_dir: Option<&'a Path>,
+}
+
 fn worker_loop(
     initial_config: &SandboxConfig,
-    config_path: Option<&Path>,
+    paths: &WorkerPaths<'_>,
     initial_generation: u64,
     shutdown: &AtomicBool,
     cmd_rx: &Receiver<BackendCommand>,
@@ -381,6 +419,9 @@ fn worker_loop(
     waker: &SharedWaker,
 ) {
     let mut state = WorkerState::new(initial_config, initial_generation);
+    if let Some(export_dir) = paths.export_dir {
+        cleanup_stale_export_temps(export_dir);
+    }
     let mut pending: VecDeque<BackendCommand> = VecDeque::new();
     if !shutdown.load(Ordering::Acquire) {
         state.refresh_all(true, evt_tx, waker);
@@ -433,7 +474,7 @@ fn worker_loop(
         if shutdown.load(Ordering::Acquire) || matches!(cmd, BackendCommand::Shutdown) {
             break;
         }
-        handle_command(&mut state, config_path, cmd, evt_tx, waker);
+        handle_command(&mut state, paths, cmd, evt_tx, waker);
         if monotonic_now() >= next_poll_at {
             next_poll_at = monotonic_now() + state.poll_interval();
         }
@@ -442,11 +483,13 @@ fn worker_loop(
 
 fn handle_command(
     state: &mut WorkerState,
-    config_path: Option<&Path>,
+    paths: &WorkerPaths<'_>,
     cmd: BackendCommand,
     evt_tx: &Sender<BackendMessage>,
     waker: &SharedWaker,
 ) {
+    let config_path = paths.config_path;
+    let export_dir = paths.export_dir;
     match cmd {
         BackendCommand::Configure {
             generation,
@@ -472,8 +515,36 @@ fn handle_command(
             state.last_query = None;
             state.refresh_all(true, evt_tx, waker);
         }
+        BackendCommand::SaveConfig(config) => {
+            if let Some(path) = config_path
+                && let Err(err) = save_config(path, &config)
+            {
+                emit(
+                    evt_tx,
+                    waker,
+                    state.generation,
+                    BackendEvent::ConfigPersistError(err),
+                );
+            }
+        }
         BackendCommand::CheckDoctor => {
             state.check_doctor(evt_tx, waker);
+        }
+        BackendCommand::UpdateDoctor => {
+            let res = match &state.client {
+                Ok(client) => client.update_doctor().map_err(|err| err.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let ok = res.is_ok();
+            emit(
+                evt_tx,
+                waker,
+                state.generation,
+                BackendEvent::DoctorUpdateFinished(res),
+            );
+            if ok {
+                state.refresh_health(evt_tx, waker);
+            }
         }
         BackendCommand::RefreshLibrary { query } => {
             state.refresh_library(query.as_deref(), evt_tx, waker);
@@ -512,6 +583,45 @@ fn handle_command(
                     job_id,
                     result: res,
                 },
+            );
+            if ok {
+                state.refresh_queue(evt_tx, waker);
+            }
+        }
+        BackendCommand::RetryJob(job_id) => {
+            let res = match &state.client {
+                Ok(client) => client
+                    .retry_job(job_id)
+                    .map(|r| r.job)
+                    .map_err(|e| e.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let ok = res.is_ok();
+            emit(
+                evt_tx,
+                waker,
+                state.generation,
+                BackendEvent::RetryFinished {
+                    job_id,
+                    result: res,
+                },
+            );
+            if ok {
+                state.has_active_jobs = true;
+                state.refresh_queue(evt_tx, waker);
+            }
+        }
+        BackendCommand::ClearQueue => {
+            let res = match &state.client {
+                Ok(client) => client.clear_queue().map_err(|e| e.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let ok = res.is_ok();
+            emit(
+                evt_tx,
+                waker,
+                state.generation,
+                BackendEvent::QueueCleared(res),
             );
             if ok {
                 state.refresh_queue(evt_tx, waker);
@@ -576,6 +686,57 @@ fn handle_command(
                 state.refresh_library(query.as_deref(), evt_tx, waker);
             }
         }
+        BackendCommand::ExportMedia {
+            id,
+            title,
+            file_path,
+        } => {
+            let result = export_file(export_dir, &title, &file_path, |dest| match &state.client {
+                Ok(client) => client
+                    .download_media_file(id, dest)
+                    .map_err(|e| e.to_string()),
+                Err(err) => Err(err.to_string()),
+            });
+            emit(
+                evt_tx,
+                waker,
+                state.generation,
+                BackendEvent::ExportFinished { title, result },
+            );
+        }
+        BackendCommand::ExportClip {
+            id,
+            title,
+            file_path,
+        } => {
+            let result = export_file(export_dir, &title, &file_path, |dest| match &state.client {
+                Ok(client) => client
+                    .download_clip_file(id, dest)
+                    .map_err(|e| e.to_string()),
+                Err(err) => Err(err.to_string()),
+            });
+            emit(
+                evt_tx,
+                waker,
+                state.generation,
+                BackendEvent::ExportFinished { title, result },
+            );
+        }
         BackendCommand::Shutdown => {}
     }
+}
+
+fn export_file(
+    export_dir: Option<&Path>,
+    title: &str,
+    file_path: &str,
+    download: impl FnOnce(&Path) -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    let Some(dir) = export_dir else {
+        return Err("File export directory is not available on this platform.".to_owned());
+    };
+    let dest = build_export_path(dir, title, file_path);
+    let saved = download(&dest)?;
+    prune_export_dir(dir, MAX_EXPORTED_FILES, Some(&saved));
+    Ok(saved)
 }

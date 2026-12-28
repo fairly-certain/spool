@@ -9,18 +9,20 @@ use std::time::Duration;
 
 use crate::client::{ClientError, SpoolClient, percent_encode_query_value};
 use crate::config::{
-    DEFAULT_ENDPOINT, EMULATOR_ENDPOINT, SandboxConfig, extract_shared_url, load_config,
-    normalize_endpoint, save_config,
+    AppearanceMode, DEFAULT_ENDPOINT, EMULATOR_ENDPOINT, SandboxConfig, build_export_path,
+    cleanup_stale_export_temps, extract_shared_url, load_config, normalize_endpoint,
+    prune_export_dir, save_config,
 };
-use crate::state::{AppState, ConnectionState, Tab};
+use crate::state::{AppState, ConnectionState, Tab, job_count_label};
 use crate::theme::METRICS;
 use crate::ui;
 use rune::{Env, Key, KeyEvent, Mods, Runtime, SharedContent};
 use spool_protocol::{
-    ApiDoctorResponse, ApiErrorBody, ApiGrabRequest, ApiHealthResponse, ApiJobResponse,
-    ApiLibraryResponse, ApiMediaDetailResponse, ApiQueueResponse, BrowserCookies, JobId, JobRecord,
-    JobState, MediaId, MediaRecord, MediaSummaryMeta, OutputFormat, Preset, ProgressEvent,
-    ToolKind, ToolStatus, TranscriptRecord, TranscriptSegment, VideoQuality,
+    ApiClearQueueResponse, ApiDoctorResponse, ApiDoctorUpdateResponse, ApiErrorBody,
+    ApiGrabRequest, ApiHealthResponse, ApiJobResponse, ApiLibraryResponse, ApiMediaDetailResponse,
+    ApiQueueResponse, BrowserCookies, ClipId, ClipRecord, JobId, JobRecord, JobState, MediaId,
+    MediaRecord, MediaSummaryMeta, OutputFormat, Preset, ProgressEvent, ToolKind, ToolStatus,
+    TranscriptRecord, TranscriptSegment, VideoQuality,
 };
 
 struct TempTestDir(PathBuf);
@@ -96,7 +98,8 @@ struct CapturedRequest {
 struct MockReply {
     status: u16,
     reason: &'static str,
-    body: String,
+    content_type: &'static str,
+    body: Vec<u8>,
 }
 
 impl MockReply {
@@ -104,6 +107,16 @@ impl MockReply {
         Self {
             status,
             reason,
+            content_type: "application/json",
+            body: body.into_bytes(),
+        }
+    }
+
+    fn bytes(status: u16, reason: &'static str, content_type: &'static str, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            reason,
+            content_type,
             body,
         }
     }
@@ -131,14 +144,15 @@ fn spawn_mock_server(
             drop(stream.set_read_timeout(Some(Duration::from_secs(5))));
             let req = read_http_request(&mut stream);
             captured_bg.lock().expect("lock captured").push(req);
-            let response = format!(
-                "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            let header = format!(
+                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 reply.status,
                 reply.reason,
+                reply.content_type,
                 reply.body.len(),
-                reply.body
             );
-            stream.write_all(response.as_bytes()).expect("write reply");
+            stream.write_all(header.as_bytes()).expect("write header");
+            stream.write_all(&reply.body).expect("write body");
             drop(stream.flush());
         }
     });
@@ -309,6 +323,7 @@ fn endpoint_validation_and_config_atomic_round_trip() {
     let saved = SandboxConfig {
         endpoint_url: "http://10.0.2.2:7780".to_owned(),
         bearer_token: Some("secret-token".to_owned()),
+        appearance: AppearanceMode::Dark,
     };
     save_config(&path, &saved).expect("save config");
     assert_eq!(load_config(&path), saved);
@@ -392,6 +407,7 @@ fn http_client_health_auth_queue_grab_search_and_error_decoding() {
     let client = SpoolClient::new(&SandboxConfig {
         endpoint_url: base_url,
         bearer_token: Some("tok-123".to_owned()),
+        appearance: AppearanceMode::System,
     })
     .expect("build client");
 
@@ -447,6 +463,7 @@ fn http_client_rejects_https_endpoint_cleanly() {
     let err = SpoolClient::new(&SandboxConfig {
         endpoint_url: "https://example.com:7780".to_owned(),
         bearer_token: None,
+        appearance: AppearanceMode::System,
     })
     .expect_err("reject https");
     assert!(matches!(err, ClientError::InvalidConfig(_)));
@@ -563,6 +580,7 @@ fn ui_grab_submission_and_share_prefill() {
         &SandboxConfig {
             endpoint_url: base_url,
             bearer_token: None,
+            appearance: AppearanceMode::System,
         },
     )
     .expect("save config");
@@ -702,4 +720,353 @@ fn quality_format_normalization_and_sandbox_switch_clears_state() {
     assert!(state.media.is_empty());
     assert_eq!(state.selected_media_id, None);
     assert_eq!(state.config.endpoint_url, EMULATOR_ENDPOINT);
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixture file creation in TempTestDir"
+)]
+fn appearance_mode_config_round_trip_and_backwards_compat() {
+    assert!(AppearanceMode::System.resolve_dark(true));
+    assert!(!AppearanceMode::System.resolve_dark(false));
+    assert!(AppearanceMode::Dark.resolve_dark(false));
+    assert!(!AppearanceMode::Light.resolve_dark(true));
+
+    let dir = TempTestDir::new("appearance");
+    let legacy_path = dir.path().join("legacy.json");
+    std::fs::write(&legacy_path, r#"{"endpoint_url":"http://127.0.0.1:7780"}"#)
+        .expect("write legacy config");
+    let loaded = load_config(&legacy_path);
+    assert_eq!(loaded.appearance, AppearanceMode::System);
+
+    let cfg_path = dir.path().join("modern.json");
+    let light = SandboxConfig {
+        endpoint_url: DEFAULT_ENDPOINT.to_owned(),
+        bearer_token: None,
+        appearance: AppearanceMode::Light,
+    };
+    save_config(&cfg_path, &light).expect("save light config");
+    let raw = std::fs::read_to_string(&cfg_path).expect("read config json");
+    assert!(raw.contains(r#""appearance": "light""#));
+    assert_eq!(load_config(&cfg_path), light);
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixture file creation in TempTestDir"
+)]
+fn export_path_sanitizes_and_prune_keeps_five_most_recent() {
+    let dir = TempTestDir::new("exports");
+    let p1 = build_export_path(dir.path(), "My Video: Part 1/2?", "/sandbox/file.WEBM");
+    let p1_name = p1.file_name().and_then(|n| n.to_str()).expect("file name");
+    assert!(p1_name.starts_with("My Video-Part 1-2-"), "{p1_name}");
+    assert!(p1_name.ends_with(".webm"), "{p1_name}");
+
+    let p2 = build_export_path(dir.path(), "My Video: Part 1/2?", "/sandbox/file.WEBM");
+    assert_ne!(p1, p2, "repeated exports must use unique immutable paths");
+
+    let no_ext = build_export_path(dir.path(), "No Ext", "/sandbox/media_blob");
+    assert!(
+        no_ext
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("No Ext-") && n.ends_with(".mp4"))
+    );
+
+    let cjk = "日本語タイトルテスト".repeat(20);
+    let cjk_path = build_export_path(dir.path(), &cjk, "/sandbox/video.mp4");
+    let cjk_name = cjk_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("utf8 cjk file name");
+    assert!(
+        cjk_name.len() < 240,
+        "UTF-8 byte length must stay under NAME_MAX: {}",
+        cjk_name.len()
+    );
+
+    let stale_tmp = dir.path().join(".spool-export-old.tmp");
+    std::fs::write(&stale_tmp, b"abandoned").expect("write stale tmp");
+    cleanup_stale_export_temps(dir.path());
+    assert!(!stale_tmp.exists(), "startup cleanup must remove stale tmp");
+
+    let hidden = dir.path().join(".in-progress.tmp");
+    std::fs::write(&hidden, b"tmp").expect("write hidden");
+    for i in 0..7u64 {
+        let p = dir.path().join(format!("export-{i}.mp4"));
+        let file = std::fs::File::create(&p).expect("create export");
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + i))
+            .expect("set mtime");
+    }
+    let protected = dir.path().join("export-0.mp4");
+    prune_export_dir(dir.path(), 5, Some(&protected));
+
+    assert!(hidden.exists(), "hidden temp files must not be pruned");
+    assert!(protected.exists(), "protected file must remain");
+    let remaining_regular = std::fs::read_dir(dir.path())
+        .expect("read dir")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_str().is_some_and(|n| !n.starts_with('.')))
+        .count();
+    assert_eq!(remaining_regular, 5);
+}
+
+#[test]
+fn http_client_update_doctor_retry_clear_and_streaming_downloads() {
+    let job_id = JobId::new();
+    let media_id = MediaId::new();
+    let clip_id = ClipId::new();
+
+    let update_resp = ApiDoctorUpdateResponse {
+        ok: true,
+        message: Some("yt-dlp is up to date".to_owned()),
+        error: None,
+        doctor: ApiDoctorResponse {
+            all_available: true,
+            tools: vec![ToolStatus {
+                tool: ToolKind::YtDlp,
+                available: true,
+                version: Some("2026.02.01".to_owned()),
+                path: Some("/usr/bin/yt-dlp".to_owned()),
+                error: None,
+            }],
+        },
+    };
+    let retry_resp = ApiJobResponse {
+        job: sample_job(job_id, JobState::Queued, Some("Retried Job")),
+    };
+    let clear_resp = ApiClearQueueResponse { cleared: 2 };
+    let media_bytes: Vec<u8> = (0..(96 * 1024 + 137)).map(|i| (i % 251) as u8).collect();
+    let clip_bytes = b"clip-payload-bytes".to_vec();
+    let not_found = ApiErrorBody {
+        error: "media file missing".to_owned(),
+        code: "not_found".to_owned(),
+    };
+
+    let (base_url, captured, server) = spawn_mock_server(vec![
+        MockReply::json(
+            200,
+            "OK",
+            serde_json::to_string(&update_resp).expect("update json"),
+        ),
+        MockReply::json(
+            200,
+            "OK",
+            serde_json::to_string(&retry_resp).expect("retry json"),
+        ),
+        MockReply::json(
+            200,
+            "OK",
+            serde_json::to_string(&clear_resp).expect("clear json"),
+        ),
+        MockReply::bytes(200, "OK", "video/mp4", media_bytes.clone()),
+        MockReply::bytes(200, "OK", "video/mp4", clip_bytes.clone()),
+        MockReply::json(
+            404,
+            "Not Found",
+            serde_json::to_string(&not_found).expect("error json"),
+        ),
+    ]);
+
+    let client = SpoolClient::new(&SandboxConfig {
+        endpoint_url: base_url,
+        bearer_token: Some("tok-phase2".to_owned()),
+        appearance: AppearanceMode::System,
+    })
+    .expect("build client");
+
+    assert_eq!(client.update_doctor().expect("update doctor"), update_resp);
+    assert_eq!(client.retry_job(job_id).expect("retry job"), retry_resp);
+    assert_eq!(client.clear_queue().expect("clear queue"), clear_resp);
+
+    let dir = TempTestDir::new("downloads");
+    let media_dest = dir.path().join("media.mp4");
+    let saved_media = client
+        .download_media_file(media_id, &media_dest)
+        .expect("download media");
+    assert_eq!(saved_media, media_dest);
+    assert_eq!(std::fs::read(&media_dest).expect("read media"), media_bytes);
+
+    let clip_dest = dir.path().join("clip.mp4");
+    let saved_clip = client
+        .download_clip_file(clip_id, &clip_dest)
+        .expect("download clip");
+    assert_eq!(saved_clip, clip_dest);
+    assert_eq!(std::fs::read(&clip_dest).expect("read clip"), clip_bytes);
+
+    let missing_dest = dir.path().join("missing.mp4");
+    let err = client
+        .download_media_file(media_id, &missing_dest)
+        .expect_err("expected 404");
+    assert_eq!(
+        err,
+        ClientError::Api {
+            status: 404,
+            code: "not_found".to_owned(),
+            message: "media file missing".to_owned(),
+        }
+    );
+    assert!(!missing_dest.exists());
+
+    let leftover_tmps = std::fs::read_dir(dir.path())
+        .expect("read download dir")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .count();
+    assert_eq!(leftover_tmps, 0);
+
+    server.join().expect("server thread");
+
+    let reqs = captured.lock().expect("lock captured");
+    assert_eq!(reqs.len(), 6);
+    assert_eq!(reqs[0].request_line, "POST /v1/doctor/update HTTP/1.1");
+    assert_eq!(
+        reqs[1].request_line,
+        format!("POST /v1/queue/{job_id}/retry HTTP/1.1")
+    );
+    assert_eq!(reqs[2].request_line, "POST /v1/queue/clear HTTP/1.1");
+    assert_eq!(
+        reqs[3].request_line,
+        format!("GET /v1/media/{media_id}/file HTTP/1.1")
+    );
+    assert_eq!(
+        reqs[4].request_line,
+        format!("GET /v1/clips/{clip_id}/file HTTP/1.1")
+    );
+}
+
+#[test]
+fn ui_queue_pluralisation_retry_clear_and_tools_warning() {
+    assert_eq!(job_count_label(0), "0 jobs");
+    assert_eq!(job_count_label(1), "1 job");
+    assert_eq!(job_count_label(2), "2 jobs");
+
+    let active_id = JobId::new();
+    let failed_id = JobId::new();
+    let completed_id = JobId::new();
+
+    let mut state = AppState::default();
+    state.connection = ConnectionState::Connected {
+        version: "0.1.0".to_owned(),
+        tools_ready: false,
+        active_jobs: 1,
+        media_count: 0,
+    };
+    state.jobs = vec![sample_job(active_id, JobState::Downloading, Some("Active"))];
+
+    let mut rt = Runtime::new(
+        state,
+        ui::view,
+        (METRICS.phone_w, METRICS.phone_h),
+        Env::new(true, 3.0),
+    );
+    rt.frame(0.0);
+
+    assert!(rt.find("queue-tools-warning").is_some());
+    assert!(rt.find("queue-update-ytdlp").is_some());
+    assert!(rt.find("queue-open-sandbox").is_some());
+    assert!(rt.find("queue-clear-button").is_none());
+    assert!(rt.find(&format!("job-retry-{active_id}")).is_none());
+
+    // Re-render with tools ready and both retryable + terminal jobs.
+    let mut ready_state = AppState::default();
+    ready_state.connection = ConnectionState::Connected {
+        version: "0.1.0".to_owned(),
+        tools_ready: true,
+        active_jobs: 1,
+        media_count: 0,
+    };
+    ready_state.jobs = vec![
+        sample_job(active_id, JobState::Downloading, Some("Active")),
+        sample_job(failed_id, JobState::Failed, Some("Failed")),
+        sample_job(completed_id, JobState::Completed, Some("Done")),
+    ];
+    let mut rt_ready = Runtime::new(
+        ready_state,
+        ui::view,
+        (METRICS.phone_w, METRICS.phone_h),
+        Env::new(true, 3.0),
+    );
+    rt_ready.frame(0.0);
+
+    assert!(rt_ready.find("queue-tools-warning").is_none());
+    assert!(rt_ready.find("queue-clear-button").is_some());
+    assert!(rt_ready.find(&format!("job-retry-{failed_id}")).is_some());
+    assert!(
+        rt_ready
+            .find(&format!("job-retry-{completed_id}"))
+            .is_none()
+    );
+}
+
+#[test]
+fn ui_sandbox_appearance_chips_and_update_button() {
+    let mut state = AppState::default();
+    state.tab = Tab::Sandbox;
+    let mut rt = Runtime::new(
+        state,
+        ui::view,
+        (METRICS.phone_w, METRICS.phone_h),
+        Env::new(true, 3.0),
+    );
+    rt.frame(0.0);
+
+    assert!(rt.find("sandbox-update-ytdlp").is_some());
+    let (lx, ly) = rt.find("appearance-light").expect("light chip");
+    rt.pointer_down(lx, ly);
+    rt.pointer_up(lx, ly);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.config.appearance, AppearanceMode::Light);
+
+    let (dx, dy) = rt.find("appearance-dark").expect("dark chip");
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.config.appearance, AppearanceMode::Dark);
+}
+
+#[test]
+fn ui_library_detail_share_buttons_and_export_triggers_share() {
+    let media_id = MediaId::new();
+    let clip_id = ClipId::new();
+    let media = sample_media(media_id, "Exportable Episode");
+
+    let mut state = AppState::default();
+    state.tab = Tab::Library;
+    state.selected_media_id = Some(media_id);
+    state.media = vec![media.clone()];
+    state.media_detail = Some(ApiMediaDetailResponse {
+        media,
+        transcript: None,
+        clips: vec![ClipRecord {
+            id: clip_id,
+            media_id,
+            start_seconds: 10,
+            end_seconds: 30,
+            file_path: "/sandbox/clips/clip1.mp4".to_owned(),
+            created_at_ms: 1_700_000_020_000,
+        }],
+    });
+
+    let mut rt = Runtime::new(
+        state,
+        ui::view,
+        (METRICS.phone_w, METRICS.phone_h),
+        Env::new(true, 3.0),
+    );
+    rt.frame(0.0);
+
+    assert!(rt.find("detail-share-media").is_some());
+    assert!(rt.find(&format!("clip-share-{clip_id}")).is_some());
+
+    // Pending share file is flushed by poll_backend into Tx::share.
+    rt.state.pending_share_file = Some((
+        "Exportable Episode".to_owned(),
+        PathBuf::from("/tmp/exportable.mp4"),
+    ));
+    let mut tx = rune::Tx::default();
+    assert!(rt.state.poll_backend(0.0, &mut tx));
+    assert!(rt.state.pending_share_file.is_none());
 }

@@ -4,9 +4,16 @@ use rune::{El, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Divider, TextInput};
 use spool_protocol::ToolStatus;
 
+use crate::config::AppearanceMode;
 use crate::state::{AppState, ConnectionState};
 use crate::theme::{METRICS, Paint};
-use crate::ui::{scroll_pane, status_pill};
+use crate::ui::{chip_button, scroll_pane, status_pill};
+
+const APPEARANCE_CHIPS: &[(AppearanceMode, &str, &str)] = &[
+    (AppearanceMode::System, "System", "appearance-system"),
+    (AppearanceMode::Dark, "Dark", "appearance-dark"),
+    (AppearanceMode::Light, "Light", "appearance-light"),
+];
 
 pub(crate) fn view(state: &AppState, p: Paint) -> El {
     let header = row()
@@ -28,6 +35,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .gap(METRICS.gap_md)
         .child(status_banner(&state.connection, p))
         .child(connection_form(state, p))
+        .child(appearance_card(state.config.appearance, p))
         .child(Divider::horizontal().build(p.k))
         .child(tool_health_section(state, p))
         .child(setup_hint_card(p));
@@ -179,7 +187,7 @@ fn connection_form(state: &AppState, p: Paint) -> El {
                 ),
         )
         .child(
-            row()
+            col()
                 .w_full()
                 .gap(METRICS.gap_sm)
                 .child(
@@ -188,23 +196,66 @@ fn connection_form(state: &AppState, p: Paint) -> El {
                         .on_press(AppState::save_and_connect)
                         .build(p.k)
                         .key("sandbox-save-connect")
-                        .grow(1.0)
+                        .w_full()
                         .h(METRICS.touch_h),
                 )
                 .child(
-                    Button::new(if state.doctor_busy {
-                        "Checking..."
-                    } else {
-                        "Check Tools"
-                    })
-                    .variant(ButtonVariant::Neutral)
-                    .disabled(state.doctor_busy)
-                    .on_press(AppState::check_tools)
-                    .build(p.k)
-                    .key("sandbox-check-tools")
-                    .h(METRICS.touch_h),
+                    row()
+                        .w_full()
+                        .gap(METRICS.gap_sm)
+                        .child(
+                            Button::new(if state.doctor_busy {
+                                "Checking..."
+                            } else {
+                                "Check Tools"
+                            })
+                            .variant(ButtonVariant::Neutral)
+                            .disabled(state.doctor_busy)
+                            .on_press(AppState::check_tools)
+                            .build(p.k)
+                            .key("sandbox-check-tools")
+                            .grow(1.0)
+                            .h(METRICS.touch_h),
+                        )
+                        .child(
+                            Button::new(if state.doctor_update_busy {
+                                "Updating..."
+                            } else {
+                                "Update yt-dlp"
+                            })
+                            .variant(ButtonVariant::Neutral)
+                            .disabled(state.doctor_update_busy)
+                            .on_press(AppState::update_doctor)
+                            .build(p.k)
+                            .key("sandbox-update-ytdlp")
+                            .grow(1.0)
+                            .h(METRICS.touch_h),
+                        ),
                 ),
         )
+}
+
+fn appearance_card(active: AppearanceMode, p: Paint) -> El {
+    let mut chips = row().w_full().flex_wrap().gap(METRICS.gap_sm);
+    for &(mode, label, key) in APPEARANCE_CHIPS {
+        chips = chips.child(chip_button(
+            key,
+            label,
+            active == mode,
+            move |s: &mut AppState| s.set_appearance(mode),
+            p,
+        ));
+    }
+    col()
+        .key("sandbox-appearance-card")
+        .w_full()
+        .padding(METRICS.pad_card)
+        .gap(METRICS.gap_sm)
+        .radius(METRICS.radius_md)
+        .fill(p.bg_card())
+        .border(METRICS.border_w, p.border())
+        .child(text("Appearance").font(p.card_title()).color(p.text()))
+        .child(chips)
 }
 
 fn tool_health_section(state: &AppState, p: Paint) -> El {

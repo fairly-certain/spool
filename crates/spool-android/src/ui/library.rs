@@ -227,10 +227,13 @@ fn detail_view(state: &AppState, media_id: spool_protocol::MediaId, p: Paint) ->
         }
         meta_parts.push(format_bytes(m.size_bytes));
 
+        let export_title = m.title.clone();
+        let export_path = m.file_path.clone();
+        let export_id = m.id;
         content = content.child(
             col()
                 .w_full()
-                .gap(METRICS.gap_xs)
+                .gap(METRICS.gap_sm)
                 .child(
                     text(&m.title)
                         .font(p.section_title())
@@ -242,6 +245,23 @@ fn detail_view(state: &AppState, media_id: spool_protocol::MediaId, p: Paint) ->
                         .font(p.caption())
                         .color(p.muted())
                         .wrap(),
+                )
+                .child(
+                    Button::new(if state.export_busy {
+                        "Downloading..."
+                    } else {
+                        "Download & Share"
+                    })
+                    .variant(ButtonVariant::Neutral)
+                    .icon(&icons::SHARE)
+                    .disabled(state.export_busy)
+                    .on_press(move |s: &mut AppState| {
+                        s.export_media(export_id, export_title.clone(), export_path.clone());
+                    })
+                    .build(p.k)
+                    .key("detail-share-media")
+                    .w_full()
+                    .h(METRICS.touch_h),
                 ),
         );
     }
@@ -267,7 +287,7 @@ fn detail_view(state: &AppState, media_id: spool_protocol::MediaId, p: Paint) ->
             p,
         ))
         .child(Divider::horizontal().build(p.k))
-        .child(clip_section(state, clips, p));
+        .child(clip_section(state, clips, &title_for_share, p));
 
     col()
         .key("library-detail-screen")
@@ -415,7 +435,7 @@ fn transcript_section(
     section
 }
 
-fn clip_section(state: &AppState, clips: &[ClipRecord], p: Paint) -> El {
+fn clip_section(state: &AppState, clips: &[ClipRecord], media_title: &str, p: Paint) -> El {
     let mut section = col()
         .w_full()
         .gap(METRICS.gap_sm)
@@ -471,16 +491,49 @@ fn clip_section(state: &AppState, clips: &[ClipRecord], p: Paint) -> El {
                 format_duration(clip.start_seconds),
                 format_duration(clip.end_seconds)
             );
+            let clip_id = clip.id;
+            let clip_title = format!(
+                "{media_title} clip {}-{}",
+                clip.start_seconds, clip.end_seconds
+            );
+            let clip_path = clip.file_path.clone();
             section = section.child(
                 col()
-                    .key(format!("clip-row-{}", clip.id))
+                    .key(format!("clip-row-{clip_id}"))
                     .w_full()
                     .padding(METRICS.pad_card)
                     .gap(METRICS.gap_xs)
                     .radius(METRICS.radius_md)
                     .fill(p.bg_card())
                     .border(METRICS.border_w, p.border())
-                    .child(text(range).font(p.card_title()).color(p.text()))
+                    .child(
+                        row()
+                            .w_full()
+                            .items_center()
+                            .gap(METRICS.gap_sm)
+                            .child(
+                                text(range)
+                                    .font(p.card_title())
+                                    .color(p.text())
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                            )
+                            .child(
+                                Button::new("Share")
+                                    .variant(ButtonVariant::Neutral)
+                                    .icon(&icons::SHARE)
+                                    .disabled(state.export_busy)
+                                    .on_press(move |s: &mut AppState| {
+                                        s.export_clip(
+                                            clip_id,
+                                            clip_title.clone(),
+                                            clip_path.clone(),
+                                        );
+                                    })
+                                    .build(p.k)
+                                    .key(format!("clip-share-{clip_id}")),
+                            ),
+                    )
                     .child(
                         text(&clip.file_path)
                             .font(p.k.ty.mono)

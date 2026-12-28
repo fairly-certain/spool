@@ -104,6 +104,24 @@ Register it in any MCP-compatible client:
 }
 ```
 
+### HTTP API server (`spool serve`) & Android thin client
+
+`spool serve` exposes the local library, queue, clip/media file streaming, events, and tool health over HTTP/1.1 JSON (`/v1/*`) for thin clients such as `spool-android`:
+
+```sh
+# Loopback default (127.0.0.1:7780, no token required)
+spool serve
+
+# Non-loopback bind requires both --allow-remote and a bearer token (or SPOOL_SERVE_TOKEN)
+spool serve --bind 0.0.0.0:7780 --allow-remote --token "$SPOOL_SERVE_TOKEN"
+```
+
+Inside an Android Linux Terminal VM, Termux, or an Android emulator environment, run `spool serve` locally on `127.0.0.1:7780` (or point the app at a remote instance protected with `--allow-remote --token`). Build the thin-client APK without Gradle:
+
+```sh
+bash scripts/build-android.sh --abi x86_64    # or --abi arm64-v8a --release
+```
+
 ### Optional suite seams
 
 All cross-tool integrations are opt-in and off by default:
@@ -151,8 +169,9 @@ Spool enforces a strict workspace crate DAG with `unsafe_code = "forbid"` across
 | `crates/spool-core` | URL validation, presets, job state transitions, and deterministic VTT/SRT rolling-caption cleaner. Depends only on `spool-protocol`. |
 | `crates/spool-store` | SQLite WAL + FTS5 library, jobs, transcripts, clips, audit log, and atomic file helpers (`spool_store::durable`). Depends only on `spool-protocol`. |
 | `crates/spool-engine` | Supervised `yt-dlp`, `ffmpeg`, `ffprobe`, and JS runtime execution plus `ToolDoctor` health checks. Depends on `spool-protocol` and `spool-core`. |
-| `crates/spool-cli` | `spool` CLI and `spool mcp serve` stdio MCP server. Zero Rune/GUI deps. |
+| `crates/spool-cli` | `spool` CLI, `spool mcp serve` stdio MCP server, and `spool serve` HTTP/1.1 API server. Zero Rune/GUI deps. |
 | `crates/spool-desktop` | Native Anomaly Rune desktop UI (`rune-kit` + `rune-theme-opencode`). |
+| `crates/spool-android` | Thin Android client targeting `spool serve` (`rune`, `rune-http`, `rune-kit`, `rune-theme-opencode`, `spool-core`, `spool-protocol`). |
 
 Common commands:
 

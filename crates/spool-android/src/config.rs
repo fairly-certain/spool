@@ -16,12 +16,39 @@ pub(crate) const EMULATOR_ENDPOINT: &str = "http://10.0.2.2:7780";
 /// JSON file stored under `rune::android::files_dir()` when running on Android.
 pub(crate) const CONFIG_FILE_NAME: &str = "spool_android_config.json";
 
-/// Persisted connection settings for talking to a `spool serve` sandbox.
+/// Maximum number of recently exported media/clip files retained on device.
+pub(crate) const MAX_EXPORTED_FILES: usize = 5;
+
+/// User-selected app colour scheme.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AppearanceMode {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+impl AppearanceMode {
+    /// Resolves whether the frame should render in dark mode given the OS preference.
+    #[must_use]
+    pub(crate) const fn resolve_dark(self, system_dark: bool) -> bool {
+        match self {
+            Self::System => system_dark,
+            Self::Dark => true,
+            Self::Light => false,
+        }
+    }
+}
+
+/// Persisted connection and UI settings for talking to a `spool serve` sandbox.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SandboxConfig {
     pub(crate) endpoint_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) bearer_token: Option<String>,
+    #[serde(default)]
+    pub(crate) appearance: AppearanceMode,
 }
 
 impl fmt::Debug for SandboxConfig {
@@ -29,6 +56,7 @@ impl fmt::Debug for SandboxConfig {
         f.debug_struct("SandboxConfig")
             .field("endpoint_url", &self.endpoint_url)
             .field("has_bearer_token", &self.bearer_token.is_some())
+            .field("appearance", &self.appearance)
             .finish()
     }
 }
@@ -38,6 +66,7 @@ impl Default for SandboxConfig {
         Self {
             endpoint_url: DEFAULT_ENDPOINT.to_owned(),
             bearer_token: None,
+            appearance: AppearanceMode::System,
         }
     }
 }
@@ -53,6 +82,115 @@ pub(crate) fn default_config_path() -> Option<PathBuf> {
 #[must_use]
 pub(crate) const fn default_config_path() -> Option<PathBuf> {
     None
+}
+
+/// Returns the default media/clip export directory on Android, or `None` on non-Android hosts.
+#[cfg(target_os = "android")]
+#[must_use]
+pub(crate) fn default_export_dir() -> Option<PathBuf> {
+    rune::android::files_dir().map(|dir| dir.join("exports"))
+}
+
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub(crate) const fn default_export_dir() -> Option<PathBuf> {
+    None
+}
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_EXPORT_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_EXPORT_STEM_BYTES: usize = 160;
+
+fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> &str {
+    if raw.len() <= max_bytes {
+        return raw;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    &raw[..end]
+}
+
+/// Builds a unique, immutable export path inside `export_dir` bounded safely under `NAME_MAX`.
+#[must_use]
+pub(crate) fn build_export_path(export_dir: &Path, title: &str, file_path: &str) -> PathBuf {
+    let raw_stem = spool_core::sanitize_filename(title);
+    let stem = truncate_utf8_bytes(&raw_stem, MAX_EXPORT_STEM_BYTES).trim_end_matches([' ', '.']);
+    let safe_stem = if stem.is_empty() { "media" } else { stem };
+    let ext = Path::new(file_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::trim)
+        .filter(|e| !e.is_empty() && e.len() <= 12 && e.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .map_or_else(|| "mp4".to_owned(), str::to_ascii_lowercase);
+    let seq = NEXT_EXPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    export_dir.join(format!("{safe_stem}-{pid}-{seq}.{ext}"))
+}
+
+/// Removes abandoned hidden temporary download files left behind by a prior crashed process.
+pub(crate) fn cleanup_stale_export_temps(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.') && n.ends_with(".tmp"))
+        {
+            drop(std::fs::remove_file(&path));
+        }
+    }
+}
+
+/// Removes old exported files in `dir`, keeping the `keep` most recently modified files
+/// (and always preserving `protected_path` if provided).
+pub(crate) fn prune_export_dir(dir: &Path, keep: usize, protected_path: Option<&Path>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.'))
+        {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        files.push((path, modified));
+    }
+    files.sort_by_key(|a| std::cmp::Reverse(a.1));
+
+    let has_protected = protected_path.is_some_and(|p| files.iter().any(|(f, _)| f == p));
+    let other_keep = if has_protected {
+        keep.saturating_sub(1)
+    } else {
+        keep
+    };
+    let mut kept_others = 0usize;
+    for (path, _) in files {
+        if protected_path.is_some_and(|p| p == path) {
+            continue;
+        }
+        if kept_others < other_keep {
+            kept_others = kept_others.saturating_add(1);
+        } else {
+            drop(std::fs::remove_file(&path));
+        }
+    }
 }
 
 /// Normalises and validates a `spool serve` base URL.
@@ -124,6 +262,7 @@ pub(crate) fn load_config(path: &Path) -> SandboxConfig {
     SandboxConfig {
         endpoint_url,
         bearer_token,
+        appearance: decoded.appearance,
     }
 }
 

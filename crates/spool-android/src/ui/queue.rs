@@ -4,7 +4,10 @@ use rune::{El, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, TextInput};
 use spool_protocol::{JobRecord, JobState, OutputFormat, ProgressEvent, VideoQuality};
 
-use crate::state::{AppState, is_active_job, job_display_title};
+use crate::state::{
+    AppState, ConnectionState, Tab, is_active_job, is_retryable_job, job_count_label,
+    job_display_title,
+};
 use crate::theme::{METRICS, Paint};
 use crate::ui::{
     chip_button, connection_pill, format_bytes, format_duration, format_speed, icons, scroll_pane,
@@ -42,28 +45,43 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         )
         .child(connection_pill(&state.connection, p));
 
-    let mut content = col()
+    let has_terminal_jobs = state.jobs.iter().any(|j| j.state.is_terminal());
+    let mut queue_header = row()
         .w_full()
-        .px(METRICS.pad_outer)
-        .gap(METRICS.gap_md)
-        .child(grab_card(state, p))
+        .items_center()
+        .gap(METRICS.gap_sm)
         .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(METRICS.gap_sm)
-                .child(
-                    text("Queue")
-                        .font(p.section_title())
-                        .color(p.text())
-                        .grow(1.0),
-                )
-                .child(
-                    text(format!("{} jobs", state.jobs.len()))
-                        .font(p.caption())
-                        .color(p.muted()),
-                ),
+            text("Queue")
+                .font(p.section_title())
+                .color(p.text())
+                .grow(1.0),
+        )
+        .child(
+            text(job_count_label(state.jobs.len()))
+                .font(p.caption())
+                .color(p.muted()),
         );
+    if has_terminal_jobs {
+        queue_header = queue_header.child(
+            Button::new("Clear")
+                .variant(ButtonVariant::Neutral)
+                .on_press(AppState::clear_queue)
+                .build(p.k)
+                .key("queue-clear-button"),
+        );
+    }
+
+    let mut content = col().w_full().px(METRICS.pad_outer).gap(METRICS.gap_md);
+    if matches!(
+        state.connection,
+        ConnectionState::Connected {
+            tools_ready: false,
+            ..
+        }
+    ) {
+        content = content.child(tools_missing_card(state.doctor_update_busy, p));
+    }
+    content = content.child(grab_card(state, p)).child(queue_header);
 
     if state.jobs.is_empty() {
         content = content.child(
@@ -96,6 +114,49 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .min_h(0.0)
         .child(header)
         .child(scroll_pane("queue-scroll-area", "queue-scroll", content, p))
+}
+
+fn tools_missing_card(update_busy: bool, p: Paint) -> El {
+    let warning = p.warning_colors();
+    col()
+        .key("queue-tools-warning")
+        .w_full()
+        .padding(METRICS.pad_card)
+        .gap(METRICS.gap_sm)
+        .radius(METRICS.radius_md)
+        .fill(warning.bg)
+        .border(METRICS.border_w, warning.border)
+        .child(
+            text("Sandbox tools missing. Update yt-dlp or check Sandbox settings.")
+                .font(p.caption())
+                .color(warning.fg)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .gap(METRICS.gap_sm)
+                .child(
+                    Button::new(if update_busy {
+                        "Updating..."
+                    } else {
+                        "Update yt-dlp"
+                    })
+                    .variant(ButtonVariant::Contrast)
+                    .disabled(update_busy)
+                    .on_press(AppState::update_doctor)
+                    .build(p.k)
+                    .key("queue-update-ytdlp"),
+                )
+                .child(
+                    Button::new("Open Sandbox")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|s: &mut AppState| s.set_tab(Tab::Sandbox))
+                        .build(p.k)
+                        .key("queue-open-sandbox"),
+                ),
+        )
 }
 
 fn grab_card(state: &AppState, p: Paint) -> El {
@@ -263,6 +324,16 @@ fn job_card(job: &JobRecord, progress: Option<&ProgressEvent>, p: Paint) -> El {
                     .on_press(move |s: &mut AppState| s.cancel_job(job_id))
                     .build(p.k)
                     .key(format!("job-cancel-{job_id}")),
+            ),
+        );
+    } else if is_retryable_job(job.state) {
+        card = card.child(
+            row().w_full().justify_end().child(
+                Button::new("Retry")
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(move |s: &mut AppState| s.retry_job(job_id))
+                    .build(p.k)
+                    .key(format!("job-retry-{job_id}")),
             ),
         );
     }

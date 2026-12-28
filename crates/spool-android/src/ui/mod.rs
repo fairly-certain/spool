@@ -15,7 +15,8 @@ use crate::theme::{METRICS, Paint};
 
 /// Top-level mobile view respecting Android safe areas and soft-keyboard insets.
 pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
-    let p = Paint::new(cx.system_dark());
+    let dark = state.config.appearance.resolve_dark(cx.system_dark());
+    let p = Paint::new(dark);
     let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
     let bottom_inset = safe_bottom.max(cx.keyboard_inset());
 

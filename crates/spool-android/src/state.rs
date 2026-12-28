@@ -3,18 +3,18 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use rune::{SharedContent, TextEdit, Tx, Waker};
+use rune::{Share, SharedContent, TextEdit, Tx, Waker};
 use spool_core::validate_media_url;
 use spool_protocol::{
-    ApiClipRequest, ApiDoctorResponse, ApiGrabRequest, ApiMediaDetailResponse, JobId, JobRecord,
-    JobState, MediaId, MediaRecord, MediaSummaryMeta, OutputFormat, Preset, ProgressEvent,
-    VideoQuality,
+    ApiClipRequest, ApiDoctorResponse, ApiGrabRequest, ApiMediaDetailResponse, ClipId, JobId,
+    JobRecord, JobState, MediaId, MediaRecord, MediaSummaryMeta, OutputFormat, Preset,
+    ProgressEvent, VideoQuality,
 };
 
 use crate::backend::{BackendCommand, BackendEvent, BackendHandle};
 use crate::config::{
-    DEFAULT_ENDPOINT, EMULATOR_ENDPOINT, SandboxConfig, default_config_path, extract_shared_url,
-    load_config, normalize_endpoint, normalize_token,
+    AppearanceMode, DEFAULT_ENDPOINT, EMULATOR_ENDPOINT, SandboxConfig, default_config_path,
+    default_export_dir, extract_shared_url, load_config, normalize_endpoint, normalize_token,
 };
 
 /// Active bottom navigation tab.
@@ -66,8 +66,11 @@ pub(crate) struct AppState {
     pub(crate) detail_loading: bool,
     pub(crate) grab_busy: bool,
     pub(crate) doctor_busy: bool,
+    pub(crate) doctor_update_busy: bool,
     pub(crate) transcript_busy: bool,
     pub(crate) clip_busy: bool,
+    pub(crate) export_busy: bool,
+    pub(crate) pending_share_file: Option<(String, PathBuf)>,
     pub(crate) notice: Option<String>,
     pub(crate) error: Option<String>,
     generation: u64,
@@ -99,8 +102,11 @@ impl Default for AppState {
             detail_loading: false,
             grab_busy: false,
             doctor_busy: false,
+            doctor_update_busy: false,
             transcript_busy: false,
             clip_busy: false,
+            export_busy: false,
+            pending_share_file: None,
             notice: None,
             error: None,
             config,
@@ -121,9 +127,18 @@ impl AppState {
     /// Creates live state reading/writing config at `config_path`.
     #[must_use]
     pub(crate) fn new_with_config_path(config_path: Option<PathBuf>) -> Self {
+        Self::new_with_paths(config_path, default_export_dir())
+    }
+
+    /// Creates live state with explicit config path and export directory.
+    #[must_use]
+    pub(crate) fn new_with_paths(
+        config_path: Option<PathBuf>,
+        export_dir: Option<PathBuf>,
+    ) -> Self {
         let config = config_path.as_deref().map_or_default(load_config);
         let mut state = Self::from_config(config.clone());
-        match BackendHandle::spawn(config, config_path, state.generation) {
+        match BackendHandle::spawn(config, config_path, export_dir, state.generation) {
             Ok(handle) => {
                 state.backend = Some(handle);
             }
@@ -268,6 +283,72 @@ impl AppState {
         backend.send(BackendCommand::CancelJob(job_id));
     }
 
+    pub(crate) fn retry_job(&mut self, job_id: JobId) {
+        let Some(backend) = &self.backend else {
+            self.error = Some("Sandbox connection is not active.".to_owned());
+            return;
+        };
+        self.error = None;
+        self.notice = Some("Retrying job...".to_owned());
+        backend.send(BackendCommand::RetryJob(job_id));
+    }
+
+    pub(crate) fn clear_queue(&mut self) {
+        let Some(backend) = &self.backend else {
+            self.error = Some("Sandbox connection is not active.".to_owned());
+            return;
+        };
+        self.error = None;
+        self.notice = Some("Clearing finished jobs...".to_owned());
+        backend.send(BackendCommand::ClearQueue);
+    }
+
+    pub(crate) fn export_media(&mut self, id: MediaId, title: String, file_path: String) {
+        if self.export_busy {
+            return;
+        }
+        let Some(backend) = &self.backend else {
+            self.error = Some("Sandbox connection is not active.".to_owned());
+            return;
+        };
+        self.error = None;
+        self.notice = Some("Downloading media for share...".to_owned());
+        self.export_busy = true;
+        backend.send(BackendCommand::ExportMedia {
+            id,
+            title,
+            file_path,
+        });
+    }
+
+    pub(crate) fn export_clip(&mut self, id: ClipId, title: String, file_path: String) {
+        if self.export_busy {
+            return;
+        }
+        let Some(backend) = &self.backend else {
+            self.error = Some("Sandbox connection is not active.".to_owned());
+            return;
+        };
+        self.error = None;
+        self.notice = Some("Downloading clip for share...".to_owned());
+        self.export_busy = true;
+        backend.send(BackendCommand::ExportClip {
+            id,
+            title,
+            file_path,
+        });
+    }
+
+    pub(crate) fn set_appearance(&mut self, mode: AppearanceMode) {
+        if self.config.appearance == mode {
+            return;
+        }
+        self.config.appearance = mode;
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::SaveConfig(self.config.clone()));
+        }
+    }
+
     pub(crate) fn refresh_library(&mut self) {
         let Some(backend) = &self.backend else {
             return;
@@ -383,6 +464,7 @@ impl AppState {
         let next = SandboxConfig {
             endpoint_url,
             bearer_token,
+            appearance: self.config.appearance,
         };
         self.generation = self.generation.wrapping_add(1);
         self.config = next.clone();
@@ -399,8 +481,11 @@ impl AppState {
         self.grab_busy = false;
         self.submitted_grab_url = None;
         self.doctor_busy = false;
+        self.doctor_update_busy = false;
         self.transcript_busy = false;
         self.clip_busy = false;
+        self.export_busy = false;
+        self.pending_share_file = None;
         self.error = None;
         self.notice = Some(format!("Connecting to {}...", next.endpoint_url));
         if let Some(backend) = &self.backend {
@@ -422,6 +507,20 @@ impl AppState {
         backend.send(BackendCommand::CheckDoctor);
     }
 
+    pub(crate) fn update_doctor(&mut self) {
+        if self.doctor_update_busy {
+            return;
+        }
+        let Some(backend) = &self.backend else {
+            self.error = Some("Sandbox connection is not active.".to_owned());
+            return;
+        };
+        self.error = None;
+        self.notice = Some("Updating yt-dlp in sandbox...".to_owned());
+        self.doctor_update_busy = true;
+        backend.send(BackendCommand::UpdateDoctor);
+    }
+
     /// Handles Android Back / `Key::Escape` before exiting the activity.
     pub(crate) fn handle_back(&mut self) -> bool {
         if self.tab == Tab::Library && self.selected_media_id.is_some() {
@@ -439,22 +538,35 @@ impl AppState {
         false
     }
 
-    /// Drains pending worker events on the Rune UI thread.
-    pub(crate) fn poll_backend(&mut self, _now: f64, _tx: &mut Tx) -> bool {
-        let Some(backend) = &self.backend else {
-            return false;
-        };
-        let events = backend.drain();
-        if events.is_empty() {
-            return false;
-        }
-        for msg in events {
-            if msg.generation != self.generation {
-                continue;
+    /// Drains pending worker events on the Rune UI thread and opens any pending file share sheet.
+    pub(crate) fn poll_backend(&mut self, _now: f64, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        if let Some(backend) = &self.backend {
+            let events = backend.drain();
+            if !events.is_empty() {
+                changed = true;
+                for msg in events {
+                    if msg.generation != self.generation {
+                        continue;
+                    }
+                    self.apply_event(msg.event);
+                }
             }
-            self.apply_event(msg.event);
         }
-        true
+        if let Some((title, path)) = self.pending_share_file.take() {
+            let payload = Share::new().title(title).file(path);
+            tx.share(
+                payload,
+                "detail-share-media-file",
+                |state: &mut Self, res, _| {
+                    if let Err(err) = res {
+                        state.error = Some(err.to_string());
+                    }
+                },
+            );
+            changed = true;
+        }
+        changed
     }
 
     fn apply_event(&mut self, event: BackendEvent) {
@@ -476,10 +588,48 @@ impl AppState {
                 self.doctor_busy = false;
                 match res {
                     Ok(doctor) => {
+                        let tools_ready = doctor.all_available;
                         self.doctor = Some(doctor);
+                        if let ConnectionState::Connected {
+                            tools_ready: ready, ..
+                        } = &mut self.connection
+                        {
+                            *ready = tools_ready;
+                        }
                     }
                     Err(msg) => {
                         self.error = Some(format!("Tool check failed: {msg}"));
+                    }
+                }
+            }
+            BackendEvent::DoctorUpdateFinished(res) => {
+                self.doctor_update_busy = false;
+                match res {
+                    Ok(resp) => {
+                        let tools_ready = resp.doctor.all_available;
+                        self.doctor = Some(resp.doctor);
+                        if let ConnectionState::Connected {
+                            tools_ready: ready, ..
+                        } = &mut self.connection
+                        {
+                            *ready = tools_ready;
+                        }
+                        if resp.ok {
+                            self.error = None;
+                            self.notice =
+                                Some(resp.message.unwrap_or_else(|| "yt-dlp updated.".to_owned()));
+                        } else {
+                            self.notice = None;
+                            self.error = Some(
+                                resp.error
+                                    .or(resp.message)
+                                    .unwrap_or_else(|| "yt-dlp update failed.".to_owned()),
+                            );
+                        }
+                    }
+                    Err(msg) => {
+                        self.notice = None;
+                        self.error = Some(format!("yt-dlp update failed: {msg}"));
                     }
                 }
             }
@@ -542,6 +692,34 @@ impl AppState {
                     self.error = Some(format!("Cancel failed: {msg}"));
                 }
             },
+            BackendEvent::RetryFinished { job_id, result } => match result {
+                Ok(job) => {
+                    if let Some(pos) = self.jobs.iter().position(|j| j.id == job_id) {
+                        self.jobs[pos] = job;
+                    } else {
+                        self.jobs.insert(0, job);
+                    }
+                    self.error = None;
+                    self.notice = Some("Job queued for retry.".to_owned());
+                }
+                Err(msg) => {
+                    self.error = Some(format!("Retry failed: {msg}"));
+                }
+            },
+            BackendEvent::QueueCleared(res) => match res {
+                Ok(resp) => {
+                    self.jobs.retain(|j| !j.state.is_terminal());
+                    self.error = None;
+                    self.notice = Some(if resp.cleared == 0 {
+                        "No finished jobs to clear.".to_owned()
+                    } else {
+                        format!("Cleared {}.", job_count_label(resp.cleared))
+                    });
+                }
+                Err(msg) => {
+                    self.error = Some(format!("Clear queue failed: {msg}"));
+                }
+            },
             BackendEvent::MediaDetailLoaded { media_id, result } => {
                 if self.selected_media_id != Some(media_id) {
                     return;
@@ -590,11 +768,37 @@ impl AppState {
                     }
                 }
             }
+            BackendEvent::ExportFinished { title, result } => {
+                self.export_busy = false;
+                match result {
+                    Ok(path) => {
+                        self.error = None;
+                        self.notice = Some("Download ready. Opening share sheet...".to_owned());
+                        self.pending_share_file = Some((title, path));
+                    }
+                    Err(msg) => {
+                        self.notice = None;
+                        self.error = Some(format!("Download failed: {msg}"));
+                    }
+                }
+            }
             BackendEvent::ConfigPersistError(msg) => {
                 self.error = Some(format!("Could not save settings: {msg}"));
             }
         }
     }
+}
+
+pub(crate) fn job_count_label(count: usize) -> String {
+    if count == 1 {
+        "1 job".to_owned()
+    } else {
+        format!("{count} jobs")
+    }
+}
+
+pub(crate) const fn is_retryable_job(state: JobState) -> bool {
+    matches!(state, JobState::Failed | JobState::Cancelled)
 }
 
 pub(crate) const fn is_active_job(state: JobState) -> bool {

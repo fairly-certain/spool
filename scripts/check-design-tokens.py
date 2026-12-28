@@ -14,7 +14,10 @@ import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SOURCE = ROOT / "crates" / "spool-desktop" / "src"
+SOURCES = (
+    ROOT / "crates" / "spool-desktop" / "src",
+    ROOT / "crates" / "spool-android" / "src",
+)
 SKIP_REL_PATHS = {"theme.rs", "fixtures.rs", "tests.rs"}
 CFG_TEST = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 INNER_CFG_TEST = re.compile(r"#\s*!\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
@@ -238,12 +241,19 @@ def findings(name: str, text: str) -> list[str]:
     return out
 
 
-def default_files(source_dir: pathlib.Path = SOURCE) -> list[pathlib.Path]:
-    return [
-        p
-        for p in sorted(source_dir.rglob("*.rs"))
-        if p.relative_to(source_dir).as_posix() not in SKIP_REL_PATHS
-    ]
+def default_files(
+    source_dirs: tuple[pathlib.Path, ...] = SOURCES,
+) -> list[pathlib.Path]:
+    out: list[pathlib.Path] = []
+    for source_dir in source_dirs:
+        if not source_dir.is_dir():
+            continue
+        out.extend(
+            p
+            for p in sorted(source_dir.rglob("*.rs"))
+            if p.relative_to(source_dir).as_posix() not in SKIP_REL_PATHS
+        )
+    return out
 
 
 def self_test() -> None:
