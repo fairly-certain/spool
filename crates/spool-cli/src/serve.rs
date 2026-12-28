@@ -1070,7 +1070,6 @@ fn handle_grab(
     }
 
     let store = open_store(state)?;
-    let cookie_cfg = crate::ops::load_cookie_config(&store, &state.paths.data_dir);
     let created_at = now_ms();
     let job = JobRecord {
         id: JobId::new(),
@@ -1078,7 +1077,7 @@ fn handle_grab(
         preset: payload.preset.unwrap_or(Preset::Best),
         quality: payload.quality,
         output_format: payload.output_format,
-        cookies: cookie_cfg.source.browser(),
+        cookies: BrowserCookies::None,
         state: JobState::Queued,
         source_agent: Some(state.source_agent.clone()),
         media_id: None,
@@ -1223,7 +1222,7 @@ fn handle_probe(
     let payload: ApiProbeRequest = parse_json_body(req)?;
     let ops = open_ops(state)?;
     let probe: MediaProbe = ops
-        .probe(&payload.url, None, None)
+        .probe(&payload.url, None, BrowserCookies::None)
         .map_err(ops_err_to_http)?;
     write_json_response(stream, 200, "OK", &probe)
 }
@@ -1363,13 +1362,13 @@ fn handle_library_transcript(
         .unwrap_or("en");
     let target = media_id.to_string();
     let outcome = ops
-        .transcript(&TranscriptRequest {
+        .transcript(TranscriptRequest {
             target: &target,
             language,
             format: TranscriptFormat::Json,
             max_chars: None,
             range: None,
-            cookie_override: None,
+            cookies: BrowserCookies::None,
             refresh: payload.refresh,
             from_audio: false,
             transcriber: None,
@@ -1744,34 +1743,6 @@ fn worker_loop(state: &SharedState) {
     }
 }
 
-fn resolve_job_cookies(
-    store: &SpoolStore,
-    data_dir: &Path,
-    job_cookies: BrowserCookies,
-) -> (
-    spool_protocol::CookieSource,
-    spool_protocol::CookiePolicy,
-    Vec<String>,
-) {
-    let cookie_cfg = crate::ops::load_cookie_config(store, data_dir);
-    let has_explicit = crate::ops::has_explicit_cookie_setting(store);
-    let (effective_source, effective_policy) = if has_explicit || cookie_cfg.source.is_configured()
-    {
-        (cookie_cfg.source, cookie_cfg.policy)
-    } else if job_cookies != BrowserCookies::None {
-        (
-            spool_protocol::CookieSource::from_browser(job_cookies, None),
-            spool_protocol::CookiePolicy::Always,
-        )
-    } else {
-        (
-            spool_protocol::CookieSource::None,
-            spool_protocol::CookiePolicy::Auto,
-        )
-    };
-    (effective_source, effective_policy, cookie_cfg.auth_domains)
-}
-
 fn run_grab_job(state: &SharedState, job_id: JobId, cancel: &AtomicBool) {
     let Ok(store) = SpoolStore::open(&state.paths.db_path) else {
         return;
@@ -1834,62 +1805,43 @@ fn run_grab_job(state: &SharedState, job_id: JobId, cancel: &AtomicBool) {
     }
     notify_desktop(&state.paths);
 
-    let (effective_cookie_source, effective_policy, auth_domains) =
-        resolve_job_cookies(&store, &state.paths.data_dir, job.cookies);
-
     let mut entered_downloading = false;
-    let grab_res = crate::ops::run_with_cookie_retry(
-        &store,
-        url.as_str(),
-        &effective_cookie_source,
-        effective_policy,
-        &auth_domains,
-        |cookies| {
-            spool_engine::grab_url_single_pass_with_cookie_source(
-                &yt_dlp,
+    let grab_res = spool_engine::grab_url_single_pass(
+        &yt_dlp,
+        job_id,
+        &url,
+        job.preset,
+        job.quality,
+        job.output_format,
+        &state.paths.library_dir,
+        None,
+        js_runtime
+            .as_ref()
+            .map(|(tool, path)| (*tool, path.as_path())),
+        ffmpeg_path.as_deref(),
+        None,
+        job.cookies,
+        Some(info_dir.path()),
+        GRAB_TIMEOUT,
+        Some(cancel),
+        |event| state.queue.update_progress(event),
+        |meta: InlineMediaMeta| {
+            drop(store.update_job_metadata(
                 job_id,
-                &url,
-                job.preset,
-                job.quality,
-                job.output_format,
-                &state.paths.library_dir,
+                meta.title.as_deref(),
+                meta.uploader.as_deref(),
+                meta.duration_seconds,
                 None,
-                js_runtime
-                    .as_ref()
-                    .map(|(tool, path)| (*tool, path.as_path())),
-                ffmpeg_path.as_deref(),
-                None,
-                cookies,
-                Some(info_dir.path()),
-                GRAB_TIMEOUT,
-                Some(cancel),
-                |event| state.queue.update_progress(event),
-                |meta: InlineMediaMeta| {
-                    drop(store.update_job_metadata(
-                        job_id,
-                        meta.title.as_deref(),
-                        meta.uploader.as_deref(),
-                        meta.duration_seconds,
-                        None,
-                        now_ms(),
-                    ));
-                    if !entered_downloading
-                        && store
-                            .transition_job(
-                                job_id,
-                                JobState::Downloading,
-                                None,
-                                None,
-                                None,
-                                now_ms(),
-                            )
-                            .is_ok()
-                    {
-                        entered_downloading = true;
-                        notify_desktop(&state.paths);
-                    }
-                },
-            )
+                now_ms(),
+            ));
+            if !entered_downloading
+                && store
+                    .transition_job(job_id, JobState::Downloading, None, None, None, now_ms())
+                    .is_ok()
+            {
+                entered_downloading = true;
+                notify_desktop(&state.paths);
+            }
         },
     );
 
@@ -2541,43 +2493,6 @@ mod tests {
         let chunked = "POST /v1/probe HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
         let (status, _body) = server.send_raw(chunked.as_bytes()).pipe_status_body();
         assert_eq!(status, 400);
-    }
-
-    #[test]
-    fn resolve_job_cookies_respects_explicit_none_setting() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SpoolStore::open(dir.path().join("spool.sqlite")).unwrap();
-
-        // When ui.cookies is absent, legacy job.cookies still falls back with Always policy.
-        let (src, policy, _) = resolve_job_cookies(&store, dir.path(), BrowserCookies::Firefox);
-        assert_eq!(
-            src,
-            spool_protocol::CookieSource::from_browser(BrowserCookies::Firefox, None)
-        );
-        assert_eq!(policy, spool_protocol::CookiePolicy::Always);
-
-        // When ui.cookies is explicitly "none" (e.g. after `spool cookies clear`),
-        // job.cookies must NOT be reactivated.
-        store
-            .set_setting(crate::ops::SETTING_UI_COOKIES, "none", now_ms())
-            .unwrap();
-        let (src, policy, _) = resolve_job_cookies(&store, dir.path(), BrowserCookies::Firefox);
-        assert_eq!(src, spool_protocol::CookieSource::None);
-        assert_eq!(policy, spool_protocol::CookiePolicy::Auto);
-
-        // Explicit saved browser overrides job.cookies as well.
-        store
-            .set_setting(crate::ops::SETTING_UI_COOKIES, "brave", now_ms())
-            .unwrap();
-        store
-            .set_setting(crate::ops::SETTING_UI_COOKIE_POLICY, "always", now_ms())
-            .unwrap();
-        let (src, policy, _) = resolve_job_cookies(&store, dir.path(), BrowserCookies::Firefox);
-        assert_eq!(
-            src,
-            spool_protocol::CookieSource::from_browser(BrowserCookies::Brave, None)
-        );
-        assert_eq!(policy, spool_protocol::CookiePolicy::Always);
     }
 
     trait StatusBodyExt {
