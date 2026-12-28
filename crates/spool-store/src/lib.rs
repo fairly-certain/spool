@@ -867,6 +867,20 @@ impl SpoolStore {
         Ok(())
     }
 
+    /// Fetches a single clip record by ID.
+    pub fn get_clip(&self, id: ClipId) -> Result<Option<ClipRecord>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, media_id, start_seconds, end_seconds, file_path, created_at_ms
+             FROM clips
+             WHERE id = ?1",
+        )?;
+        match stmt.query_row([id.to_string()], read_clip_row) {
+            Ok(parsed) => Ok(Some(parsed?)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(err) => Err(StoreError::Sqlite(err)),
+        }
+    }
+
     /// Lists clips belonging to a media item ordered by start time.
     pub fn list_clips(&self, media_id: MediaId) -> Result<Vec<ClipRecord>, StoreError> {
         let mut stmt = self.conn.prepare_cached(

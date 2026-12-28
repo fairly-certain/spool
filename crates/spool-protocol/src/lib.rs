@@ -869,6 +869,23 @@ pub struct ApiDoctorResponse {
     pub tools: Vec<ToolStatus>,
 }
 
+/// Response for `POST /v1/doctor/update`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiDoctorUpdateResponse {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub doctor: ApiDoctorResponse,
+}
+
+/// Response for `POST /v1/queue/clear`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiClearQueueResponse {
+    pub cleared: usize,
+}
+
 /// Request body for `POST /v1/grab`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiGrabRequest {
