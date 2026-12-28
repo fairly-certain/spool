@@ -1115,3 +1115,30 @@ fn cookie_import_commits_managed_path_and_failure_keeps_persisted_state() {
     assert_eq!(state.cookie_source, CookieSource::File { path: managed });
     assert_eq!(state.cookie_file_input.text, "/tmp/pending-export.txt");
 }
+
+#[test]
+fn resolves_enclosing_macos_app_bundle_and_reveals_it() {
+    use std::path::Path;
+
+    assert_eq!(
+        crate::state::resolve_macos_app_bundle_path(Some(Path::new(
+            "/Applications/Spool.app/Contents/MacOS/spool-desktop"
+        ))),
+        Path::new("/Applications/Spool.app")
+    );
+    assert_eq!(
+        crate::state::resolve_macos_app_bundle_path(Some(Path::new(
+            "/Users/alice/Applications/Spool.app/Contents/MacOS/spool-desktop"
+        ))),
+        Path::new("/Users/alice/Applications/Spool.app")
+    );
+
+    let mut state = scene_queue_active();
+    let (mock, cmd_rx, _evt_tx) = BackendHandle::mock();
+    state.set_backend_for_test(mock);
+    state.reveal_app_bundle();
+    assert!(matches!(
+        cmd_rx.try_recv().unwrap(),
+        BackendCommand::RevealPath(path) if !path.is_empty()
+    ));
+}

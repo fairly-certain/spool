@@ -1271,6 +1271,13 @@ impl AppState {
         }
     }
 
+    /// Reveals `Spool.app` in Finder so the user can drag it directly into macOS Full Disk Access.
+    pub(crate) fn reveal_app_bundle(&mut self) {
+        let exe = std::env::current_exe().ok();
+        let path = resolve_macos_app_bundle_path(exe.as_deref());
+        self.reveal_path(path.display().to_string());
+    }
+
     /// Imports the Netscape `cookies.txt` file typed into `cookie_file_input`.
     pub(crate) fn import_cookie_file_from_input(&mut self) {
         let expanded = expand_home_prefix(&self.cookie_file_input.text);
@@ -2364,6 +2371,41 @@ fn expand_home_prefix(raw: &str) -> String {
         return std::path::Path::new(&home).join(rest).display().to_string();
     }
     trimmed.to_owned()
+}
+
+/// Resolves the enclosing `.app` bundle path when running inside a macOS app bundle, falling back
+/// to `/Applications/Spool.app`, `~/Applications/Spool.app`, or the current executable path.
+#[must_use]
+pub(crate) fn resolve_macos_app_bundle_path(
+    exe_path: Option<&std::path::Path>,
+) -> std::path::PathBuf {
+    if let Some(exe) = exe_path {
+        for ancestor in exe.ancestors() {
+            if ancestor
+                .extension()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+            {
+                return ancestor.to_path_buf();
+            }
+        }
+    }
+
+    let system_app = std::path::PathBuf::from("/Applications/Spool.app");
+    if system_app.exists() {
+        return system_app;
+    }
+
+    if let Some(home) = std::env::var_os("HOME") {
+        let user_app = std::path::Path::new(&home)
+            .join("Applications")
+            .join("Spool.app");
+        if user_app.exists() {
+            return user_app;
+        }
+    }
+
+    exe_path.map_or(system_app, std::path::Path::to_path_buf)
 }
 
 #[must_use]

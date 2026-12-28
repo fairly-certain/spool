@@ -1102,7 +1102,7 @@ fn first_meaningful_error_line(stderr: &str) -> String {
 
 fn permission_denied_guidance() -> String {
     if cfg!(target_os = "macos") {
-        "Open System Settings -> Privacy & Security -> Full Disk Access, enable Spool (and your terminal for CLI), then quit and reopen Spool — or import a cookies.txt file instead.".to_owned()
+        "Open System Settings -> Privacy & Security -> Full Disk Access, drag Spool.app into the list (or click '+' to add it) and enable it, then quit and reopen Spool — or import a cookies.txt file instead.".to_owned()
     } else {
         "Check read permissions on the browser cookie store, or import a cookies.txt file instead."
             .to_owned()

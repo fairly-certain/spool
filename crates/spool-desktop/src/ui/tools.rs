@@ -451,14 +451,24 @@ fn cookies_card(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
                 let warning = p.warning_colors();
                 let mut actions = row().w_full().items_center().gap(METRICS.gap_sm);
                 if cfg!(target_os = "macos") {
-                    actions = actions.child(
-                        Button::new("Open Full Disk Access")
-                            .variant(ButtonVariant::Contrast)
-                            .control_size(ControlSize::Small)
-                            .on_press(AppState::open_full_disk_access_settings)
-                            .build(p.k)
-                            .key("tools-cookie-open-fda-button"),
-                    );
+                    actions = actions
+                        .child(
+                            Button::new("Open Full Disk Access")
+                                .variant(ButtonVariant::Contrast)
+                                .control_size(ControlSize::Small)
+                                .on_press(AppState::open_full_disk_access_settings)
+                                .build(p.k)
+                                .key("tools-cookie-open-fda-button"),
+                        )
+                        .child(
+                            Button::new("Reveal Spool.app")
+                                .variant(ButtonVariant::Neutral)
+                                .control_size(ControlSize::Small)
+                                .icon(&icons::FOLDER)
+                                .on_press(AppState::reveal_app_bundle)
+                                .build(p.k)
+                                .key("tools-cookie-reveal-app-button"),
+                        );
                 }
                 actions = actions.child(
                     Button::new("Re-check")
