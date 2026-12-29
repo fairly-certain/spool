@@ -20,7 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Keeps the Rust `spool-android` crate 100% `#![forbid(unsafe_code)]` while providing:
  * 1. Automatic background launch of `spool serve --bind 127.0.0.1:7780` in Termux via
  *    `com.termux.RUN_COMMAND` whenever Termux is installed and permission is granted.
- * 2. Interception of internal `https://spool-local.invalid/termux/*` actions triggered by
+ * 2. Interception of internal `https://spool-local.invalid/termux/<action>` actions triggered by
  *    `Tx::open_url` in the Rune UI (`start` and `open`).
  */
 class SpoolActivity : RuneActivity() {

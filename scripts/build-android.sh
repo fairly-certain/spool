@@ -251,7 +251,7 @@ AAPT2_LINK_ARGS=(
 if [ -d "$RES_DIR" ]; then
   echo "Compiling Android resources..."
   "$BUILD_TOOLS/aapt2" compile --dir "$RES_DIR" -o "$OUT/res-compiled/resources.zip"
-  AAPT2_LINK_ARGS+=(-R "$OUT/res-compiled/resources.zip")
+  AAPT2_LINK_ARGS+=(--auto-add-overlay -R "$OUT/res-compiled/resources.zip")
 fi
 AAPT2_LINK_ARGS+=(-o "$OUT/unaligned.apk")
 
@@ -263,7 +263,7 @@ APP_KT_DIR="$CRATE_DIR/android/src/main/java"
 if [ -d "$APP_KT_DIR" ]; then
   while IFS= read -r kt_file; do
     KT_SOURCES+=("$kt_file")
-  done < <(find "$APP_KT_DIR" -type f -name '*.kt' | sort)
+  done < <(find "$APP_KT_DIR" -type f -name '*.kt' ! -name '.*' | sort)
 fi
 
 echo "Compiling Rune and Spool Kotlin sources (${#KT_SOURCES[@]} files)..."
