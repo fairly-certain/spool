@@ -1081,3 +1081,20 @@ fn ui_library_detail_share_buttons_and_export_triggers_share() {
     assert!(rt.state.poll_backend(0.0, &mut tx));
     assert!(rt.state.pending_share_file.is_none());
 }
+
+#[test]
+fn termux_setup_command_upgrades_before_installing_packages() {
+    let cmd = crate::config::TERMUX_SETUP_COMMAND;
+    let upgrade_idx = cmd
+        .find("pkg upgrade ")
+        .expect("Termux setup command must run pkg upgrade before installing packages");
+    let install_idx = cmd
+        .find("pkg install ")
+        .expect("Termux setup command must install media tools");
+    assert!(
+        upgrade_idx < install_idx,
+        "pkg upgrade must precede pkg install to prevent libc++ ABI mismatches on Termux"
+    );
+    assert!(cmd.contains("allow-external-apps=true"));
+    assert!(cmd.contains("--force-confold"));
+}

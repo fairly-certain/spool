@@ -19,13 +19,16 @@ pub(crate) const TERMUX_START_ACTION_URL: &str = "https://spool-local.invalid/te
 /// Internal action URI intercepted by `SpoolActivity` to launch Termux (or its releases page).
 pub(crate) const TERMUX_OPEN_ACTION_URL: &str = "https://spool-local.invalid/termux/open";
 
-/// One-time Termux bootstrap command enabling external-app triggers, installing media tools,
+/// One-time Termux bootstrap command enabling external-app triggers, upgrading existing Termux
+/// libraries (`libc++` must match newly installed packages like `ffmpeg`), installing media tools,
 /// installing a downloaded `spool` binary if present, and launching `spool serve`.
 pub(crate) const TERMUX_SETUP_COMMAND: &str = concat!(
     "mkdir -p ~/.termux && ",
     "(grep -qxF 'allow-external-apps=true' ~/.termux/termux.properties 2>/dev/null || ",
     "echo 'allow-external-apps=true' >> ~/.termux/termux.properties) && ",
-    "pkg update -y && pkg install -y python ffmpeg deno && ",
+    "pkg update -y && ",
+    "pkg upgrade -y -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" && ",
+    "pkg install -y python ffmpeg deno && ",
     "pip install -U yt-dlp && ",
     "(test -f /sdcard/Download/spool && cp /sdcard/Download/spool \"$PREFIX/bin/spool\" && chmod +x \"$PREFIX/bin/spool\" || true) && ",
     "termux-reload-settings && ",
