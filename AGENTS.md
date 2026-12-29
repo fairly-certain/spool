@@ -12,8 +12,9 @@ All workspace crates inherit `[lints] workspace = true`, which enforces `unsafe_
 - `spool-store`: SQLite WAL + FTS5 library, jobs, transcripts, clips, and `spool_store::durable` atomic file helpers. Depends on `spool-protocol` (not `spool-core`).
 - `spool-engine`: supervised `yt-dlp`, `ffmpeg`, `ffprobe`, and `deno`/`node` execution plus `doctor` health checks. Depends on `spool-protocol` and `spool-core`.
 - `spool-cli`: `spool` CLI, `spool mcp serve` stdio MCP server, and `spool serve` HTTP/1.1 API server. Zero Rune/GUI deps.
-- `spool-desktop`: native Rune UI binary using `rune-kit` and `rune-theme-opencode`.
-- `spool-android`: thin Android client over `spool serve`. Depends only on `spool-protocol`, `spool-core`, `rune`, `rune-http`, `rune-kit`, and `rune-theme-opencode` (no `rusqlite`, `rustix`, `spool-store`, `spool-engine`, `spool-cli`, or `spool-desktop`).
+- `spool-desktop-backend`: Rune-free desktop backend (coordinator thread, bounded download pool, hook runner, `spool.sock` IPC, settings, and generic thumbnail cache). Depends on `spool-protocol`, `spool-core`, `spool-store`, and `spool-engine` (zero `rune*`, `spool-cli`, `spool-desktop`, or `spool-android` deps).
+- `spool-desktop`: native Rune UI binary using `rune-kit` and `rune-theme-opencode`, wired to `spool-desktop-backend`.
+- `spool-android`: thin Android client over `spool serve`. Depends only on `spool-protocol`, `spool-core`, `rune`, `rune-http`, `rune-kit`, and `rune-theme-opencode` (no `rusqlite`, `rustix`, `spool-store`, `spool-engine`, `spool-cli`, `spool-desktop-backend`, or `spool-desktop`).
 
 ## Build & Check Loop (Ohm)
 - Run `make hooks` once per checkout to enable `.githooks/pre-commit`.
@@ -26,7 +27,7 @@ All workspace crates inherit `[lints] workspace = true`, which enforces `unsafe_
 ## Guardrails (`Cargo.toml`, `clippy.toml`, `ast-grep`, & Scripts)
 - `[workspace.lints.clippy]` denies strict correctness, cleanliness, and style lints across all crates (including `expect_used`, `print_stderr`, `exit`, `allow_attributes`, `allow_attributes_without_reason`, `disallowed_methods`, and `disallowed_types`). Only binary entry points (`spool-cli`, `spool-desktop`) opt in to `print_stderr`; all four library crates stay stderr-free.
 - `std::thread::sleep`, `Instant::now`, `SystemTime::now`, raw `std::fs::{write,rename,copy,File::create,OpenOptions::open}`, raw `rusqlite::Connection::open*`, `std::process::Command::new`, and `std::thread::{spawn,Builder::spawn,yield_now}` are disallowed outside explicit `#[expect(clippy::disallowed_methods, reason = "home(<class>): <why>")]` owners.
-- `ast-grep` rules (`sgconfig.yml`, `lint/ast-grep/`) enforce no raw `Command::new` outside `spool-engine` and no bare `std::thread` spawns in `spool-desktop/src/` outside `backend.rs`.
+- `ast-grep` rules (`sgconfig.yml`, `lint/ast-grep/`) enforce no raw `Command::new` outside `spool-engine` and no bare `std::thread` spawns in `spool-desktop/src/`.
 - Always execute subprocesses with explicit argv arrays (never `sh -c`), check every exit code, capture bounded stderr, and never cache empty output as success.
 - `scripts/check-rune-pins.py`, `scripts/check-path-deps.py`, `scripts/check-design-tokens.py`, `scripts/check-crate-boundaries.py`, and `scripts/check-public-hygiene.py` all include `--self-test` and run on `make check` and in `.githooks/pre-commit`.
 - Python scripts must pass `ruff check --select F,W,I,B,UP,SIM,ANN,ARG,PTH,RUF scripts/`; shell scripts must pass `shellcheck -S style`.

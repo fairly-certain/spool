@@ -11,6 +11,7 @@ members = [
     "crates/spool-store",
     "crates/spool-engine",
     "crates/spool-cli",
+    "crates/spool-desktop-backend",
     "crates/spool-desktop",
     "crates/spool-android",
 ]
@@ -71,6 +72,7 @@ spool-protocol = { path = "crates/spool-protocol" }
 spool-core = { path = "crates/spool-core" }
 spool-store = { path = "crates/spool-store" }
 spool-engine = { path = "crates/spool-engine" }
+spool-desktop-backend = { path = "crates/spool-desktop-backend" }
 
 # Pin a single Rune rev across all Rune crates so Cargo compiles one copy and caches stay warm.
 # Disable unused default Rune modules (media-av, spellcheck/hunspell, cpu-boot, render-fx,

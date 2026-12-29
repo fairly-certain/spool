@@ -59,6 +59,7 @@ def check_metadata(metadata: dict) -> list[str]:
                 if is_rune(dep_name) or dep_name in {
                     "spool-engine",
                     "spool-cli",
+                    "spool-desktop-backend",
                     "spool-desktop",
                     "spool-android",
                 }:
@@ -68,20 +69,27 @@ def check_metadata(metadata: dict) -> list[str]:
                     "rusqlite",
                     "spool-store",
                     "spool-cli",
+                    "spool-desktop-backend",
                     "spool-desktop",
                     "spool-android",
                 }:
                     errors.append(f"{label}: spool-engine must not depend on {dep_name}")
             elif crate == "spool-cli" and (
-                is_rune(dep_name) or dep_name in {"spool-desktop", "spool-android"}
+                is_rune(dep_name)
+                or dep_name in {"spool-desktop-backend", "spool-desktop", "spool-android"}
             ):
                 errors.append(f"{label}: spool-cli must not depend on {dep_name}")
+            elif crate == "spool-desktop-backend" and (
+                is_rune(dep_name) or dep_name in {"spool-cli", "spool-desktop", "spool-android"}
+            ):
+                errors.append(f"{label}: spool-desktop-backend must not depend on {dep_name}")
             elif crate == "spool-android" and dep_name in {
                 "rusqlite",
                 "rustix",
                 "spool-store",
                 "spool-engine",
                 "spool-cli",
+                "spool-desktop-backend",
                 "spool-desktop",
             }:
                 errors.append(
@@ -121,10 +129,17 @@ def self_test() -> None:
                 ("spool-protocol", None),
                 ("spool-store", None),
             ],
+            "spool-desktop-backend": [
+                ("spool-core", None),
+                ("spool-engine", None),
+                ("spool-protocol", None),
+                ("spool-store", None),
+            ],
             "spool-desktop": [
                 ("rune", None),
                 ("rune-kit", None),
                 ("spool-core", None),
+                ("spool-desktop-backend", None),
                 ("spool-engine", None),
                 ("spool-protocol", None),
                 ("spool-store", None),
@@ -156,19 +171,28 @@ def self_test() -> None:
         ("spool-store", "rune-theme-opencode", None),
         ("spool-store", "spool-engine", None),
         ("spool-store", "spool-cli", None),
+        ("spool-store", "spool-desktop-backend", None),
         ("spool-store", "spool-desktop", None),
         ("spool-engine", "rusqlite", None),
         ("spool-engine", "rune", None),
         ("spool-engine", "spool-store", None),
         ("spool-engine", "spool-cli", None),
+        ("spool-engine", "spool-desktop-backend", None),
         ("spool-engine", "spool-desktop", "dev"),
         ("spool-cli", "rune", None),
         ("spool-cli", "rune-kit", "build"),
+        ("spool-cli", "spool-desktop-backend", None),
         ("spool-cli", "spool-desktop", None),
         ("spool-cli", "spool-android", None),
+        ("spool-desktop-backend", "rune", None),
+        ("spool-desktop-backend", "rune-kit", "dev"),
+        ("spool-desktop-backend", "spool-cli", None),
+        ("spool-desktop-backend", "spool-desktop", None),
+        ("spool-desktop-backend", "spool-android", None),
         ("spool-android", "spool-engine", None),
         ("spool-android", "spool-store", None),
         ("spool-android", "spool-cli", None),
+        ("spool-android", "spool-desktop-backend", None),
         ("spool-android", "spool-desktop", None),
         ("spool-android", "rusqlite", None),
         ("spool-android", "rustix", None),

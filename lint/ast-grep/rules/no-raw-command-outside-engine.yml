@@ -10,6 +10,9 @@ files:
   - "crates/spool-core/**/*.rs"
   - "crates/spool-store/**/*.rs"
   - "crates/spool-cli/**/*.rs"
+  - "crates/spool-desktop-backend/**/*.rs"
+  - "crates/spool-desktop/**/*.rs"
+  - "crates/spool-android/**/*.rs"
 rule:
   any:
     - pattern: std::process::Command::new($$$ARGS)

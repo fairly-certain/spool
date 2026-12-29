@@ -1,14 +1,13 @@
 # Spawning bare OS threads directly in spool-desktop UI/state modules bypasses backend lifecycle
-# ownership and risks unjoined shutdown hangs. Keep thread spawning inside backend.rs helpers.
+# ownership and risks unjoined shutdown hangs. Keep thread spawning inside spool-desktop-backend.
 id: no-bare-thread-spawn
 language: rust
 severity: error
-message: spawning a bare std::thread in spool-desktop outside backend.rs bypasses thread lifecycle management
-note: "Move background work behind `BackendHandle` in `crates/spool-desktop/src/backend.rs`."
+message: spawning a bare std::thread in spool-desktop bypasses backend thread lifecycle management
+note: "Move background work behind `BackendHandle` in `crates/spool-desktop-backend`."
 files:
   - "crates/spool-desktop/src/**/*.rs"
 ignores:
-  - "crates/spool-desktop/src/backend.rs"
   - "crates/spool-desktop/src/tests.rs"
   - "**/tests.rs"
   - "**/*_tests.rs"

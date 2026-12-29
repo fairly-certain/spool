@@ -16,7 +16,6 @@
 //!   `cargo run -p spool-desktop -- --list-scenes`
 //!   `cargo run -p spool-desktop -- --snap /tmp/spool.png --scene queue-active --theme dark`
 
-mod backend;
 mod fixtures;
 mod state;
 #[cfg(test)]

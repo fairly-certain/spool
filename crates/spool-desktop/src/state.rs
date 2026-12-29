@@ -1,73 +1,77 @@
 //! Application state, navigation sections, filtering, and backend command dispatch.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rune::{ColorScheme, Image, TextEdit};
+use rune::{ColorScheme, Image, ImageCache, ImageLimits, SurfaceFit, TextEdit};
 use spool_core::{parse_timestamp_seconds, validate_clip_range, validate_media_url};
+pub(crate) use spool_desktop_backend::LocalTranscriber;
+use spool_desktop_backend::{
+    BackendCommand, BackendEvent, BackendHandle, SETTING_APPEARANCE, SETTING_COOKIE_POLICY,
+    SETTING_COOKIE_PROFILE, SETTING_COOKIES, SETTING_FORMAT, SETTING_QUALITY, SETTING_TRANSCRIBER,
+    ThumbDecoder, WakeFn,
+};
 use spool_engine::validate_hook_command;
 use spool_protocol::{
-    BrowserCookies, ClipRecord, CookieAccessState, CookieHealthReport, CookiePolicy, CookieSource,
-    EventKind, HookId, HookRecord, JobId, JobRecord, JobState, MediaId, MediaRecord,
-    MediaSummaryMeta, OutputFormat, Preset, ProgressEvent, SpoolEvent, SubscriptionId,
+    AppearanceMode, BrowserCookies, ClipRecord, CookieAccessState, CookieHealthReport,
+    CookiePolicy, CookieSource, EventKind, HookId, HookRecord, JobId, JobRecord, JobState, MediaId,
+    MediaRecord, MediaSummaryMeta, OutputFormat, Preset, ProgressEvent, SpoolEvent, SubscriptionId,
     SubscriptionRecord, ToolStatus, TranscriptRecord, VideoQuality,
 };
 
-use crate::backend::{
-    BackendCommand, BackendEvent, BackendHandle, SETTING_APPEARANCE, SETTING_COOKIE_POLICY,
-    SETTING_COOKIE_PROFILE, SETTING_COOKIES, SETTING_FORMAT, SETTING_QUALITY, SETTING_TRANSCRIBER,
-};
+use crate::theme::METRICS;
+
+const THUMB_SCALE: f32 = if cfg!(target_os = "macos") { 2.0 } else { 1.0 };
 
 pub(crate) const TRANSCRIPT_SNIPPET_CHARS: usize = 240;
 const FILE_CHECK_DEBOUNCE: Duration = Duration::from_secs(10);
 
-/// Local audio transcription fallback engine configured in Tools.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum LocalTranscriber {
-    #[default]
-    Off,
-    Hex,
-    WhisperKit,
+struct RuneThumbDecoder {
+    cache: ImageCache,
 }
 
-impl LocalTranscriber {
-    pub(crate) const ALL: [Self; 3] = [Self::Off, Self::Hex, Self::WhisperKit];
+impl RuneThumbDecoder {
+    fn new(wake: WakeFn) -> Self {
+        let thumb_limits = ImageLimits::new()
+            .with_gpu_only(true)
+            .with_first_frame_only(true);
+        let cache = ImageCache::new(wake).with_default_limits(thumb_limits);
+        Self { cache }
+    }
+}
 
-    #[must_use]
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Hex => "hex",
-            Self::WhisperKit => "whisperkit",
-        }
+impl ThumbDecoder for RuneThumbDecoder {
+    type Image = Image;
+
+    fn decode(&self, path: &Path) -> Option<Self::Image> {
+        Some(self.cache.file_resized(
+            path,
+            [METRICS.thumb_w, METRICS.thumb_h],
+            THUMB_SCALE,
+            SurfaceFit::Fill,
+        ))
     }
 
-    #[must_use]
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Off => "Captions only",
-            Self::Hex => "Hex (local)",
-            Self::WhisperKit => "WhisperKit (local)",
-        }
+    fn evict(&self, image: &Self::Image) {
+        self.cache.evict(image.id());
     }
+}
 
-    #[must_use]
-    pub(crate) const fn spec(self) -> Option<&'static str> {
-        match self {
-            Self::Off => None,
-            Self::Hex => Some("hex"),
-            Self::WhisperKit => Some("whisperkit"),
-        }
+const fn appearance_from_mode(mode: AppearanceMode) -> ColorScheme {
+    match mode {
+        AppearanceMode::System => ColorScheme::System,
+        AppearanceMode::Light => ColorScheme::Light,
+        AppearanceMode::Dark => ColorScheme::Dark,
     }
+}
 
-    #[must_use]
-    pub(crate) fn from_str_lossy(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "hex" => Self::Hex,
-            "whisperkit" | "whisperkit-cli" => Self::WhisperKit,
-            _ => Self::Off,
-        }
+const fn mode_from_appearance(scheme: ColorScheme) -> AppearanceMode {
+    match scheme {
+        ColorScheme::System => AppearanceMode::System,
+        ColorScheme::Light => AppearanceMode::Light,
+        ColorScheme::Dark => AppearanceMode::Dark,
     }
 }
 
@@ -296,7 +300,7 @@ pub(crate) struct AppState {
     pub(crate) last_snapshot_seq: u64,
     pub(crate) snapshot_now_ms: Option<i64>,
     last_sub_clock_s: Option<f64>,
-    backend: Option<BackendHandle>,
+    backend: Option<BackendHandle<Image>>,
 }
 
 impl Default for AppState {
@@ -386,13 +390,16 @@ impl AppState {
     #[must_use]
     pub(crate) fn new_live() -> Self {
         Self {
-            backend: Some(BackendHandle::spawn()),
+            backend: Some(BackendHandle::spawn(
+                RuneThumbDecoder::new,
+                Arc::new(|msg| eprintln!("{msg}")),
+            )),
             ..Self::default()
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn set_backend_for_test(&mut self, backend: BackendHandle) {
+    pub(crate) fn set_backend_for_test(&mut self, backend: BackendHandle<Image>) {
         self.backend = Some(backend);
     }
 
@@ -407,7 +414,7 @@ impl AppState {
     /// Returns `true` when visible UI state changed and a repaint is warranted.
     pub(crate) fn apply_backend_event(
         &mut self,
-        event: BackendEvent,
+        event: BackendEvent<Image>,
         tx: Option<&mut rune::Tx>,
     ) -> bool {
         match event {
@@ -431,7 +438,7 @@ impl AppState {
                     self.selected_format = format;
                 }
                 if let Some(appearance) = settings.appearance {
-                    self.appearance = appearance;
+                    self.appearance = appearance_from_mode(appearance);
                 }
                 if let Some(transcriber) = settings.transcriber {
                     self.selected_transcriber = transcriber;
@@ -520,7 +527,7 @@ impl AppState {
                 self.missing_media = snapshot.missing_media;
                 self.missing_job_outputs = snapshot.missing_job_outputs;
                 if self.backend.is_some() {
-                    self.last_file_check = Some(crate::backend::now_instant());
+                    self.last_file_check = Some(spool_desktop_backend::now_instant());
                 }
                 self.store_counts =
                     Some((snapshot.total_media_count, snapshot.total_transcript_count));
@@ -643,7 +650,7 @@ impl AppState {
             BackendEvent::SubscriptionsUpdated(subs) => {
                 let minute_changed = if self.backend.is_some() {
                     let prev_min = self.snapshot_now_ms.map(|ms| ms / 60_000);
-                    let now = crate::backend::now_ms();
+                    let now = spool_desktop_backend::now_ms();
                     self.snapshot_now_ms = Some(now);
                     prev_min != Some(now / 60_000)
                 } else {
@@ -834,7 +841,7 @@ impl AppState {
         {
             self.last_sub_clock_s = Some(clock_s);
             let prev_min = self.snapshot_now_ms.map(|ms| ms / 60_000);
-            let now = crate::backend::now_ms();
+            let now = spool_desktop_backend::now_ms();
             self.snapshot_now_ms = Some(now);
             if prev_min != Some(now / 60_000) {
                 dirty = true;
@@ -881,11 +888,7 @@ impl AppState {
         } else {
             ColorScheme::Dark
         };
-        let value = match self.appearance {
-            ColorScheme::Dark => "dark",
-            ColorScheme::Light => "light",
-            ColorScheme::System => "system",
-        };
+        let value = mode_from_appearance(self.appearance).as_str();
         self.save_setting(SETTING_APPEARANCE, value);
     }
 
@@ -897,18 +900,18 @@ impl AppState {
         self.hovered_media_id = None;
         self.hovered_subscription_id = None;
         if section == Section::Subscriptions && self.backend.is_some() {
-            self.snapshot_now_ms = Some(crate::backend::now_ms());
+            self.snapshot_now_ms = Some(spool_desktop_backend::now_ms());
             self.last_sub_clock_s = None;
         }
         if section == Section::Events && self.backend.is_some() {
-            self.snapshot_now_ms = Some(crate::backend::now_ms());
+            self.snapshot_now_ms = Some(spool_desktop_backend::now_ms());
         }
         if matches!(
             section,
             Section::LibraryAll | Section::LibraryTranscripts | Section::QueueCompleted
         ) && let Some(backend) = &self.backend
         {
-            let now = crate::backend::now_instant();
+            let now = spool_desktop_backend::now_instant();
             let should_check = self
                 .last_file_check
                 .is_none_or(|prev| now.saturating_duration_since(prev) >= FILE_CHECK_DEBOUNCE);

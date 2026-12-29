@@ -9,12 +9,12 @@ use spool_protocol::{
     SubscriptionId, SubscriptionRecord, ToolKind, TranscriptRecord, VideoQuality,
 };
 
-use crate::backend::{
-    BackendCommand, BackendEvent, BackendHandle, PersistedSettings, StoreSnapshot,
-};
 use crate::fixtures::{scene_doctor_degraded, scene_library_transcript, scene_queue_active};
 use crate::state::{LocalTranscriber, MediaDetails, Section, TRANSCRIPT_SNIPPET_CHARS};
 use crate::ui::{format_bytes, format_duration, format_relative_time};
+use spool_desktop_backend::{
+    BackendCommand, BackendEvent, BackendHandle, PersistedSettings, StoreSnapshot,
+};
 
 #[test]
 fn queue_active_fixture_has_expected_counts_and_selection() {

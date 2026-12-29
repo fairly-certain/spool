@@ -1375,6 +1375,17 @@ dependencies = [
  "rune-kit",
  "rune-theme-opencode",
  "spool-core",
+ "spool-desktop-backend",
+ "spool-engine",
+ "spool-protocol",
+ "spool-store",
+]
+
+[[package]]
+name = "spool-desktop-backend"
+version = "0.1.0"
+dependencies = [
+ "spool-core",
  "spool-engine",
  "spool-protocol",
  "spool-store",
