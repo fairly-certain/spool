@@ -7,31 +7,49 @@ use std::time::Duration;
 use rune::{
     Haptic, HapticOutcome, Image, ImpactStrength, Share, SharedContent, TextEdit, Tx, Waker,
 };
-use spool_core::validate_media_url;
+use spool_core::{parse_timestamp_seconds, validate_clip_range, validate_media_url};
 use spool_protocol::{
-    ApiClipRequest, ApiDoctorResponse, ApiGrabRequest, ApiMediaDetailResponse,
-    ApiPlaylistGrabRequest, ApiTranscriptHit, ClipId, JobId, JobRecord, JobState, MediaId,
-    MediaProbe, MediaRecord, MediaSummaryMeta, OutputFormat, Preset, ProgressEvent, VideoQuality,
+    ApiClipRequest, ApiCookieStatusResponse, ApiDoctorResponse, ApiGrabRequest,
+    ApiMediaDetailResponse, ApiPlaylistGrabRequest, ApiTranscriptHit, Chapter, ClipId, ClipRecord,
+    JobId, JobRecord, JobState, MediaId, MediaProbe, MediaRecord, MediaSummaryMeta, OutputFormat,
+    Preset, ProgressEvent, VideoQuality,
 };
 
 use crate::backend::{
-    BackendCommand, BackendEvent, BackendHandle, ExportAction, ExportTarget, ThumbnailSource,
+    BackendCommand, BackendEvent, BackendHandle, CookieOpKind, ExportAction, ExportTarget,
+    ThumbnailSource,
 };
 use crate::config::{
-    AppearanceMode, DEFAULT_ENDPOINT, EMULATOR_ENDPOINT, SandboxConfig, default_config_path,
+    AppearanceMode, DEFAULT_ENDPOINT, EMULATOR_ENDPOINT, LOCAL_PROFILE_ID, MAX_EXPORTED_FILES,
+    NOTIFY_REQUEST_ACTION_URL, SandboxConfig, SandboxProfile, clip_stream_url, default_config_path,
     default_export_dir, extract_shared_url, is_audio_path, is_playlist_url, load_config,
-    media_open_action_url, media_save_action_url, mime_for_path, normalize_endpoint,
-    normalize_token,
+    media_open_action_url, media_save_action_url, media_stream_url, mime_for_path,
+    normalize_endpoint, normalize_token, notify_ack_action_url, notify_clear_action_url,
+    notify_clear_profile_action_url, notify_complete_action_url, notify_progress_action_url,
+    notify_reconcile_action_url,
 };
 use crate::host::{
-    HostStatus, OnboardingStage, default_host_status_path, derive_active_termux_stage,
-    derive_onboarding_stage, load_host_status,
+    HostStatus, OnboardingStage, PendingNotificationAction, default_host_status_path,
+    derive_active_termux_stage, derive_onboarding_stage, load_host_status,
 };
+use crate::player::{InlinePlayer, InlinePlayerTarget, OpenMediaArgs, format_clip_timestamp};
 use crate::thumbs::{ThumbnailCache, job_thumb_key, media_thumb_key, remote_thumb_key};
 
 const PROBE_DEBOUNCE_SECS: f64 = 0.45;
 const MAX_THUMBNAILS_PER_REFRESH: usize = 24;
 const MAX_FAILED_THUMBNAILS: usize = 256;
+const MAX_CHAPTER_CACHE_ENTRIES: usize = 32;
+const MAX_SAVED_MEDIA_FILES: usize = 64;
+const MAX_DISMISSED_CLIPBOARD_URLS: usize = 64;
+
+/// Saved playback position captured when Android moves the app to the background so the native
+/// decoder can be released immediately while letting the user resume where they left off.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ResumeBookmark {
+    pub(crate) target: InlinePlayerTarget,
+    pub(crate) position_secs: f64,
+    pub(crate) rate: f32,
+}
 
 /// Active bottom navigation tab.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -110,18 +128,25 @@ pub(crate) enum ConnectionState {
 }
 
 /// Root UI state owned by the Rune runtime.
-#[derive(Debug)]
 pub(crate) struct AppState {
     pub(crate) tab: Tab,
     pub(crate) config: SandboxConfig,
     pub(crate) endpoint_input: TextEdit,
     pub(crate) token_input: TextEdit,
+    pub(crate) profile_name_input: TextEdit,
+    pub(crate) editing_profile_id: Option<String>,
+    pub(crate) sandbox_switcher_open: bool,
+    pub(crate) cookies_input: TextEdit,
+    pub(crate) cookies_status: Option<ApiCookieStatusResponse>,
+    pub(crate) cookies_busy: bool,
+    pub(crate) cookies_error: Option<String>,
     pub(crate) grab_url: TextEdit,
     pub(crate) quality: VideoQuality,
     pub(crate) output_format: OutputFormat,
     pub(crate) search_input: TextEdit,
     pub(crate) clip_from: TextEdit,
     pub(crate) clip_to: TextEdit,
+    pub(crate) clip_title: TextEdit,
     pub(crate) connection: ConnectionState,
     pub(crate) doctor: Option<ApiDoctorResponse>,
     pub(crate) jobs: Vec<JobRecord>,
@@ -133,8 +158,16 @@ pub(crate) struct AppState {
     pub(crate) library_sort: LibrarySort,
     pub(crate) selected_media_id: Option<MediaId>,
     pub(crate) highlighted_timestamp_ms: Option<u64>,
+    pub(crate) selected_transcript_segment: Option<usize>,
+    pub(crate) detail_chapters: Vec<Chapter>,
+    detail_chapters_probed_for: Option<MediaId>,
+    detail_chapters_cache: VecDeque<(MediaId, Vec<Chapter>)>,
+    pub(crate) focus_clip_studio: bool,
+    pub(crate) transcript_collapsed: bool,
     pub(crate) media_detail: Option<ApiMediaDetailResponse>,
     pub(crate) detail_loading: bool,
+    pub(crate) player: InlinePlayer,
+    pub(crate) resume_bookmark: Option<ResumeBookmark>,
     pub(crate) grab_busy: bool,
     pub(crate) doctor_busy: bool,
     pub(crate) doctor_update_busy: bool,
@@ -150,7 +183,9 @@ pub(crate) struct AppState {
     pub(crate) onboarding_dismissed: bool,
     pub(crate) battery_step_skipped: bool,
     pub(crate) dismissed_clipboard_urls: HashSet<String>,
+    dismissed_clipboard_order: VecDeque<String>,
     pub(crate) saved_file_names: HashSet<String>,
+    saved_file_order: VecDeque<String>,
     pub(crate) probe_state: ProbeState,
     pub(crate) playlist_choice: PlaylistGrabChoice,
     pub(crate) share_quick_grab_url: Option<String>,
@@ -159,9 +194,18 @@ pub(crate) struct AppState {
     failed_thumbnails: HashSet<String>,
     failed_thumbnail_order: VecDeque<String>,
     exported_paths: HashMap<ExportTarget, PathBuf>,
+    exported_path_order: VecDeque<ExportTarget>,
     pending_export_action: Option<PendingExportAction>,
+    pub(crate) pending_open_urls: VecDeque<String>,
+    notified_job_progress: HashMap<JobId, (u8, String)>,
+    previous_job_states: HashMap<JobId, JobState>,
+    has_reconciled_notifications_for_generation: bool,
+    pub(crate) auto_play_detail_media_id: Option<MediaId>,
+    auto_share_detail_media_id: Option<MediaId>,
+    cookies_request_seq: u64,
     last_media_save_seq: u64,
     last_clipboard_seq: u64,
+    last_app_in_background: bool,
     probe_seq: u64,
     probe_debounce_url: Option<String>,
     probe_debounce_at: Option<f64>,
@@ -171,22 +215,51 @@ pub(crate) struct AppState {
     pending_haptic: Option<Haptic>,
     generation: u64,
     submitted_grab_url: Option<String>,
+    waker: Option<Waker>,
     backend: Option<BackendHandle>,
+}
+
+impl std::fmt::Debug for AppState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppState")
+            .field("tab", &self.tab)
+            .field("config", &self.config)
+            .field("connection", &self.connection)
+            .field("selected_media_id", &self.selected_media_id)
+            .field("player", &self.player)
+            .field("jobs_len", &self.jobs.len())
+            .field("media_len", &self.media.len())
+            .field("sandbox_switcher_open", &self.sandbox_switcher_open)
+            .field("cookies_busy", &self.cookies_busy)
+            .field("has_cookies_status", &self.cookies_status.is_some())
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for AppState {
     fn default() -> Self {
-        let config = SandboxConfig::default();
+        let mut config = SandboxConfig::default();
+        config.ensure_profiles();
+        let active_name = config.active_profile_name().to_owned();
         Self {
             tab: Tab::Queue,
             endpoint_input: TextEdit::new(&config.endpoint_url),
             token_input: TextEdit::new(""),
+            profile_name_input: TextEdit::new(&active_name),
+            editing_profile_id: None,
+            sandbox_switcher_open: false,
+            cookies_input: TextEdit::default().secure(),
+            cookies_status: None,
+            cookies_busy: false,
+            cookies_error: None,
             grab_url: TextEdit::new(""),
             quality: VideoQuality::Best,
             output_format: OutputFormat::Auto,
             search_input: TextEdit::new(""),
             clip_from: TextEdit::new(""),
             clip_to: TextEdit::new(""),
+            clip_title: TextEdit::new(""),
             connection: ConnectionState::Connecting,
             doctor: None,
             jobs: Vec::new(),
@@ -198,8 +271,16 @@ impl Default for AppState {
             library_sort: LibrarySort::Newest,
             selected_media_id: None,
             highlighted_timestamp_ms: None,
+            selected_transcript_segment: None,
+            detail_chapters: Vec::new(),
+            detail_chapters_probed_for: None,
+            detail_chapters_cache: VecDeque::new(),
+            focus_clip_studio: false,
+            transcript_collapsed: false,
             media_detail: None,
             detail_loading: false,
+            player: InlinePlayer::default(),
+            resume_bookmark: None,
             grab_busy: false,
             doctor_busy: false,
             doctor_update_busy: false,
@@ -215,7 +296,9 @@ impl Default for AppState {
             onboarding_dismissed: false,
             battery_step_skipped: false,
             dismissed_clipboard_urls: HashSet::new(),
+            dismissed_clipboard_order: VecDeque::new(),
             saved_file_names: HashSet::new(),
+            saved_file_order: VecDeque::new(),
             probe_state: ProbeState::Idle,
             playlist_choice: PlaylistGrabChoice::SingleVideo,
             share_quick_grab_url: None,
@@ -224,9 +307,18 @@ impl Default for AppState {
             failed_thumbnails: HashSet::new(),
             failed_thumbnail_order: VecDeque::new(),
             exported_paths: HashMap::new(),
+            exported_path_order: VecDeque::new(),
             pending_export_action: None,
+            pending_open_urls: VecDeque::new(),
+            notified_job_progress: HashMap::new(),
+            previous_job_states: HashMap::new(),
+            has_reconciled_notifications_for_generation: false,
+            auto_play_detail_media_id: None,
+            auto_share_detail_media_id: None,
+            cookies_request_seq: 0,
             last_media_save_seq: 0,
             last_clipboard_seq: 0,
+            last_app_in_background: false,
             probe_seq: 0,
             probe_debounce_url: None,
             probe_debounce_at: None,
@@ -237,6 +329,7 @@ impl Default for AppState {
             config,
             generation: 1,
             submitted_grab_url: None,
+            waker: None,
             backend: None,
         }
     }
@@ -269,9 +362,10 @@ impl AppState {
     ) -> Self {
         let config = config_path.as_deref().map_or_default(load_config);
         let mut state = Self::from_config(config.clone());
-        state.host_status = host_status_path.as_deref().and_then(load_host_status);
-        if let Some(status) = &state.host_status {
+        let initial_host = host_status_path.as_deref().and_then(load_host_status);
+        if let Some(status) = &initial_host {
             state.last_media_save_seq = status.last_media_save.seq;
+            state.last_app_in_background = status.app_in_background;
         }
         match BackendHandle::spawn(
             config,
@@ -290,26 +384,46 @@ impl AppState {
                 state.error = Some(err);
             }
         }
+        if let Some(status) = initial_host {
+            state.apply_host_status(status);
+        }
         state
     }
 
     /// Creates pure UI state (no worker thread) seeded with `config`, suitable for unit tests.
     #[must_use]
-    pub(crate) fn from_config(config: SandboxConfig) -> Self {
+    pub(crate) fn from_config(mut config: SandboxConfig) -> Self {
+        config.ensure_profiles();
         let endpoint_input = TextEdit::new(&config.endpoint_url);
         let token_input = TextEdit::new(config.bearer_token.as_deref().unwrap_or(""));
+        let profile_name_input = TextEdit::new(config.active_profile_name());
         Self {
             config,
             endpoint_input,
             token_input,
+            profile_name_input,
             ..Self::default()
         }
     }
 
-    pub(crate) fn set_waker(&self, waker: Waker) {
+    pub(crate) fn set_waker(&mut self, waker: Waker) {
+        self.player.set_waker(waker.clone());
+        self.waker = Some(waker.clone());
         if let Some(backend) = &self.backend {
             backend.set_waker(waker);
         }
+    }
+
+    #[must_use]
+    pub(crate) fn active_profile_id(&self) -> &str {
+        &self.config.active_profile_id
+    }
+
+    #[must_use]
+    fn is_in_background(&self) -> bool {
+        self.host_status
+            .as_ref()
+            .is_some_and(|h| h.app_in_background)
     }
 
     /// Returns `true` when the app should gate behind the staged local setup wizard.
@@ -386,7 +500,7 @@ impl AppState {
         self.onboarding_dismissed = true;
         self.force_onboarding = false;
         self.tab = Tab::Sandbox;
-        self.selected_media_id = None;
+        self.leave_library_detail();
         self.error = None;
         self.notice = None;
     }
@@ -444,13 +558,23 @@ impl AppState {
         if tab != self.tab {
             self.queue_haptic(Haptic::Selection);
         }
+        self.sandbox_switcher_open = false;
         let entering_library = matches!(tab, Tab::Library) && !matches!(self.tab, Tab::Library);
+        let entering_sandbox = matches!(tab, Tab::Sandbox) && !matches!(self.tab, Tab::Sandbox);
         self.tab = tab;
         if !matches!(tab, Tab::Library) {
-            self.selected_media_id = None;
+            self.leave_library_detail();
         } else if entering_library && matches!(self.connection, ConnectionState::Connected { .. }) {
             self.refresh_library();
         }
+        if entering_sandbox && matches!(self.connection, ConnectionState::Connected { .. }) {
+            self.refresh_cookies_silent();
+        }
+    }
+
+    pub(crate) const fn toggle_sandbox_switcher(&mut self) {
+        self.queue_haptic(Haptic::Selection);
+        self.sandbox_switcher_open = !self.sandbox_switcher_open;
     }
 
     pub(crate) fn set_quality(&mut self, quality: VideoQuality) {
@@ -480,7 +604,7 @@ impl AppState {
             .or_else(|| content.subject.as_deref().and_then(extract_shared_url));
         let Some(url) = candidate else {
             self.tab = Tab::Queue;
-            self.selected_media_id = None;
+            self.leave_library_detail();
             self.error = Some("No http:// or https:// URL found in shared text.".to_owned());
             self.notice = None;
             return;
@@ -540,6 +664,16 @@ impl AppState {
     /// Permanently dismisses the currently offered clipboard URL for this session.
     pub(crate) fn dismiss_clipboard_suggestion(&mut self) {
         if let Some(url) = self.clipboard_suggestion().map(str::to_owned) {
+            if self.dismissed_clipboard_urls.contains(&url) {
+                return;
+            }
+            while self.dismissed_clipboard_urls.len() >= MAX_DISMISSED_CLIPBOARD_URLS {
+                let Some(oldest) = self.dismissed_clipboard_order.pop_front() else {
+                    break;
+                };
+                self.dismissed_clipboard_urls.remove(&oldest);
+            }
+            self.dismissed_clipboard_order.push_back(url.clone());
             self.dismissed_clipboard_urls.insert(url);
         }
     }
@@ -806,7 +940,7 @@ impl AppState {
         self.last_seen_grab_url = url.to_owned();
         self.playlist_choice = PlaylistGrabChoice::SingleVideo;
         self.tab = Tab::Queue;
-        self.selected_media_id = None;
+        self.leave_library_detail();
         self.error = None;
         if self.config.auto_grab_on_share
             && matches!(self.connection, ConnectionState::Connected { .. })
@@ -860,6 +994,16 @@ impl AppState {
             self.notice = None;
             return;
         };
+        let notif_granted = self
+            .host_status
+            .as_ref()
+            .is_some_and(|h| h.notifications_granted);
+        if !self.config.notification_permission_requested && !notif_granted {
+            self.config.notification_permission_requested = true;
+            self.persist_config();
+            self.pending_open_urls
+                .push_back(NOTIFY_REQUEST_ACTION_URL.to_owned());
+        }
         self.error = None;
         self.share_quick_grab_url = None;
         self.probe_seq = self.probe_seq.wrapping_add(1);
@@ -1072,14 +1216,28 @@ impl AppState {
     }
 
     pub(crate) fn open_media_detail_at(&mut self, media_id: MediaId, timestamp_ms: Option<u64>) {
+        if self.selected_media_id != Some(media_id) {
+            self.player.stop();
+        }
         self.selected_media_id = Some(media_id);
         self.highlighted_timestamp_ms = timestamp_ms;
+        self.selected_transcript_segment = None;
+        if let Some(cached) = self.cached_chapters_for(media_id) {
+            self.detail_chapters = cached;
+            self.detail_chapters_probed_for = Some(media_id);
+        } else {
+            self.detail_chapters.clear();
+            self.detail_chapters_probed_for = None;
+        }
+        self.focus_clip_studio = false;
+        self.transcript_collapsed = false;
         self.thumbnails.touch(&media_thumb_key(media_id));
         self.media_detail = None;
         self.confirm_delete_media = None;
         self.confirm_delete_clip = None;
         self.clip_from = TextEdit::new("");
         self.clip_to = TextEdit::new("");
+        self.clip_title = TextEdit::new("");
         self.transcript_busy = false;
         self.clip_busy = false;
         self.error = None;
@@ -1091,15 +1249,396 @@ impl AppState {
         }
     }
 
-    pub(crate) fn close_media_detail(&mut self) {
+    pub(crate) fn leave_library_detail(&mut self) {
+        self.player.stop();
         self.selected_media_id = None;
         self.highlighted_timestamp_ms = None;
+        self.selected_transcript_segment = None;
+        self.detail_chapters.clear();
+        self.detail_chapters_probed_for = None;
+        self.focus_clip_studio = false;
+        self.transcript_collapsed = false;
+        self.auto_play_detail_media_id = None;
+        self.auto_share_detail_media_id = None;
         self.media_detail = None;
         self.confirm_delete_media = None;
         self.confirm_delete_clip = None;
         self.detail_loading = false;
         self.transcript_busy = false;
         self.clip_busy = false;
+    }
+
+    pub(crate) fn close_media_detail(&mut self) {
+        self.leave_library_detail();
+    }
+
+    pub(crate) const fn toggle_transcript_collapsed(&mut self) {
+        self.transcript_collapsed = !self.transcript_collapsed;
+    }
+
+    /// Copies the currently loaded detail transcript text without cloning it on every render frame.
+    pub(crate) fn copy_selected_transcript(&mut self, tx: &mut Tx) {
+        let Some(text) = self
+            .media_detail
+            .as_ref()
+            .and_then(|d| d.transcript.as_ref())
+            .map(|t| t.plain_text.clone())
+            .filter(|t| !t.is_empty())
+        else {
+            return;
+        };
+        tx.copy(text);
+        self.notice = Some("Transcript copied.".to_owned());
+    }
+
+    /// Shares the currently loaded detail transcript text without cloning it on every render frame.
+    pub(crate) fn share_selected_transcript(&mut self, tx: &mut Tx) {
+        let Some(detail) = self.media_detail.as_ref() else {
+            return;
+        };
+        let Some(tr) = detail
+            .transcript
+            .as_ref()
+            .filter(|t| !t.plain_text.is_empty())
+        else {
+            return;
+        };
+        let payload = Share::new()
+            .title(detail.media.title.clone())
+            .text(tr.plain_text.clone());
+        tx.share(
+            payload,
+            "detail-share-transcript",
+            |state: &mut Self, res, _| {
+                if let Err(err) = res {
+                    state.error = Some(err.to_string());
+                }
+            },
+        );
+        self.notice = Some("Opening share sheet...".to_owned());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn chapter_cache_len(&self) -> usize {
+        self.detail_chapters_cache.len()
+    }
+
+    fn cached_chapters_for(&mut self, media_id: MediaId) -> Option<Vec<Chapter>> {
+        let pos = self
+            .detail_chapters_cache
+            .iter()
+            .position(|(id, _)| *id == media_id)?;
+        let entry = self.detail_chapters_cache.remove(pos)?;
+        let chapters = entry.1.clone();
+        self.detail_chapters_cache.push_back(entry);
+        Some(chapters)
+    }
+
+    fn store_cached_chapters(&mut self, media_id: MediaId, chapters: Vec<Chapter>) {
+        if let Some(pos) = self
+            .detail_chapters_cache
+            .iter()
+            .position(|(id, _)| *id == media_id)
+        {
+            drop(self.detail_chapters_cache.remove(pos));
+        }
+        while self.detail_chapters_cache.len() >= MAX_CHAPTER_CACHE_ENTRIES {
+            let _: Option<(MediaId, Vec<Chapter>)> = self.detail_chapters_cache.pop_front();
+        }
+        self.detail_chapters_cache.push_back((media_id, chapters));
+    }
+
+    fn record_exported_path(&mut self, target: ExportTarget, path: PathBuf) {
+        if let Some(pos) = self.exported_path_order.iter().position(|t| *t == target) {
+            let _: Option<ExportTarget> = self.exported_path_order.remove(pos);
+        }
+        while self.exported_paths.len() >= MAX_EXPORTED_FILES {
+            let Some(oldest) = self.exported_path_order.pop_front() else {
+                break;
+            };
+            self.exported_paths.remove(&oldest);
+        }
+        self.exported_path_order.push_back(target);
+        self.exported_paths.insert(target, path);
+    }
+
+    fn remove_exported_path(&mut self, target: &ExportTarget) {
+        self.exported_paths.remove(target);
+        if let Some(pos) = self.exported_path_order.iter().position(|t| t == target) {
+            let _: Option<ExportTarget> = self.exported_path_order.remove(pos);
+        }
+    }
+
+    fn record_saved_file_name(&mut self, name: String) {
+        if self.saved_file_names.contains(&name) {
+            return;
+        }
+        while self.saved_file_names.len() >= MAX_SAVED_MEDIA_FILES {
+            let Some(oldest) = self.saved_file_order.pop_front() else {
+                break;
+            };
+            self.saved_file_names.remove(&oldest);
+        }
+        self.saved_file_order.push_back(name.clone());
+        self.saved_file_names.insert(name);
+    }
+
+    fn maybe_apply_resume_bookmark(&mut self, target: &InlinePlayerTarget) {
+        let matches = self
+            .resume_bookmark
+            .as_ref()
+            .is_some_and(|bm| &bm.target == target);
+        if matches && let Some(bookmark) = self.resume_bookmark.take() {
+            self.player.set_rate(bookmark.rate);
+            self.player.seek(bookmark.position_secs);
+        }
+    }
+
+    fn open_media_target(&mut self, media: &MediaRecord, auto_play: bool) {
+        let key = media.id.to_string();
+        let target = InlinePlayerTarget::Media(media.id);
+        let is_audio = is_audio_path(&media.file_path);
+        let local_path = self
+            .exported_paths
+            .get(&ExportTarget::Media(media.id))
+            .map(PathBuf::as_path);
+        let stream_url = media_stream_url(&self.config.endpoint_url, media.id);
+        let args = OpenMediaArgs {
+            media_id: key,
+            target: Some(target.clone()),
+            title: media.title.clone(),
+            is_audio,
+            duration_hint_secs: media.duration_seconds.map(|d| d as f64),
+            local_path,
+            stream_url: &stream_url,
+            bearer_token: self.config.bearer_token.as_deref(),
+            auto_play,
+        };
+        self.player.open_media(args);
+        self.maybe_apply_resume_bookmark(&target);
+    }
+
+    /// Starts or toggles inline playback for a library media item.
+    pub(crate) fn play_media_inline(&mut self, media: &MediaRecord) {
+        let key = media.id.to_string();
+        if self.player.is_loaded_for(&key) && self.player.error.is_none() {
+            self.player.toggle_play();
+            return;
+        }
+        self.open_media_target(media, true);
+    }
+
+    /// Ensures `media` is playing (resuming if paused or opening if unloaded). Never pauses
+    /// an already-playing item.
+    pub(crate) fn ensure_playing_media_inline(&mut self, media: &MediaRecord) {
+        let key = media.id.to_string();
+        if self.player.is_loaded_for(&key) && self.player.error.is_none() {
+            if !self.player.playing {
+                self.player.play();
+            }
+            return;
+        }
+        self.open_media_target(media, true);
+    }
+
+    /// Starts or toggles inline playback for a saved clip.
+    pub(crate) fn play_clip_inline(&mut self, clip: &ClipRecord, media_title: &str) {
+        let key = format!("clip:{}", clip.id);
+        if self.player.is_loaded_for(&key) && self.player.error.is_none() {
+            self.player.toggle_play();
+            return;
+        }
+        let target = InlinePlayerTarget::Clip {
+            clip_id: clip.id,
+            media_id: clip.media_id,
+            start_secs: clip.start_seconds as f64,
+        };
+        let is_audio = is_audio_path(&clip.file_path);
+        let local_path = self
+            .exported_paths
+            .get(&ExportTarget::Clip(clip.id))
+            .map(PathBuf::as_path);
+        let stream_url = clip_stream_url(&self.config.endpoint_url, clip.id);
+        let title = format!(
+            "{media_title} clip {}-{}",
+            clip.start_seconds, clip.end_seconds
+        );
+        let duration_hint = Some(clip.end_seconds.saturating_sub(clip.start_seconds) as f64);
+        let args = OpenMediaArgs {
+            media_id: key,
+            target: Some(target.clone()),
+            title,
+            is_audio,
+            duration_hint_secs: duration_hint,
+            local_path,
+            stream_url: &stream_url,
+            bearer_token: self.config.bearer_token.as_deref(),
+            auto_play: true,
+        };
+        self.player.open_media(args);
+        self.maybe_apply_resume_bookmark(&target);
+    }
+
+    pub(crate) fn toggle_player_play(&mut self) {
+        if self.player.media_id.is_some() {
+            self.player.toggle_play();
+        } else if let Some(media) = self.active_detail_media().cloned() {
+            self.play_media_inline(&media);
+        }
+    }
+
+    pub(crate) fn seek_player(&mut self, secs: f64) {
+        self.player.seek(secs);
+    }
+
+    pub(crate) fn seek_player_relative(&mut self, delta: f64) {
+        self.player.seek_relative(delta);
+    }
+
+    pub(crate) fn cycle_player_rate(&mut self) {
+        self.queue_haptic(Haptic::Selection);
+        let _: f32 = self.player.cycle_rate();
+    }
+
+    pub(crate) const fn toggle_player_fullscreen(&mut self) {
+        self.player.toggle_fullscreen();
+    }
+
+    fn active_detail_media(&self) -> Option<&MediaRecord> {
+        let selected = self.selected_media_id?;
+        self.media_detail
+            .as_ref()
+            .filter(|d| d.media.id == selected)
+            .map(|d| &d.media)
+            .or_else(|| self.media.iter().find(|m| m.id == selected))
+    }
+
+    fn ensure_detail_player_and_play_range(&mut self, start_secs: f64, end_secs: Option<f64>) {
+        let Some(media) = self.active_detail_media().cloned() else {
+            return;
+        };
+        let key = media.id.to_string();
+        if !self.player.is_loaded_for(&key) {
+            self.open_media_target(&media, false);
+        }
+        self.player.play_range(start_secs, end_secs);
+    }
+
+    /// Toggles selection of a transcript segment to expose Jump / Set Start / Set End actions.
+    pub(crate) fn select_transcript_segment(&mut self, idx: usize) {
+        self.queue_haptic(Haptic::Selection);
+        self.selected_transcript_segment = if self.selected_transcript_segment == Some(idx) {
+            None
+        } else {
+            Some(idx)
+        };
+    }
+
+    /// Starts or seeks inline playback to the given transcript segment timestamp.
+    pub(crate) fn jump_to_transcript_segment(&mut self, start_ms: u64) {
+        self.ensure_detail_player_and_play_range((start_ms as f64) / 1_000.0, None);
+    }
+
+    /// Sets `clip_from` to the start timestamp of a transcript segment.
+    pub(crate) fn set_clip_start_from_segment(&mut self, start_ms: u64) {
+        self.queue_haptic(Haptic::Selection);
+        self.clip_from = TextEdit::new(format_clip_timestamp(start_ms));
+    }
+
+    /// Sets `clip_to` to the end timestamp of a transcript segment, rounding up to whole seconds
+    /// so selected speech is never clipped early.
+    pub(crate) fn set_clip_end_from_segment(&mut self, end_ms: u64) {
+        self.queue_haptic(Haptic::Selection);
+        let start_sec = parse_timestamp_seconds(&self.clip_from.text).unwrap_or(0);
+        let end_sec = end_ms.div_ceil(1_000).max(start_sec.saturating_add(1));
+        self.clip_to = TextEdit::new(format_clip_timestamp(end_sec.saturating_mul(1_000)));
+    }
+
+    /// Sets `clip_from` from the current inline player playhead position in parent media time.
+    pub(crate) fn set_clip_start_from_playhead(&mut self) {
+        let secs = self.player.source_position_secs();
+        let ms = (secs * 1_000.0).round() as u64;
+        self.queue_haptic(Haptic::Selection);
+        self.clip_from = TextEdit::new(format_clip_timestamp(ms));
+    }
+
+    /// Sets `clip_to` from the current inline player playhead position in parent media time.
+    pub(crate) fn set_clip_end_from_playhead(&mut self) {
+        let secs = self.player.source_position_secs();
+        let ms = (secs * 1_000.0).round() as u64;
+        self.queue_haptic(Haptic::Selection);
+        self.clip_to = TextEdit::new(format_clip_timestamp(ms));
+    }
+
+    /// Fills clip start, end, and title from a probed chapter chip in 1 tap.
+    pub(crate) fn select_chapter(&mut self, idx: usize) {
+        let Some(chapter) = self.detail_chapters.get(idx).cloned() else {
+            return;
+        };
+        let end_secs = chapter
+            .end_seconds
+            .or_else(|| self.active_detail_media().and_then(|m| m.duration_seconds));
+        self.queue_haptic(Haptic::Selection);
+        self.clip_from = TextEdit::new(format_clip_timestamp(
+            chapter.start_seconds.saturating_mul(1_000),
+        ));
+        if let Some(end) = end_secs {
+            self.clip_to = TextEdit::new(format_clip_timestamp(end.saturating_mul(1_000)));
+        }
+        self.clip_title = TextEdit::new(&chapter.title);
+    }
+
+    /// Selects a chapter and previews its `[start, end)` range inside the inline player.
+    pub(crate) fn preview_chapter(&mut self, idx: usize) {
+        let Some(chapter) = self.detail_chapters.get(idx).cloned() else {
+            return;
+        };
+        self.select_chapter(idx);
+        let start = chapter.start_seconds as f64;
+        let end = chapter
+            .end_seconds
+            .or_else(|| self.active_detail_media().and_then(|m| m.duration_seconds))
+            .map(|e| e as f64);
+        self.ensure_detail_player_and_play_range(start, end);
+    }
+
+    /// Parses the currently entered clip range as `(start_secs, end_secs)`.
+    #[must_use]
+    pub(crate) fn parsed_clip_range(&self) -> (Option<f64>, Option<f64>) {
+        (
+            parse_timestamp_seconds(&self.clip_from.text)
+                .ok()
+                .map(|s| s as f64),
+            parse_timestamp_seconds(&self.clip_to.text)
+                .ok()
+                .map(|s| s as f64),
+        )
+    }
+
+    /// Plays the configured `[clip_from..clip_to]` range inline and auto-pauses at `clip_to`.
+    pub(crate) fn preview_clip_range(&mut self) {
+        let from_raw = self.clip_from.text.trim();
+        let Ok(start_sec) = parse_timestamp_seconds(from_raw) else {
+            self.error = Some("Enter a valid From timestamp (for example 0:10).".to_owned());
+            return;
+        };
+        let to_raw = self.clip_to.text.trim();
+        let end_opt = if to_raw.is_empty() {
+            None
+        } else {
+            let Ok(end_sec) = parse_timestamp_seconds(to_raw) else {
+                self.error = Some("Enter a valid To timestamp (for example 0:30).".to_owned());
+                return;
+            };
+            let duration = self.active_detail_media().and_then(|m| m.duration_seconds);
+            if let Err(err) = validate_clip_range(start_sec, end_sec, duration) {
+                self.error = Some(err.to_string());
+                return;
+            }
+            Some(end_sec as f64)
+        };
+        self.error = None;
+        self.ensure_detail_player_and_play_range(start_sec as f64, end_opt);
     }
 
     pub(crate) const fn clear_highlighted_timestamp(&mut self) {
@@ -1139,6 +1678,28 @@ impl AppState {
             self.notice = None;
             return;
         }
+        let start_sec = match parse_timestamp_seconds(from) {
+            Ok(sec) => sec,
+            Err(err) => {
+                self.error = Some(err.to_string());
+                self.notice = None;
+                return;
+            }
+        };
+        let end_sec = match parse_timestamp_seconds(to) {
+            Ok(sec) => sec,
+            Err(err) => {
+                self.error = Some(err.to_string());
+                self.notice = None;
+                return;
+            }
+        };
+        let duration = self.active_detail_media().and_then(|m| m.duration_seconds);
+        if let Err(err) = validate_clip_range(start_sec, end_sec, duration) {
+            self.error = Some(err.to_string());
+            self.notice = None;
+            return;
+        }
         let Some(backend) = &self.backend else {
             self.error = Some("Sandbox connection is not active.".to_owned());
             return;
@@ -1157,7 +1718,23 @@ impl AppState {
 
     pub(crate) fn apply_sandbox_preset(&mut self, endpoint: &str) {
         self.queue_haptic(Haptic::Selection);
-        self.endpoint_input = TextEdit::new(endpoint);
+        if let Some(matched) = self
+            .config
+            .profiles
+            .iter()
+            .find(|p| p.endpoint_url == endpoint)
+            .cloned()
+        {
+            self.editing_profile_id = Some(matched.id);
+            self.profile_name_input = TextEdit::new(&matched.name);
+            self.endpoint_input = TextEdit::new(&matched.endpoint_url);
+            self.token_input = TextEdit::new(matched.bearer_token.as_deref().unwrap_or(""));
+        } else {
+            self.editing_profile_id = None;
+            self.profile_name_input = TextEdit::new("");
+            self.endpoint_input = TextEdit::new(endpoint);
+            self.token_input = TextEdit::new("");
+        }
         self.error = None;
         self.notice = Some("Preset filled. Tap Save & Connect to apply.".to_owned());
     }
@@ -1187,7 +1764,37 @@ impl AppState {
                 return;
             }
         };
-        let next = SandboxConfig {
+        let mut profiles = self.config.profiles.clone();
+        let raw_name = self.profile_name_input.text.trim();
+        let target_id = self.editing_profile_id.clone().unwrap_or_else(|| {
+            profiles
+                .iter()
+                .find(|p| p.endpoint_url == endpoint_url)
+                .map_or_else(|| self.next_profile_id(raw_name), |p| p.id.clone())
+        });
+        let resolved_name = if target_id == LOCAL_PROFILE_ID {
+            crate::config::LOCAL_PROFILE_NAME.to_owned()
+        } else if raw_name.is_empty() {
+            endpoint_url
+                .strip_prefix("http://")
+                .unwrap_or(&endpoint_url)
+                .to_owned()
+        } else {
+            raw_name.to_owned()
+        };
+        if let Some(existing) = profiles.iter_mut().find(|p| p.id == target_id) {
+            existing.name = resolved_name;
+            existing.endpoint_url = endpoint_url.clone();
+            existing.bearer_token = bearer_token.clone();
+        } else {
+            profiles.push(SandboxProfile {
+                id: target_id.clone(),
+                name: resolved_name,
+                endpoint_url: endpoint_url.clone(),
+                bearer_token: bearer_token.clone(),
+            });
+        }
+        let mut next = SandboxConfig {
             endpoint_url,
             bearer_token,
             appearance: self.config.appearance,
@@ -1195,32 +1802,160 @@ impl AppState {
             manual_termux_mode: self.config.manual_termux_mode,
             auto_grab_on_share: self.config.auto_grab_on_share,
             auto_transcribe_on_grab: self.config.auto_transcribe_on_grab,
+            notification_permission_requested: self.config.notification_permission_requested,
+            last_handled_action_seq: self.config.last_handled_action_seq,
+            profiles,
+            active_profile_id: target_id,
         };
+        next.ensure_profiles();
+        self.editing_profile_id = None;
+        self.apply_sandbox_config(next);
+    }
+
+    fn next_profile_id(&self, name: &str) -> String {
+        let slug: String = name
+            .chars()
+            .filter_map(|ch| {
+                if ch.is_ascii_alphanumeric() {
+                    Some(ch.to_ascii_lowercase())
+                } else if matches!(ch, ' ' | '-' | '_') {
+                    Some('-')
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let base = slug.trim_matches('-');
+        let base = if base.is_empty() || base == LOCAL_PROFILE_ID {
+            "sandbox"
+        } else {
+            base
+        };
+        if !self.config.profiles.iter().any(|p| p.id == base) {
+            return base.to_owned();
+        }
+        let mut n = 2usize;
+        loop {
+            let candidate = format!("{base}-{n}");
+            if !self.config.profiles.iter().any(|p| p.id == candidate) {
+                return candidate;
+            }
+            n = n.saturating_add(1);
+        }
+    }
+
+    /// Switches immediately to a saved named sandbox profile, isolating state and stopping media.
+    pub(crate) fn connect_to_profile(&mut self, profile_id: &str) {
+        let Some(profile) = self
+            .config
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.sandbox_switcher_open = false;
+        self.editing_profile_id = None;
+        let mut next = self.config.clone();
+        next.active_profile_id = profile.id;
+        next.endpoint_url = profile.endpoint_url;
+        next.bearer_token = profile.bearer_token;
+        next.ensure_profiles();
+        self.apply_sandbox_config(next);
+    }
+
+    /// Populates the Sandbox form fields to edit an existing named profile.
+    pub(crate) fn edit_profile(&mut self, profile_id: &str) {
+        let Some(profile) = self
+            .config
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.editing_profile_id = Some(profile.id);
+        self.profile_name_input = TextEdit::new(&profile.name);
+        self.endpoint_input = TextEdit::new(&profile.endpoint_url);
+        self.token_input = TextEdit::new(profile.bearer_token.as_deref().unwrap_or(""));
+        self.error = None;
+        self.notice = Some(format!("Editing \"{}\".", profile.name));
+    }
+
+    /// Starts creating a new named profile in the Sandbox form.
+    pub(crate) fn new_profile_form(&mut self) {
+        self.editing_profile_id = None;
+        self.profile_name_input = TextEdit::new("");
+        self.endpoint_input = TextEdit::new("");
+        self.token_input = TextEdit::new("");
+        self.error = None;
+        self.notice = None;
+    }
+
+    /// Deletes a non-local sandbox profile, switching back to `This Phone` if it was active.
+    pub(crate) fn delete_profile(&mut self, profile_id: &str) {
+        if profile_id == LOCAL_PROFILE_ID {
+            self.error = Some("The built-in \"This Phone\" profile cannot be removed.".to_owned());
+            return;
+        }
+        let was_active = self.config.active_profile_id == profile_id;
+        let before = self.config.profiles.len();
+        self.config.profiles.retain(|p| p.id != profile_id);
+        if self.config.profiles.len() == before {
+            return;
+        }
+        if self.editing_profile_id.as_deref() == Some(profile_id) {
+            self.editing_profile_id = None;
+        }
+        if was_active {
+            self.config.active_profile_id = LOCAL_PROFILE_ID.to_owned();
+            self.connect_to_profile(LOCAL_PROFILE_ID);
+        } else {
+            self.persist_config();
+            self.notice = Some("Sandbox profile removed.".to_owned());
+        }
+    }
+
+    fn apply_sandbox_config(&mut self, next: SandboxConfig) {
+        self.player.stop();
+        self.resume_bookmark = None;
+        if self.config.active_profile_id != next.active_profile_id
+            || self.config.endpoint_url != next.endpoint_url
+        {
+            self.pending_open_urls
+                .push_back(notify_clear_profile_action_url(
+                    &self.config.active_profile_id,
+                ));
+        }
         self.generation = self.generation.wrapping_add(1);
         self.config = next.clone();
         self.endpoint_input = TextEdit::new(&next.endpoint_url);
+        self.token_input = TextEdit::new(next.bearer_token.as_deref().unwrap_or(""));
+        self.profile_name_input = TextEdit::new(next.active_profile_name());
         self.connection = ConnectionState::Connecting;
         self.doctor = None;
         self.jobs.clear();
         self.progress.clear();
+        self.notified_job_progress.clear();
+        self.previous_job_states.clear();
+        self.has_reconciled_notifications_for_generation = false;
         self.media.clear();
         self.summaries.clear();
         self.transcript_hits.clear();
-        self.selected_media_id = None;
-        self.highlighted_timestamp_ms = None;
-        self.media_detail = None;
-        self.detail_loading = false;
+        self.detail_chapters_cache.clear();
+        self.leave_library_detail();
         self.grab_busy = false;
         self.submitted_grab_url = None;
         self.doctor_busy = false;
         self.doctor_update_busy = false;
-        self.transcript_busy = false;
-        self.clip_busy = false;
-        self.delete_busy = false;
-        self.export_busy_target = None;
-        self.confirm_delete_media = None;
-        self.confirm_delete_clip = None;
         self.shutdown_busy = false;
+        self.cookies_input = TextEdit::default().secure();
+        self.cookies_status = None;
+        self.cookies_busy = false;
+        self.cookies_error = None;
+        self.cookies_request_seq = self.cookies_request_seq.wrapping_add(1);
         self.probe_seq = self.probe_seq.wrapping_add(1);
         self.probe_state = ProbeState::Idle;
         self.probe_debounce_url = None;
@@ -1230,9 +1965,10 @@ impl AppState {
         self.pending_thumbnails.clear();
         self.clear_failed_thumbnails();
         self.exported_paths.clear();
+        self.exported_path_order.clear();
         self.pending_export_action = None;
         self.error = None;
-        self.notice = Some(format!("Connecting to {}...", next.endpoint_url));
+        self.notice = Some(format!("Connecting to {}...", next.active_profile_name()));
         if let Some(backend) = &self.backend {
             backend.send(BackendCommand::Configure {
                 generation: self.generation,
@@ -1240,6 +1976,54 @@ impl AppState {
                 persist: true,
             });
         }
+    }
+
+    pub(crate) fn refresh_cookies_silent(&mut self) {
+        if let Some(backend) = &self.backend {
+            self.cookies_request_seq = self.cookies_request_seq.wrapping_add(1);
+            backend.send(BackendCommand::FetchCookies {
+                generation: self.generation,
+                request_seq: self.cookies_request_seq,
+            });
+        }
+    }
+
+    pub(crate) fn import_cookies(&mut self) {
+        if self.cookies_input.text.trim().is_empty() {
+            self.cookies_error = Some("Paste Netscape cookies.txt contents first.".to_owned());
+            return;
+        }
+        let Some(backend) = &self.backend else {
+            self.cookies_error = Some("Sandbox connection is not active.".to_owned());
+            return;
+        };
+        let verbatim = self.cookies_input.text.clone();
+        self.cookies_request_seq = self.cookies_request_seq.wrapping_add(1);
+        self.cookies_busy = true;
+        self.cookies_error = None;
+        self.error = None;
+        self.notice = Some("Importing cookies...".to_owned());
+        backend.send(BackendCommand::ImportCookies {
+            generation: self.generation,
+            request_seq: self.cookies_request_seq,
+            cookies_txt: verbatim,
+        });
+    }
+
+    pub(crate) fn clear_cookies(&mut self) {
+        let Some(backend) = &self.backend else {
+            self.cookies_error = Some("Sandbox connection is not active.".to_owned());
+            return;
+        };
+        self.cookies_request_seq = self.cookies_request_seq.wrapping_add(1);
+        self.cookies_busy = true;
+        self.cookies_error = None;
+        self.error = None;
+        self.notice = Some("Clearing cookies...".to_owned());
+        backend.send(BackendCommand::ClearCookies {
+            generation: self.generation,
+            request_seq: self.cookies_request_seq,
+        });
     }
 
     pub(crate) fn check_tools(&mut self) {
@@ -1268,6 +2052,14 @@ impl AppState {
 
     /// Handles Android Back / `Key::Escape` before exiting the activity.
     pub(crate) fn handle_back(&mut self) -> bool {
+        if self.sandbox_switcher_open {
+            self.sandbox_switcher_open = false;
+            return true;
+        }
+        if self.player.fullscreen {
+            self.player.fullscreen = false;
+            return true;
+        }
         if self.force_onboarding {
             self.close_setup_guide();
             return true;
@@ -1292,8 +2084,8 @@ impl AppState {
         false
     }
 
-    /// Drains pending worker events on the Rune UI thread, runs debounced probes, and dispatches
-    /// any pending local file actions (`Share`, `SaveToDevice`, `OpenWith`).
+    /// Drains pending worker events on the Rune UI thread, runs debounced probes, ticks the
+    /// inline player, and dispatches any pending local file or notification actions.
     pub(crate) fn poll_backend(&mut self, now: f64, tx: &mut Tx) -> bool {
         let mut changed = false;
         if let Some(backend) = &self.backend {
@@ -1307,6 +2099,12 @@ impl AppState {
                     self.apply_event(msg.event);
                 }
             }
+        }
+        if self.player.sync_from_native() {
+            changed = true;
+        }
+        if self.player.is_active_ticking() {
+            tx.wake_after(Duration::from_millis(200));
         }
         if self.sync_grab_probe_debounce(now) {
             changed = true;
@@ -1323,6 +2121,10 @@ impl AppState {
         }
         if let Some(pending) = self.pending_export_action.take() {
             self.dispatch_export_action(pending, tx);
+            changed = true;
+        }
+        while let Some(url) = self.pending_open_urls.pop_front() {
+            drop(tx.open_url(&url));
             changed = true;
         }
         changed
@@ -1404,12 +2206,21 @@ impl AppState {
         match event {
             BackendEvent::HealthUpdated(res) => match res {
                 Ok(h) => {
+                    let was_connected =
+                        matches!(self.connection, ConnectionState::Connected { .. });
                     self.connection = ConnectionState::Connected {
                         version: h.version,
                         tools_ready: h.tools_ready,
                         active_jobs: h.active_jobs,
                         media_count: h.media_count,
                     };
+                    if !was_connected
+                        && self.tab == Tab::Sandbox
+                        && self.cookies_status.is_none()
+                        && !self.cookies_busy
+                    {
+                        self.refresh_cookies_silent();
+                    }
                 }
                 Err(msg) => {
                     self.connection = ConnectionState::Offline { message: msg };
@@ -1472,18 +2283,108 @@ impl AppState {
             }
             BackendEvent::QueueUpdated(res) => match res {
                 Ok(queue) => {
-                    let newly_completed = queue.jobs.iter().any(|next| {
-                        next.state == JobState::Completed
-                            && self
-                                .jobs
-                                .iter()
-                                .any(|prev| prev.id == next.id && is_active_job(prev.state))
-                    });
+                    let progress_map: HashMap<JobId, ProgressEvent> =
+                        queue.progress.into_iter().map(|p| (p.job_id, p)).collect();
+                    let profile_id = self.active_profile_id().to_owned();
+                    if !self.has_reconciled_notifications_for_generation {
+                        self.has_reconciled_notifications_for_generation = true;
+                        let active_ids: Vec<String> = queue
+                            .jobs
+                            .iter()
+                            .filter(|j| is_progress_job(j.state))
+                            .map(|j| j.id.to_string())
+                            .collect();
+                        let active_refs: Vec<&str> =
+                            active_ids.iter().map(String::as_str).collect();
+                        self.pending_open_urls
+                            .push_back(notify_reconcile_action_url(&profile_id, &active_refs));
+                    }
+                    let mut newly_completed = false;
+                    let mut current_ids = HashSet::with_capacity(queue.jobs.len());
+                    let mut next_states = HashMap::with_capacity(queue.jobs.len());
+
+                    for job in &queue.jobs {
+                        current_ids.insert(job.id);
+                        next_states.insert(job.id, job.state);
+                        let prev_state =
+                            self.previous_job_states.get(&job.id).copied().or_else(|| {
+                                self.jobs.iter().find(|j| j.id == job.id).map(|j| j.state)
+                            });
+                        let had_progress_notif = self.notified_job_progress.contains_key(&job.id);
+
+                        if is_progress_job(job.state) {
+                            let pct_opt = progress_map.get(&job.id).and_then(|p| p.percent);
+                            let pct = pct_opt.unwrap_or(0);
+                            let stage = job.state.as_str();
+                            let should_notify = match self.notified_job_progress.get(&job.id) {
+                                None => true,
+                                Some((last_pct, last_stage)) => {
+                                    last_stage != stage || pct.abs_diff(*last_pct) >= 5
+                                }
+                            };
+                            if should_notify {
+                                self.pending_open_urls.push_back(notify_progress_action_url(
+                                    &profile_id,
+                                    &job.id.to_string(),
+                                    job_display_title(job),
+                                    pct_opt,
+                                    stage,
+                                ));
+                                self.notified_job_progress
+                                    .insert(job.id, (pct, stage.to_owned()));
+                            }
+                        } else if job.state == JobState::Completed {
+                            if prev_state.is_some_and(is_active_job) {
+                                newly_completed = true;
+                                let media_id_str = job.media_id.map(|id| id.to_string());
+                                self.pending_open_urls.push_back(notify_complete_action_url(
+                                    &profile_id,
+                                    &job.id.to_string(),
+                                    media_id_str.as_deref(),
+                                    job_display_title(job),
+                                ));
+                                self.notified_job_progress.remove(&job.id);
+                            } else if had_progress_notif {
+                                self.pending_open_urls.push_back(notify_clear_action_url(
+                                    &profile_id,
+                                    &job.id.to_string(),
+                                ));
+                                self.notified_job_progress.remove(&job.id);
+                            }
+                        } else if prev_state.is_some_and(is_progress_job)
+                            || had_progress_notif
+                            || (matches!(job.state, JobState::Failed | JobState::Cancelled)
+                                && prev_state.is_some_and(is_active_job))
+                        {
+                            self.pending_open_urls.push_back(notify_clear_action_url(
+                                &profile_id,
+                                &job.id.to_string(),
+                            ));
+                            self.notified_job_progress.remove(&job.id);
+                        }
+                    }
+
+                    let vanished_active: Vec<JobId> = self
+                        .previous_job_states
+                        .iter()
+                        .filter(|(id, state)| {
+                            (is_active_job(**state) || self.notified_job_progress.contains_key(id))
+                                && !current_ids.contains(id)
+                        })
+                        .map(|(id, _)| *id)
+                        .collect();
+                    for id in vanished_active {
+                        self.pending_open_urls
+                            .push_back(notify_clear_action_url(&profile_id, &id.to_string()));
+                        self.notified_job_progress.remove(&id);
+                    }
+
                     if newly_completed {
                         self.queue_haptic(Haptic::Notify(HapticOutcome::Success));
                     }
+                    self.previous_job_states = next_states;
                     self.jobs = queue.jobs;
-                    self.progress = queue.progress.into_iter().map(|p| (p.job_id, p)).collect();
+                    self.progress = progress_map;
                     self.request_queue_thumbnails();
                 }
                 Err(msg) => {
@@ -1505,6 +2406,47 @@ impl AppState {
                     self.error = Some(format!("Library refresh failed: {msg}"));
                 }
             },
+            BackendEvent::DetailChaptersLoaded { media_id, chapters } => {
+                self.store_cached_chapters(media_id, chapters.clone());
+                if self.selected_media_id == Some(media_id) {
+                    self.detail_chapters = chapters;
+                }
+            }
+            BackendEvent::CookiesLoaded {
+                generation,
+                request_seq,
+                op,
+                result,
+            } => {
+                if generation != self.generation || request_seq != self.cookies_request_seq {
+                    return;
+                }
+                let is_mutation = matches!(op, CookieOpKind::Import | CookieOpKind::Clear);
+                self.cookies_busy = false;
+                match result {
+                    Ok(status) => {
+                        self.cookies_status = Some(status);
+                        self.cookies_error = None;
+                        if is_mutation {
+                            // Never retain raw cookie text in memory after successful import/clear.
+                            self.cookies_input = TextEdit::default().secure();
+                            self.error = None;
+                            self.notice = Some(match op {
+                                CookieOpKind::Import => "Browser cookies imported.".to_owned(),
+                                CookieOpKind::Clear => "Browser cookies cleared.".to_owned(),
+                                CookieOpKind::Fetch => String::new(),
+                            });
+                        }
+                    }
+                    Err(msg) => {
+                        if is_mutation {
+                            self.cookies_error = Some(msg.clone());
+                            self.notice = None;
+                            self.error = Some(format!("Cookie update failed: {msg}"));
+                        }
+                    }
+                }
+            }
             BackendEvent::ProbeFinished { seq, url, result } => {
                 let current_trimmed = self.grab_url.text.trim();
                 let matches_current = url == current_trimmed
@@ -1661,9 +2603,38 @@ impl AppState {
                                 ThumbnailSource::Media(detail.media.id),
                             );
                         }
+                        let probe_url = detail.media.url.clone();
+                        let should_probe = self.detail_chapters_probed_for != Some(media_id)
+                            && validate_media_url(probe_url.trim()).is_ok();
+                        if should_probe && let Some(backend) = &self.backend {
+                            self.detail_chapters_probed_for = Some(media_id);
+                            backend.send(BackendCommand::ProbeDetail {
+                                generation: self.generation,
+                                media_id,
+                                url: probe_url,
+                            });
+                        }
+                        let media_clone = detail.media.clone();
                         self.media_detail = Some(detail);
+                        if self.auto_play_detail_media_id == Some(media_id) {
+                            self.auto_play_detail_media_id = None;
+                            if !self.is_in_background() {
+                                self.ensure_playing_media_inline(&media_clone);
+                            }
+                        }
+                        if self.auto_share_detail_media_id == Some(media_id) {
+                            self.auto_share_detail_media_id = None;
+                            self.trigger_media_action(
+                                media_clone.id,
+                                media_clone.title,
+                                media_clone.file_path,
+                                ExportAction::Share,
+                            );
+                        }
                     }
                     Err(msg) => {
+                        self.auto_play_detail_media_id = None;
+                        self.auto_share_detail_media_id = None;
                         self.error = Some(format!("Failed to load details: {msg}"));
                     }
                 }
@@ -1672,10 +2643,13 @@ impl AppState {
                 self.delete_busy = false;
                 match result {
                     Ok(resp) if resp.ok => {
+                        if self.player.is_loaded_for(&media_id.to_string()) {
+                            self.player.stop();
+                        }
                         self.media.retain(|m| m.id != media_id);
                         self.summaries.remove(&media_id);
                         self.transcript_hits.remove(&media_id);
-                        self.exported_paths.remove(&ExportTarget::Media(media_id));
+                        self.remove_exported_path(&ExportTarget::Media(media_id));
                         self.thumbnails.remove(&media_thumb_key(media_id));
                         if self.selected_media_id == Some(media_id) {
                             self.close_media_detail();
@@ -1701,7 +2675,10 @@ impl AppState {
                 self.delete_busy = false;
                 match result {
                     Ok(resp) if resp.ok => {
-                        self.exported_paths.remove(&ExportTarget::Clip(clip_id));
+                        if self.player.is_loaded_for(&format!("clip:{clip_id}")) {
+                            self.player.stop();
+                        }
+                        self.remove_exported_path(&ExportTarget::Clip(clip_id));
                         if self.selected_media_id == Some(media_id)
                             && let Some(detail) = &mut self.media_detail
                         {
@@ -1779,7 +2756,7 @@ impl AppState {
                 }
                 match result {
                     Ok(path) => {
-                        self.exported_paths.insert(target, path.clone());
+                        self.record_exported_path(target, path.clone());
                         self.error = None;
                         self.notice = Some(match action {
                             ExportAction::Share => "Opening share sheet...".to_owned(),
@@ -1816,35 +2793,168 @@ impl AppState {
                 }
             }
             BackendEvent::HostStatusUpdated(status) => {
-                if status.last_media_save.seq > 0
-                    && status.last_media_save.seq != self.last_media_save_seq
-                {
-                    self.last_media_save_seq = status.last_media_save.seq;
-                    if status.last_media_save.ok {
-                        if let Some(name) = status.last_media_save.file_name.as_deref()
-                            && !name.is_empty()
-                        {
-                            self.saved_file_names.insert(name.to_owned());
-                        }
-                        self.error = None;
-                        self.notice =
-                            Some(status.last_media_save.destination.as_deref().map_or_else(
-                                || "Saved to device.".to_owned(),
-                                |dest| format!("Saved to {dest}."),
-                            ));
-                    } else if let Some(err) = status.last_media_save.error.as_deref() {
-                        self.notice = None;
-                        self.error = Some(format!("Save failed: {err}"));
-                    }
-                }
-                if status.clipboard_seq != self.last_clipboard_seq {
-                    self.last_clipboard_seq = status.clipboard_seq;
-                }
-                self.host_status = Some(status);
+                self.apply_host_status(status);
             }
             BackendEvent::ConfigPersistError(msg) => {
                 self.error = Some(format!("Could not save settings: {msg}"));
             }
+        }
+    }
+
+    pub(crate) fn apply_host_status(&mut self, status: HostStatus) {
+        if status.last_media_save.seq > 0 && status.last_media_save.seq != self.last_media_save_seq
+        {
+            self.last_media_save_seq = status.last_media_save.seq;
+            if status.last_media_save.ok {
+                if let Some(name) = status.last_media_save.file_name.as_deref()
+                    && !name.is_empty()
+                {
+                    self.record_saved_file_name(name.to_owned());
+                }
+                self.error = None;
+                self.notice = Some(status.last_media_save.destination.as_deref().map_or_else(
+                    || "Saved to device.".to_owned(),
+                    |dest| format!("Saved to {dest}."),
+                ));
+            } else if let Some(err) = status.last_media_save.error.as_deref() {
+                self.notice = None;
+                self.error = Some(format!("Save failed: {err}"));
+            }
+        }
+        if status.clipboard_seq != self.last_clipboard_seq {
+            self.last_clipboard_seq = status.clipboard_seq;
+        }
+        self.last_app_in_background = status.app_in_background;
+        if status.app_in_background && self.player.is_loaded() {
+            if let Some(target) = self.player.target.clone() {
+                self.resume_bookmark = Some(ResumeBookmark {
+                    target,
+                    position_secs: self.player.position_secs,
+                    rate: self.player.rate,
+                });
+            }
+            self.player.stop();
+        }
+        let mut actions: Vec<PendingNotificationAction> = if !status.pending_actions.is_empty() {
+            status.pending_actions.clone()
+        } else if status.pending_action.seq > 0 {
+            vec![status.pending_action.clone()]
+        } else {
+            Vec::new()
+        };
+        self.host_status = Some(status);
+
+        actions.sort_by_key(|a| a.seq);
+        let initial_seq = self.config.last_handled_action_seq;
+        for action in actions {
+            if action.seq == 0
+                || action.seq <= self.config.last_handled_action_seq
+                || action.kind.trim().is_empty()
+            {
+                continue;
+            }
+            if let Some(pid) = action
+                .profile_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                && pid != self.active_profile_id()
+            {
+                if self.config.profiles.iter().any(|p| p.id == pid) {
+                    self.connect_to_profile(pid);
+                } else {
+                    // Profile was removed; safely discard & acknowledge this action.
+                    self.config.last_handled_action_seq = action.seq;
+                    self.pending_open_urls
+                        .push_back(notify_ack_action_url(action.seq));
+                    continue;
+                }
+            }
+            let dispatched = self.handle_notification_action(&action);
+            if dispatched {
+                self.config.last_handled_action_seq = action.seq;
+                self.pending_open_urls
+                    .push_back(notify_ack_action_url(action.seq));
+            }
+        }
+        if self.config.last_handled_action_seq != initial_seq {
+            self.persist_config();
+        }
+    }
+
+    fn handle_notification_action(&mut self, action: &PendingNotificationAction) -> bool {
+        match action.kind.trim() {
+            "open_queue" => {
+                self.set_tab(Tab::Queue);
+                true
+            }
+            "cancel" => {
+                if let Some(raw) = action.job_id.as_deref()
+                    && let Ok(job_id) = serde_json::from_value::<JobId>(serde_json::Value::String(
+                        raw.trim().to_owned(),
+                    ))
+                {
+                    self.cancel_job(job_id);
+                }
+                true
+            }
+            "play" => {
+                if let Some(raw) = action.media_id.as_deref()
+                    && let Ok(media_id) = serde_json::from_value::<MediaId>(
+                        serde_json::Value::String(raw.trim().to_owned()),
+                    )
+                {
+                    self.tab = Tab::Library;
+                    self.sandbox_switcher_open = false;
+                    self.open_media_detail(media_id);
+                    if !self.is_in_background() {
+                        if let Some(media) = self.media.iter().find(|m| m.id == media_id).cloned() {
+                            self.auto_play_detail_media_id = None;
+                            self.ensure_playing_media_inline(&media);
+                        } else {
+                            self.auto_play_detail_media_id = Some(media_id);
+                        }
+                    }
+                }
+                true
+            }
+            "clip" => {
+                if let Some(raw) = action.media_id.as_deref()
+                    && let Ok(media_id) = serde_json::from_value::<MediaId>(
+                        serde_json::Value::String(raw.trim().to_owned()),
+                    )
+                {
+                    self.tab = Tab::Library;
+                    self.sandbox_switcher_open = false;
+                    self.open_media_detail(media_id);
+                    self.focus_clip_studio = true;
+                    self.transcript_collapsed = true;
+                }
+                true
+            }
+            "share" => {
+                if let Some(raw) = action.media_id.as_deref()
+                    && let Ok(media_id) = serde_json::from_value::<MediaId>(
+                        serde_json::Value::String(raw.trim().to_owned()),
+                    )
+                {
+                    self.tab = Tab::Library;
+                    self.sandbox_switcher_open = false;
+                    self.open_media_detail(media_id);
+                    if let Some(media) = self.media.iter().find(|m| m.id == media_id).cloned() {
+                        self.trigger_media_action(
+                            media.id,
+                            media.title,
+                            media.file_path,
+                            ExportAction::Share,
+                        );
+                    } else {
+                        self.auto_share_detail_media_id = Some(media_id);
+                    }
+                }
+                true
+            }
+            _ => true,
         }
     }
 }
@@ -1867,6 +2977,13 @@ pub(crate) fn job_count_label(count: usize) -> String {
 
 pub(crate) const fn is_retryable_job(state: JobState) -> bool {
     matches!(state, JobState::Failed | JobState::Cancelled)
+}
+
+pub(crate) const fn is_progress_job(state: JobState) -> bool {
+    matches!(
+        state,
+        JobState::Probing | JobState::Downloading | JobState::PostProcessing
+    )
 }
 
 pub(crate) const fn is_active_job(state: JobState) -> bool {

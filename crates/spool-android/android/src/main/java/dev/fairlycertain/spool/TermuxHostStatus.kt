@@ -12,6 +12,9 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 internal enum class ExternalAppsStatus(val wire: String) {
     UNKNOWN("unknown"),
@@ -149,6 +152,23 @@ internal data class LastMediaSaveSnapshot(
     }
 }
 
+internal data class PendingNotificationAction(
+    val seq: Long = 0L,
+    val kind: String = "",
+    val profileId: String? = null,
+    val jobId: String? = null,
+    val mediaId: String? = null,
+) {
+    fun toJson(): JSONObject {
+        return JSONObject()
+            .put("seq", seq)
+            .put("kind", kind)
+            .put("profile_id", profileId ?: JSONObject.NULL)
+            .put("job_id", jobId ?: JSONObject.NULL)
+            .put("media_id", mediaId ?: JSONObject.NULL)
+    }
+}
+
 internal data class TermuxHostStatus(
     val updatedAtMs: Long = 0L,
     val termuxInstalled: Boolean = false,
@@ -166,8 +186,16 @@ internal data class TermuxHostStatus(
     val clipboardUrl: String? = null,
     val clipboardSeq: Long = 0L,
     val lastMediaSave: LastMediaSaveSnapshot = LastMediaSaveSnapshot(),
+    val notificationsGranted: Boolean = false,
+    val appInBackground: Boolean = false,
+    val lastActionSeq: Long = 0L,
+    val pendingActions: List<PendingNotificationAction> = emptyList(),
 ) {
     fun toJson(): JSONObject {
+        val actions = JSONArray()
+        for (action in pendingActions) {
+            actions.put(action.toJson())
+        }
         return JSONObject()
             .put("updated_at_ms", updatedAtMs)
             .put("termux_installed", termuxInstalled)
@@ -185,6 +213,10 @@ internal data class TermuxHostStatus(
             .put("clipboard_url", clipboardUrl ?: JSONObject.NULL)
             .put("clipboard_seq", clipboardSeq)
             .put("last_media_save", lastMediaSave.toJson())
+            .put("notifications_granted", notificationsGranted)
+            .put("app_in_background", appInBackground)
+            .put("last_action_seq", lastActionSeq)
+            .put("pending_actions", actions)
     }
 }
 
@@ -197,6 +229,7 @@ internal object TermuxHostStatusStore {
     private const val STATUS_FILE_NAME = "host_status.json"
     private const val STATUS_TMP_FILE_NAME = "host_status.json.tmp"
     private const val MAX_STATUS_FILE_BYTES = 64L * 1024L
+    private const val MAX_PENDING_ACTIONS = 16
     private const val INTERRUPTED_BOOTSTRAP_ERROR = "Setup was interrupted; tap Retry to resume."
 
     const val ASSET_SPOOL_BIN = "spool-cli/spool"
@@ -211,7 +244,11 @@ internal object TermuxHostStatusStore {
     private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
 
     private val stateLock = Any()
-    private val writeLock = Any()
+    private val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "spool-host-status-io").apply { isDaemon = true }
+    }
+    private val pendingSnapshot = AtomicReference<TermuxHostStatus?>(null)
+    private val writeScheduled = AtomicBoolean(false)
     private var initializedFromDisk = false
     private var current = TermuxHostStatus()
 
@@ -223,12 +260,14 @@ internal object TermuxHostStatusStore {
 
     fun update(context: Context, transform: (TermuxHostStatus) -> TermuxHostStatus): TermuxHostStatus {
         val appContext = context.applicationContext
-        synchronized(stateLock) {
+        val updated = synchronized(stateLock) {
             ensureLoadedLocked(appContext)
-            current = transform(current).copy(updatedAtMs = System.currentTimeMillis())
+            val next = transform(current).copy(updatedAtMs = System.currentTimeMillis())
+            current = next
+            next
         }
-        writeLatestAtomic(appContext)
-        return snapshot()
+        scheduleWrite(appContext, updated)
+        return updated
     }
 
     /**
@@ -264,12 +303,19 @@ internal object TermuxHostStatusStore {
             val restoredBootstrap = parseBootstrap(root.optJSONObject("bootstrap"))
             val restoredClipboardSeq = root.optLong("clipboard_seq", 0L).coerceAtLeast(0L)
             val restoredLastMediaSave = parseLastMediaSave(root.optJSONObject("last_media_save"))
+            val restoredPendingActions = parsePendingActions(root.optJSONArray("pending_actions"))
+            val restoredLastActionSeq = maxOf(
+                root.optLong("last_action_seq", 0L).coerceAtLeast(0L),
+                restoredPendingActions.maxOfOrNull { it.seq } ?: 0L,
+            )
             current = current.copy(
                 externalAppsStatus = restoredExternal,
                 probeTools = restoredTools,
                 bootstrap = restoredBootstrap,
                 clipboardSeq = restoredClipboardSeq,
                 lastMediaSave = restoredLastMediaSave,
+                lastActionSeq = restoredLastActionSeq,
+                pendingActions = restoredPendingActions,
             )
         } catch (err: Exception) {
             Log.w(TAG, "Failed to restore host_status.json: ${err.message}")
@@ -344,6 +390,35 @@ internal object TermuxHostStatusStore {
         )
     }
 
+    private fun parsePendingActions(array: JSONArray?): List<PendingNotificationAction> {
+        if (array == null) {
+            return emptyList()
+        }
+        val parsed = ArrayList<PendingNotificationAction>()
+        for (i in 0 until array.length()) {
+            val obj = array.optJSONObject(i) ?: continue
+            val seq = obj.optLong("seq", 0L)
+            val kind = optNullableString(obj, "kind")?.trim()?.lowercase(Locale.ROOT)
+            if (seq <= 0L || kind.isNullOrEmpty()) {
+                continue
+            }
+            parsed.add(
+                PendingNotificationAction(
+                    seq = seq,
+                    kind = kind,
+                    profileId = optNullableString(obj, "profile_id")?.trim()?.takeIf { it.isNotEmpty() },
+                    jobId = optNullableString(obj, "job_id")?.trim()?.takeIf { it.isNotEmpty() },
+                    mediaId = optNullableString(obj, "media_id")?.trim()?.takeIf { it.isNotEmpty() },
+                ),
+            )
+        }
+        return if (parsed.size > MAX_PENDING_ACTIONS) {
+            parsed.subList(parsed.size - MAX_PENDING_ACTIONS, parsed.size).toList()
+        } else {
+            parsed
+        }
+    }
+
     private fun optNullableString(obj: JSONObject, key: String): String? {
         if (!obj.has(key) || obj.isNull(key)) {
             return null
@@ -368,6 +443,7 @@ internal object TermuxHostStatusStore {
         val permissionGranted =
             appContext.checkSelfPermission(TERMUX_RUN_PERMISSION) == PackageManager.PERMISSION_GRANTED
         val batteryUnrestricted = isTermuxBatteryUnrestricted(appContext)
+        val notificationsGranted = SpoolNotificationManager.areNotificationsPermitted(appContext)
         val bundled = readBundledSpoolCliInfo(appContext)
 
         return update(appContext) { prev ->
@@ -385,8 +461,97 @@ internal object TermuxHostStatusStore {
                 termuxBatteryUnrestricted = batteryUnrestricted,
                 bundledSpoolCliAvailable = bundled.available,
                 bundledSpoolCliSha256 = bundled.sha256,
+                notificationsGranted = notificationsGranted,
             )
         }
+    }
+
+    fun setAppInBackground(context: Context, inBackground: Boolean): TermuxHostStatus {
+        val appContext = context.applicationContext
+        var changed: TermuxHostStatus? = null
+        val result = synchronized(stateLock) {
+            ensureLoadedLocked(appContext)
+            if (current.appInBackground != inBackground) {
+                val next = current.copy(
+                    appInBackground = inBackground,
+                    updatedAtMs = System.currentTimeMillis(),
+                )
+                current = next
+                changed = next
+                next
+            } else {
+                current
+            }
+        }
+        val toWrite = changed
+        if (toWrite != null) {
+            scheduleWrite(appContext, toWrite)
+        }
+        return result
+    }
+
+    fun recordPendingAction(
+        context: Context,
+        kind: String,
+        profileId: String?,
+        jobId: String?,
+        mediaId: String?,
+    ): TermuxHostStatus {
+        val cleanKind = kind.trim().lowercase(Locale.ROOT)
+        val cleanProfileId = profileId?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanJobId = jobId?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanMediaId = mediaId?.trim()?.takeIf { it.isNotEmpty() }
+        return update(context) { prev ->
+            val nextSeq = prev.lastActionSeq + 1L
+            val nextActions = ArrayList<PendingNotificationAction>(prev.pendingActions.size + 1)
+            nextActions.addAll(prev.pendingActions)
+            nextActions.add(
+                PendingNotificationAction(
+                    seq = nextSeq,
+                    kind = cleanKind,
+                    profileId = cleanProfileId,
+                    jobId = cleanJobId,
+                    mediaId = cleanMediaId,
+                ),
+            )
+            val trimmed = if (nextActions.size > MAX_PENDING_ACTIONS) {
+                nextActions.subList(nextActions.size - MAX_PENDING_ACTIONS, nextActions.size).toList()
+            } else {
+                nextActions
+            }
+            prev.copy(
+                lastActionSeq = nextSeq,
+                pendingActions = trimmed,
+            )
+        }
+    }
+
+    fun ackPendingActions(context: Context, upToSeq: Long): TermuxHostStatus {
+        if (upToSeq <= 0L) {
+            return snapshot()
+        }
+        val appContext = context.applicationContext
+        var changed: TermuxHostStatus? = null
+        val result = synchronized(stateLock) {
+            ensureLoadedLocked(appContext)
+            val remaining = current.pendingActions.filter { it.seq > upToSeq }
+            if (remaining.size != current.pendingActions.size) {
+                val next = current.copy(
+                    pendingActions = remaining,
+                    updatedAtMs = System.currentTimeMillis(),
+                )
+                current = next
+                changed = next
+                next
+            } else {
+                current
+            }
+        }
+        val toWrite = changed
+        if (toWrite != null) {
+            scheduleWrite(appContext, toWrite)
+        }
+        return result
     }
 
     fun isPackageInstalled(context: Context, packageName: String): Boolean {
@@ -450,39 +615,57 @@ internal object TermuxHostStatusStore {
         }
     }
 
-    private fun writeLatestAtomic(context: Context) {
-        synchronized(writeLock) {
-            val status = synchronized(stateLock) { current }
-            try {
-                val dir = context.filesDir
-                if (!dir.exists() && !dir.mkdirs()) {
-                    Log.w(TAG, "Could not create filesDir for host_status.json")
-                    return
+    private fun scheduleWrite(appContext: Context, status: TermuxHostStatus) {
+        pendingSnapshot.set(status)
+        if (writeScheduled.compareAndSet(false, true)) {
+            ioExecutor.execute { drainWrites(appContext) }
+        }
+    }
+
+    private fun drainWrites(appContext: Context) {
+        try {
+            while (true) {
+                val next = pendingSnapshot.getAndSet(null) ?: break
+                writeSnapshotAtomic(appContext, next)
+            }
+        } finally {
+            writeScheduled.set(false)
+            if (pendingSnapshot.get() != null && writeScheduled.compareAndSet(false, true)) {
+                ioExecutor.execute { drainWrites(appContext) }
+            }
+        }
+    }
+
+    private fun writeSnapshotAtomic(context: Context, status: TermuxHostStatus) {
+        try {
+            val dir = context.filesDir
+            if (!dir.exists() && !dir.mkdirs()) {
+                Log.w(TAG, "Could not create filesDir for host_status.json")
+                return
+            }
+            val tmp = File(dir, STATUS_TMP_FILE_NAME)
+            val target = File(dir, STATUS_FILE_NAME)
+            val bytes = status.toJson().toString().toByteArray(Charsets.UTF_8)
+            FileOutputStream(tmp).use { out ->
+                out.write(bytes)
+                out.flush()
+                try {
+                    out.fd.sync()
+                } catch (_: Exception) {
+                    // Ignore filesystems that reject fsync on app files.
                 }
-                val tmp = File(dir, STATUS_TMP_FILE_NAME)
-                val target = File(dir, STATUS_FILE_NAME)
-                val bytes = status.toJson().toString().toByteArray(Charsets.UTF_8)
-                FileOutputStream(tmp).use { out ->
-                    out.write(bytes)
-                    out.flush()
-                    try {
-                        out.fd.sync()
-                    } catch (_: Exception) {
-                        // Ignore filesystems that reject fsync on app files.
-                    }
+            }
+            if (!tmp.renameTo(target)) {
+                if (target.exists() && !target.delete()) {
+                    Log.w(TAG, "Failed to replace existing host_status.json")
                 }
                 if (!tmp.renameTo(target)) {
-                    if (target.exists() && !target.delete()) {
-                        Log.w(TAG, "Failed to replace existing host_status.json")
-                    }
-                    if (!tmp.renameTo(target)) {
-                        Log.w(TAG, "Failed to rename host_status.json.tmp -> host_status.json")
-                        tmp.delete()
-                    }
+                    Log.w(TAG, "Failed to rename host_status.json.tmp -> host_status.json")
+                    tmp.delete()
                 }
-            } catch (err: Exception) {
-                Log.w(TAG, "Failed to write host_status.json: ${err.message}")
             }
+        } catch (err: Exception) {
+            Log.w(TAG, "Failed to write host_status.json: ${err.message}")
         }
     }
 }

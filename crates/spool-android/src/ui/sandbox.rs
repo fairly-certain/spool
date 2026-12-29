@@ -1,12 +1,12 @@
 //! Sandbox tab: endpoint URL, presets, bearer token, connection status, and tool health.
 
-use rune::{El, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, Divider, Switch, TextInput};
+use rune::{El, Tx, col, el, icon, row, text};
+use rune_kit::{Button, ButtonVariant, Divider, Switch, TextArea, TextInput};
 use spool_protocol::ToolStatus;
 
 use crate::config::{
-    AppearanceMode, TERMUX_BATTERY_ACTION_URL, TERMUX_OPEN_ACTION_URL, TERMUX_SETUP_COMMAND,
-    TERMUX_START_ACTION_URL,
+    AppearanceMode, LOCAL_PROFILE_ID, TERMUX_BATTERY_ACTION_URL, TERMUX_OPEN_ACTION_URL,
+    TERMUX_SETUP_COMMAND, TERMUX_START_ACTION_URL,
 };
 use crate::host::HostStatus;
 use crate::state::{AppState, ConnectionState};
@@ -38,7 +38,9 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .px(METRICS.pad_outer)
         .gap(METRICS.gap_md)
         .child(status_banner(&state.connection, p))
+        .child(profiles_card(state, p))
         .child(connection_form(state, p))
+        .child(cookies_card(state, p))
         .child(appearance_card(state.config.appearance, p))
         .child(capture_prefs_card(state, p))
         .child(Divider::horizontal().build(p.k))
@@ -124,6 +126,206 @@ fn status_banner(conn: &ConnectionState, p: Paint) -> El {
         .child(text(detail).font(p.caption()).color(colors.fg).wrap())
 }
 
+fn profiles_card(state: &AppState, p: Paint) -> El {
+    let mut card = col()
+        .key("sandbox-profiles-card")
+        .w_full()
+        .padding(METRICS.pad_card)
+        .gap(METRICS.gap_sm)
+        .radius(METRICS.radius_md)
+        .fill(p.bg_card())
+        .border(METRICS.border_w, p.border())
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(METRICS.gap_sm)
+                .child(
+                    text("Saved Sandboxes")
+                        .font(p.card_title())
+                        .color(p.text())
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new("New")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(AppState::new_profile_form)
+                        .build(p.k)
+                        .key("sandbox-new-profile"),
+                ),
+        );
+
+    for profile in &state.config.profiles {
+        let active = profile.id == state.config.active_profile_id;
+        let is_local = profile.id == LOCAL_PROFILE_ID;
+        let switch_id = profile.id.clone();
+        let edit_id = profile.id.clone();
+        let del_id = profile.id.clone();
+
+        let mut actions = row().w_full().flex_wrap().gap(METRICS.gap_xs);
+        if !active {
+            actions = actions.child(
+                Button::new("Switch")
+                    .variant(ButtonVariant::Contrast)
+                    .on_press(move |s: &mut AppState| s.connect_to_profile(&switch_id))
+                    .build(p.k)
+                    .key(format!("profile-switch-{}", profile.id)),
+            );
+        }
+        if !is_local {
+            actions = actions
+                .child(
+                    Button::new("Edit")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(move |s: &mut AppState| s.edit_profile(&edit_id))
+                        .build(p.k)
+                        .key(format!("profile-edit-{}", profile.id)),
+                )
+                .child(
+                    Button::new("Delete")
+                        .variant(ButtonVariant::Neutral)
+                        .icon(&icons::TRASH)
+                        .on_press(move |s: &mut AppState| s.delete_profile(&del_id))
+                        .build(p.k)
+                        .key(format!("profile-delete-{}", profile.id)),
+                );
+        }
+
+        card = card.child(
+            col()
+                .key(format!("sandbox-profile-{}", profile.id))
+                .w_full()
+                .padding(METRICS.pad_sm)
+                .gap(METRICS.gap_xs)
+                .radius(METRICS.radius_sm)
+                .fill(if active {
+                    p.highlight_row_bg()
+                } else {
+                    p.bg_elevated()
+                })
+                .border(
+                    METRICS.border_w,
+                    if active { p.accent() } else { p.border() },
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(METRICS.gap_sm)
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .child(text(&profile.name).font(p.card_title()).color(p.text()))
+                                .child(
+                                    text(&profile.endpoint_url)
+                                        .font(p.k.ty.mono)
+                                        .color(p.muted())
+                                        .max_lines(1),
+                                ),
+                        )
+                        .child(if active {
+                            icon(&icons::CHECK, METRICS.icon_sm).color(p.accent_text())
+                        } else {
+                            el()
+                        }),
+                )
+                .child(actions),
+        );
+    }
+
+    card
+}
+
+fn cookies_card(state: &AppState, p: Paint) -> El {
+    let (status_label, status_colors, summary_text, configured) = match &state.cookies_status {
+        Some(st) if st.configured && st.valid => (
+            "Configured & valid",
+            p.success_colors(),
+            st.summary.clone(),
+            true,
+        ),
+        Some(st) if st.configured => ("Invalid", p.warning_colors(), st.summary.clone(), true),
+        Some(st) => ("Not configured", p.info_colors(), st.summary.clone(), false),
+        None => (
+            "Unknown",
+            p.info_colors(),
+            "Connect to check sandbox cookies.".to_owned(),
+            false,
+        ),
+    };
+
+    let mut card = col()
+        .key("sandbox-cookies-card")
+        .w_full()
+        .padding(METRICS.pad_card)
+        .gap(METRICS.gap_sm)
+        .radius(METRICS.radius_md)
+        .fill(p.bg_card())
+        .border(METRICS.border_w, p.border())
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(METRICS.gap_sm)
+                .child(icon(&icons::KEY, METRICS.icon_sm).color(p.accent_text()))
+                .child(
+                    text("Browser Cookies")
+                        .font(p.card_title())
+                        .color(p.text())
+                        .grow(1.0),
+                )
+                .child(status_pill(status_label, status_colors, p)),
+        )
+        .child(text(summary_text).font(p.caption()).color(p.muted()).wrap())
+        .child(
+            TextArea::new(&state.cookies_input)
+                .label("Netscape cookies.txt")
+                .placeholder("Paste Netscape cookies.txt contents...")
+                .rows(4)
+                .return_inserts_newline(true)
+                .secure()
+                .width(None)
+                .on_edit(|s: &mut AppState| &mut s.cookies_input)
+                .build(p.k)
+                .key("sandbox-cookies-input"),
+        );
+
+    if let Some(err) = &state.cookies_error {
+        let danger = p.danger_colors();
+        card = card.child(text(err).font(p.caption()).color(danger.fg).wrap());
+    }
+
+    let mut actions = row().w_full().gap(METRICS.gap_sm).child(
+        Button::new(if state.cookies_busy {
+            "Importing..."
+        } else {
+            "Import Cookies"
+        })
+        .variant(ButtonVariant::Contrast)
+        .disabled(state.cookies_busy)
+        .on_press(AppState::import_cookies)
+        .build(p.k)
+        .key("sandbox-cookies-import")
+        .grow(1.0)
+        .h(METRICS.touch_h),
+    );
+    if configured {
+        actions = actions.child(
+            Button::new("Clear")
+                .variant(ButtonVariant::Neutral)
+                .disabled(state.cookies_busy)
+                .on_press(AppState::clear_cookies)
+                .build(p.k)
+                .key("sandbox-cookies-clear")
+                .h(METRICS.touch_h),
+        );
+    }
+
+    card.child(actions)
+}
+
 fn connection_form(state: &AppState, p: Paint) -> El {
     let card = col()
         .w_full()
@@ -132,6 +334,22 @@ fn connection_form(state: &AppState, p: Paint) -> El {
         .radius(METRICS.radius_md)
         .fill(p.bg_card())
         .border(METRICS.border_w, p.border())
+        .child(
+            col()
+                .w_full()
+                .gap(METRICS.gap_xs)
+                .child(text("Profile Name").font(p.card_title()).color(p.text()))
+                .child(
+                    TextInput::new(&state.profile_name_input)
+                        .label("Sandbox profile name")
+                        .placeholder("MacBook, Home Server...")
+                        .width(None)
+                        .height(METRICS.touch_h)
+                        .on_edit(|s: &mut AppState| &mut s.profile_name_input)
+                        .build(p.k)
+                        .key("sandbox-profile-name-input"),
+                ),
+        )
         .child(
             col()
                 .w_full()

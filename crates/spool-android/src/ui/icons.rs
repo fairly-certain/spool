@@ -109,3 +109,33 @@ pub(crate) static LIST: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M2.5 4H13.5M2.5 8H10.5M2.5 12H8M11 10.5L13.5 12L11 13.5V10.5Z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
+
+pub(crate) static PAUSE: Icon = Icon {
+    name: "spa-pause",
+    view: 16.0,
+    body: r#"<rect x="4" y="3" width="2.8" height="10" rx="0.8" fill="currentColor"/><rect x="9.2" y="3" width="2.8" height="10" rx="0.8" fill="currentColor"/>"#,
+};
+
+pub(crate) static CHEVRON_DOWN: Icon = Icon {
+    name: "spa-chevron-down",
+    view: 16.0,
+    body: r#"<path d="M4.25 6.25L8 10L11.75 6.25" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub(crate) static EXPAND: Icon = Icon {
+    name: "spa-expand",
+    view: 16.0,
+    body: r#"<path d="M2.75 6V2.75H6M10 2.75H13.25V6M13.25 10V13.25H10M6 13.25H2.75V10" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub(crate) static COMPRESS: Icon = Icon {
+    name: "spa-compress",
+    view: 16.0,
+    body: r#"<path d="M6 2.75V6H2.75M13.25 6H10V2.75M10 13.25V10H13.25M2.75 10H6V13.25" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub(crate) static KEY: Icon = Icon {
+    name: "spa-key",
+    view: 16.0,
+    body: r#"<circle cx="5.75" cy="8" r="3" stroke="currentColor" stroke-width="1.35" fill="none"/><path d="M8.75 8H13.5M11.75 8V10.5M13.25 8V9.75" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};

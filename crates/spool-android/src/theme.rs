@@ -56,6 +56,7 @@ pub(crate) struct Metrics {
     pub(crate) thumb_decode_scale: f32,
     pub(crate) snippet_accent_w: f32,
     pub(crate) detail_btn_h: f32,
+    pub(crate) switcher_max_h: f32,
 }
 
 pub(crate) const METRICS: Metrics = Metrics {
@@ -103,6 +104,7 @@ pub(crate) const METRICS: Metrics = Metrics {
     thumb_decode_scale: 2.0,
     snippet_accent_w: 3.0,
     detail_btn_h: 40.0,
+    switcher_max_h: 240.0,
 };
 
 /// Resolved theme tokens for a single rendered frame.
@@ -111,6 +113,7 @@ pub(crate) struct Paint {
     pub(crate) k: &'static Kit,
     pub(crate) dark: bool,
     accent_fg: Color,
+    accent_text: Color,
     success: StateColors,
     warning: StateColors,
     danger: StateColors,
@@ -125,6 +128,7 @@ impl Paint {
             k: &palette.kit,
             dark,
             accent_fg: palette.accent_fg,
+            accent_text: palette.accent_text,
             success: palette.success,
             warning: palette.warning,
             danger: palette.danger,
@@ -175,6 +179,11 @@ impl Paint {
     #[must_use]
     pub(crate) const fn accent_fg(self) -> Color {
         self.accent_fg
+    }
+
+    #[must_use]
+    pub(crate) const fn accent_text(self) -> Color {
+        self.accent_text
     }
 
     #[must_use]
@@ -262,6 +271,7 @@ impl Paint {
 struct ResolvedPalette {
     kit: Kit,
     accent_fg: Color,
+    accent_text: Color,
     success: StateColors,
     warning: StateColors,
     danger: StateColors,
@@ -295,6 +305,11 @@ fn build_palette(dark: bool) -> ResolvedPalette {
         k.c.danger.fg = hex("#ff8a86").unwrap_or(k.c.danger.fg);
     }
     let accent_fg = hex("#141416").unwrap_or(Color::BLACK);
+    let accent_text = if dark {
+        rune_theme_opencode::scale("amber", true, 9)
+    } else {
+        hex("#92400e").unwrap_or(Color::BLACK)
+    };
     let success = normalize_status(dark, k.c.success);
     let warning = normalize_status(dark, k.c.warning);
     let danger = normalize_status(dark, k.c.danger);
@@ -302,6 +317,7 @@ fn build_palette(dark: bool) -> ResolvedPalette {
     ResolvedPalette {
         kit: k,
         accent_fg,
+        accent_text,
         success,
         warning,
         danger,

@@ -7,18 +7,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::backend::{BackendEvent, ExportAction};
+use crate::backend::{BackendCommand, BackendEvent, CookieOpKind, ExportAction};
 use crate::client::{ClientError, SpoolClient, percent_encode_query_value};
 use crate::config::{
-    AppearanceMode, DEFAULT_ENDPOINT, EMULATOR_ENDPOINT, SandboxConfig, build_export_path,
+    AppearanceMode, DEFAULT_ENDPOINT, EMULATOR_ENDPOINT, LOCAL_PROFILE_ID,
+    NOTIFY_REQUEST_ACTION_URL, SandboxConfig, SandboxProfile, build_export_path,
     cleanup_stale_export_temps, extract_shared_url, is_playlist_url, load_config,
-    media_open_action_url, media_save_action_url, normalize_endpoint, prune_export_dir,
-    sanitize_filename, save_config,
+    media_open_action_url, media_save_action_url, normalize_endpoint, notify_ack_action_url,
+    notify_clear_action_url, notify_clear_profile_action_url, notify_complete_action_url,
+    notify_progress_action_url, notify_reconcile_action_url, prune_export_dir, sanitize_filename,
+    save_config,
 };
 use crate::host::{
     BOOTSTRAP_STEPS, BootstrapStatus, BootstrapStepState, ExternalAppsStatus, HostStatus,
-    MediaSaveStatus, OnboardingStage, ToolProbeState, ToolProbeSummary, derive_onboarding_stage,
-    load_host_status,
+    MediaSaveStatus, OnboardingStage, PendingNotificationAction, ToolProbeState, ToolProbeSummary,
+    derive_onboarding_stage, load_host_status,
+};
+use crate::player::{
+    InlinePlayer, InlinePlayerTarget, OpenMediaArgs, format_clip_timestamp, format_player_time,
 };
 use crate::state::{
     AppState, ConnectionState, LibraryFilter, LibrarySort, PlaylistGrabChoice, Tab, job_count_label,
@@ -31,13 +37,13 @@ use rune::{
     SharedContent,
 };
 use spool_protocol::{
-    ApiClearQueueResponse, ApiClipResponse, ApiDeleteResponse, ApiDoctorResponse,
-    ApiDoctorUpdateResponse, ApiErrorBody, ApiGrabRequest, ApiHealthResponse, ApiJobResponse,
-    ApiLibraryResponse, ApiMediaDetailResponse, ApiPlaylistGrabRequest, ApiPlaylistGrabResponse,
-    ApiQueueResponse, ApiShutdownResponse, ApiTranscriptHit, BrowserCookies, ClipId, ClipRecord,
-    FormatDescriptor, JobId, JobRecord, JobState, MediaId, MediaProbe, MediaRecord,
-    MediaSummaryMeta, OutputFormat, Preset, ProgressEvent, ToolKind, ToolStatus, TranscriptRecord,
-    TranscriptSegment, VideoQuality,
+    ApiClearQueueResponse, ApiClipResponse, ApiCookieStatusResponse, ApiDeleteResponse,
+    ApiDoctorResponse, ApiDoctorUpdateResponse, ApiErrorBody, ApiGrabRequest, ApiHealthResponse,
+    ApiJobResponse, ApiLibraryResponse, ApiMediaDetailResponse, ApiPlaylistGrabRequest,
+    ApiPlaylistGrabResponse, ApiQueueResponse, ApiShutdownResponse, ApiTranscriptHit,
+    BrowserCookies, Chapter, ClipId, ClipRecord, FormatDescriptor, JobId, JobRecord, JobState,
+    MediaId, MediaProbe, MediaRecord, MediaSummaryMeta, OutputFormat, Preset, ProgressEvent,
+    ToolKind, ToolStatus, TranscriptRecord, TranscriptSegment, VideoQuality,
 };
 
 struct TempTestDir(PathBuf);
@@ -346,7 +352,7 @@ fn endpoint_validation_and_config_atomic_round_trip() {
 
     let dir = TempTestDir::new("config");
     let path = dir.path().join("spool_android_config.json");
-    let saved = SandboxConfig {
+    let mut saved = SandboxConfig {
         endpoint_url: "http://10.0.2.2:7780".to_owned(),
         bearer_token: Some("secret-token".to_owned()),
         appearance: AppearanceMode::Dark,
@@ -354,9 +360,14 @@ fn endpoint_validation_and_config_atomic_round_trip() {
         manual_termux_mode: true,
         auto_grab_on_share: true,
         auto_transcribe_on_grab: true,
+        ..SandboxConfig::default()
     };
+    saved.profiles.clear();
+    saved.active_profile_id.clear();
     save_config(&path, &saved).expect("save config");
-    assert_eq!(load_config(&path), saved);
+    let mut expected = saved;
+    expected.ensure_profiles();
+    assert_eq!(load_config(&path), expected);
 }
 
 #[test]
@@ -520,18 +531,28 @@ fn ui_tabs_safe_area_keyboard_inset_and_sandbox_presets() {
     rt.set_keyboard_inset(280.0);
     rt.frame(0.0);
 
-    // Header connection pill jumps to Sandbox tab.
+    // Header connection pill opens inline sandbox switcher; "Manage sandboxes..." jumps to Sandbox.
     let (cx, cy) = rt.find("header-connection-pill").expect("connection pill");
     rt.pointer_down(cx, cy);
     rt.pointer_up(cx, cy);
     rt.frame(1.0 / 60.0);
+    assert!(rt.state.sandbox_switcher_open);
+    rt.click("switcher-manage-sandboxes");
     assert_eq!(rt.state.tab, Tab::Sandbox);
+    assert!(!rt.state.sandbox_switcher_open);
 
-    // Preset button fills emulator host URL.
-    let (px, py) = rt.find("preset-emulator-host").expect("emulator preset");
-    rt.pointer_down(px, py);
-    rt.pointer_up(px, py);
-    rt.frame(1.0 / 60.0);
+    // Preset button fills emulator host URL (scroll down inside keyboard-shrunk viewport).
+    rt.set_wheel_glide(false);
+    for _ in 0..12 {
+        if let Some((_, py)) = rt.find("preset-emulator-host")
+            && py < METRICS.phone_h - 280.0 - METRICS.nav_h - METRICS.touch_h
+        {
+            break;
+        }
+        rt.wheel(METRICS.phone_w / 2.0, 260.0, -120.0);
+        rt.frame(1.0 / 60.0);
+    }
+    rt.click("preset-emulator-host");
     assert_eq!(rt.state.endpoint_input.text, EMULATOR_ENDPOINT);
 
     // Switch back to Queue tab.
@@ -599,6 +620,16 @@ fn ui_grab_submission_and_share_prefill() {
         MockReply::json(
             200,
             "OK",
+            serde_json::to_string(&ApiCookieStatusResponse {
+                configured: false,
+                valid: false,
+                summary: "No cookies configured.".to_owned(),
+            })
+            .expect("cookies"),
+        ),
+        MockReply::json(
+            200,
+            "OK",
             serde_json::to_string(&MediaProbe {
                 url: "https://youtu.be/test123".to_owned(),
                 id: Some("test123".to_owned()),
@@ -642,7 +673,7 @@ fn ui_grab_submission_and_share_prefill() {
     .expect("save config");
 
     let (wake_tx, wake_rx) = std::sync::mpsc::channel();
-    let state = AppState::new_with_config_path(Some(cfg_path));
+    let mut state = AppState::new_with_config_path(Some(cfg_path));
     state.set_waker(Arc::new(move || {
         wake_tx.send(()).ok();
     }));
@@ -805,6 +836,7 @@ fn appearance_mode_config_round_trip_and_backwards_compat() {
         manual_termux_mode: false,
         auto_grab_on_share: false,
         auto_transcribe_on_grab: false,
+        ..SandboxConfig::default()
     };
     save_config(&cfg_path, &light).expect("save light config");
     let raw = std::fs::read_to_string(&cfg_path).expect("read config json");
@@ -1075,10 +1107,18 @@ fn ui_sandbox_appearance_chips_and_update_button() {
     rt.frame(0.0);
 
     assert!(rt.find("sandbox-update-ytdlp").is_some());
-    let (lx, ly) = rt.find("appearance-light").expect("light chip");
-    rt.pointer_down(lx, ly);
-    rt.pointer_up(lx, ly);
-    rt.frame(1.0 / 60.0);
+    // Scroll down so Appearance chips sit inside the phone viewport above the bottom nav.
+    rt.set_wheel_glide(false);
+    for _ in 0..12 {
+        if let Some((_, ly)) = rt.find("appearance-light")
+            && ly < METRICS.phone_h - METRICS.nav_h - METRICS.touch_h
+        {
+            break;
+        }
+        rt.wheel(METRICS.phone_w / 2.0, 400.0, -120.0);
+        rt.frame(1.0 / 60.0);
+    }
+    rt.click("appearance-light");
     assert_eq!(rt.state.config.appearance, AppearanceMode::Light);
 
     let (dx, dy) = rt.find("appearance-dark").expect("dark chip");
@@ -1226,6 +1266,7 @@ fn host_status_json_round_trip_and_backwards_compat_defaults() {
             destination: Some("Movies/Spool".to_owned()),
             error: None,
         },
+        ..HostStatus::default()
     };
     let full_path = dir.path().join("full.json");
     std::fs::write(
@@ -2456,4 +2497,845 @@ fn auto_grab_busy_guard_and_initial_last_media_save_seq() {
         state.notice.as_deref(),
         Some("Shared link ready. Tap Grab when the current request finishes.")
     );
+}
+
+#[test]
+fn inline_player_controls_range_preview_and_teardown() {
+    let mut player = InlinePlayer::default();
+    assert!(!player.is_active_ticking());
+
+    player.open_media(OpenMediaArgs {
+        media_id: "media-1".to_owned(),
+        target: None,
+        title: "Sample Video".to_owned(),
+        is_audio: false,
+        duration_hint_secs: Some(120.0),
+        local_path: None,
+        stream_url: "http://127.0.0.1:7780/v1/media/1/file",
+        bearer_token: None,
+        auto_play: true,
+    });
+    assert!(player.is_loaded_for("media-1"));
+    assert!(player.playing);
+    assert!(player.is_active_ticking());
+    assert_eq!(player.rate_label(), "1x");
+
+    player.seek(250.0);
+    assert_eq!(player.position_secs, 120.0);
+    player.seek(-10.0);
+    assert_eq!(player.position_secs, 0.0);
+    player.seek_relative(15.0);
+    assert_eq!(player.position_secs, 15.0);
+    player.seek_relative(-20.0);
+    assert_eq!(player.position_secs, 0.0);
+
+    assert_eq!(player.cycle_rate(), 1.25);
+    assert_eq!(player.rate_label(), "1.25x");
+    assert_eq!(player.cycle_rate(), 1.5);
+    assert_eq!(player.cycle_rate(), 2.0);
+    assert_eq!(player.cycle_rate(), 0.75);
+    assert_eq!(player.cycle_rate(), 1.0);
+
+    player.toggle_fullscreen();
+    assert!(player.fullscreen);
+
+    player.play_range(10.0, Some(20.0));
+    assert!(player.playing);
+    assert_eq!(player.position_secs, 10.0);
+    assert_eq!(player.preview_end_secs, Some(20.0));
+    player.position_secs = 19.5;
+    assert!(!player.sync_from_native());
+    assert!(player.playing);
+    player.position_secs = 20.5;
+    assert!(player.sync_from_native());
+    assert!(!player.playing);
+    assert_eq!(player.position_secs, 20.0);
+    assert!(player.preview_end_secs.is_none());
+
+    player.stop();
+    assert!(player.media_id.is_none());
+    assert!(!player.playing);
+    assert!(!player.fullscreen);
+    assert!(!player.is_active_ticking());
+
+    assert_eq!(spool_core::parse_timestamp_seconds("45"), Ok(45));
+    assert_eq!(spool_core::parse_timestamp_seconds("01:30"), Ok(90));
+    assert_eq!(spool_core::parse_timestamp_seconds("1:02:03"), Ok(3723));
+    assert!(spool_core::parse_timestamp_seconds("bad").is_err());
+    assert_eq!(format_clip_timestamp(90_000), "01:30");
+    assert_eq!(format_player_time(3723.0), "1:02:03");
+}
+
+#[test]
+fn inline_player_releases_decoder_in_background_bookmarks_and_stops_on_navigation_and_delete() {
+    let media_id = MediaId::new();
+    let clip_id = ClipId::new();
+    let media = sample_media(media_id, "Clip Target");
+    let clip = ClipRecord {
+        id: clip_id,
+        media_id,
+        start_seconds: 5,
+        end_seconds: 15,
+        file_path: "/sandbox/clips/c1.mp4".to_owned(),
+        created_at_ms: 1_700_000_020_000,
+    };
+
+    let mut state = AppState::from_config(SandboxConfig::default());
+    state.tab = Tab::Library;
+    state.media = vec![media.clone()];
+    state.open_media_detail(media_id);
+    state.play_media_inline(&media);
+    state.player.seek(42.0);
+    state.player.set_rate(1.5);
+    assert!(state.player.playing);
+
+    // H4: Background transition saves bookmark and releases player immediately.
+    state.apply_host_status(HostStatus {
+        app_in_background: true,
+        ..HostStatus::default()
+    });
+    assert!(!state.player.is_loaded());
+    assert!(!state.player.playing);
+    assert_eq!(
+        state.resume_bookmark,
+        Some(crate::state::ResumeBookmark {
+            target: InlinePlayerTarget::Media(media_id),
+            position_secs: 42.0,
+            rate: 1.5,
+        })
+    );
+
+    // Resuming same media restores position and rate and clears bookmark.
+    state.apply_host_status(HostStatus {
+        app_in_background: false,
+        ..HostStatus::default()
+    });
+    state.play_media_inline(&media);
+    assert!(state.player.playing);
+    assert!((state.player.position_secs - 42.0).abs() < 0.01);
+    assert!((state.player.rate - 1.5).abs() < 0.01);
+    assert!(state.resume_bookmark.is_none());
+
+    // Closing detail stops and releases player.
+    state.close_media_detail();
+    assert!(state.player.media_id.is_none());
+
+    // Incoming share stops active player.
+    state.open_media_detail(media_id);
+    state.play_media_inline(&media);
+    assert!(state.player.is_loaded());
+    state.handle_shared_content(&SharedContent::new().with_text("https://example.com/watch?v=99"));
+    assert!(!state.player.is_loaded());
+    assert_eq!(state.tab, Tab::Queue);
+
+    // Switching tabs away from Library stops player.
+    state.set_tab(Tab::Library);
+    state.open_media_detail(media_id);
+    state.play_media_inline(&media);
+    state.set_tab(Tab::Queue);
+    assert!(state.player.media_id.is_none());
+
+    // Deleting the actively playing clip stops player.
+    state.set_tab(Tab::Library);
+    state.open_media_detail(media_id);
+    state.play_clip_inline(&clip, &media.title);
+    assert!(state.player.is_loaded_for(&format!("clip:{clip_id}")));
+    state.apply_event(BackendEvent::ClipDeleted {
+        media_id,
+        clip_id,
+        result: Ok(ApiDeleteResponse {
+            ok: true,
+            deleted: true,
+            message: "deleted".to_owned(),
+        }),
+    });
+    assert!(state.player.media_id.is_none());
+
+    // Deleting actively playing media stops player and closes detail.
+    state.play_media_inline(&media);
+    state.apply_event(BackendEvent::MediaDeleted {
+        media_id,
+        result: Ok(ApiDeleteResponse {
+            ok: true,
+            deleted: true,
+            message: "deleted".to_owned(),
+        }),
+    });
+    assert!(state.player.media_id.is_none());
+    assert!(state.selected_media_id.is_none());
+
+    // H4: Never auto-play while app_in_background is true.
+    state.media = vec![media.clone()];
+    state.open_media_detail(media_id);
+    state.auto_play_detail_media_id = Some(media_id);
+    state.apply_host_status(HostStatus {
+        app_in_background: true,
+        ..HostStatus::default()
+    });
+    state.apply_event(BackendEvent::MediaDetailLoaded {
+        media_id,
+        result: Ok(ApiMediaDetailResponse {
+            media,
+            transcript: None,
+            clips: Vec::new(),
+        }),
+    });
+    assert!(!state.player.is_loaded());
+    assert!(state.auto_play_detail_media_id.is_none());
+}
+
+#[test]
+fn interactive_transcript_and_chapter_clipping_studio() {
+    let media_id = MediaId::new();
+    let media = sample_media(media_id, "Lecture");
+    let mut state = AppState::from_config(SandboxConfig::default());
+    state.tab = Tab::Library;
+    state.media = vec![media];
+    state.open_media_detail(media_id);
+
+    state.select_transcript_segment(2);
+    assert_eq!(state.selected_transcript_segment, Some(2));
+    state.select_transcript_segment(2);
+    assert_eq!(state.selected_transcript_segment, None);
+
+    state.set_clip_start_from_segment(12_000);
+    state.set_clip_end_from_segment(45_100);
+    assert_eq!(state.clip_from.text, "00:12");
+    // M8: end_ms rounds UP to whole seconds so selected speech is not clipped early.
+    assert_eq!(state.clip_to.text, "00:46");
+
+    // M8: invalid or inverted clip_to errors instead of unlimited preview.
+    state.clip_to = rune::TextEdit::new("bad");
+    state.preview_clip_range();
+    assert!(state.error.is_some());
+    state.clip_to = rune::TextEdit::new("00:05");
+    state.preview_clip_range();
+    assert!(state.error.is_some());
+    state.clip_to = rune::TextEdit::new("00:46");
+    state.preview_clip_range();
+    assert!(state.error.is_none());
+
+    state.jump_to_transcript_segment(30_000);
+    assert!(state.player.playing);
+    assert_eq!(state.player.position_secs, 30.0);
+
+    // M7: clip playback translates playhead into parent media timeline.
+    let clip = ClipRecord {
+        id: ClipId::new(),
+        media_id,
+        start_seconds: 60,
+        end_seconds: 120,
+        file_path: "/sandbox/clips/c1.mp4".to_owned(),
+        created_at_ms: 1_700_000_020_000,
+    };
+    state.play_clip_inline(&clip, "Lecture");
+    state.player.position_secs = 5.0;
+    state.set_clip_start_from_playhead();
+    state.player.position_secs = 35.0;
+    state.set_clip_end_from_playhead();
+    assert_eq!(state.clip_from.text, "01:05");
+    assert_eq!(state.clip_to.text, "01:35");
+
+    state.apply_event(BackendEvent::DetailChaptersLoaded {
+        media_id,
+        chapters: vec![Chapter {
+            title: "Intro".to_owned(),
+            start_seconds: 0,
+            end_seconds: Some(42),
+        }],
+    });
+    state.select_chapter(0);
+    assert_eq!(state.clip_from.text, "00:00");
+    assert_eq!(state.clip_to.text, "00:42");
+    assert_eq!(state.clip_title.text, "Intro");
+
+    state.preview_chapter(0);
+    assert!(state.player.playing);
+    assert_eq!(state.player.position_secs, 0.0);
+    assert_eq!(state.player.preview_end_secs, Some(42.0));
+}
+
+#[test]
+fn notifications_throttling_lifecycle_and_idempotent_actions() {
+    let dir = TempTestDir::new("notifications");
+    let cfg_path = dir.path().join("cfg.json");
+    let mut state = AppState::new_with_config_path(Some(cfg_path));
+    // Cold launch must NEVER request POST_NOTIFICATIONS.
+    assert!(
+        !state
+            .pending_open_urls
+            .iter()
+            .any(|u| u == NOTIFY_REQUEST_ACTION_URL)
+    );
+    assert!(!state.config.notification_permission_requested);
+
+    // First grab requests permission once.
+    state.grab_url = rune::TextEdit::new("https://example.com/watch?v=1");
+    state.submit_grab();
+    assert!(state.config.notification_permission_requested);
+    assert_eq!(
+        state.pending_open_urls.pop_front().as_deref(),
+        Some(NOTIFY_REQUEST_ACTION_URL)
+    );
+    state.grab_busy = false;
+    state.submit_grab();
+    assert!(state.pending_open_urls.is_empty());
+
+    // Throttled progress updates (>=5% or stage change), reconcile, complete, and clear transitions.
+    let job_id = JobId::new();
+    let media_id = MediaId::new();
+    let job = sample_job(job_id, JobState::Downloading, Some("Clip Test"));
+    state.apply_event(BackendEvent::QueueUpdated(Ok(ApiQueueResponse {
+        jobs: vec![job.clone()],
+        progress: vec![ProgressEvent {
+            job_id,
+            state: JobState::Downloading,
+            percent: Some(10),
+            bytes_downloaded: 100,
+            total_bytes: Some(1000),
+            speed_bytes_per_sec: None,
+            eta_seconds: None,
+            message: None,
+        }],
+    })));
+    // M10: first queue snapshot for a generation emits /notify/reconcile.
+    let job_id_str = job_id.to_string();
+    assert_eq!(
+        state.pending_open_urls.pop_front(),
+        Some(notify_reconcile_action_url(
+            LOCAL_PROFILE_ID,
+            &[job_id_str.as_str()]
+        ))
+    );
+    assert_eq!(
+        state.pending_open_urls.pop_front(),
+        Some(notify_progress_action_url(
+            LOCAL_PROFILE_ID,
+            &job_id_str,
+            "Clip Test",
+            Some(10),
+            "downloading",
+        ))
+    );
+
+    // +2% should be throttled (no URL emitted).
+    state.apply_event(BackendEvent::QueueUpdated(Ok(ApiQueueResponse {
+        jobs: vec![job.clone()],
+        progress: vec![ProgressEvent {
+            job_id,
+            state: JobState::Downloading,
+            percent: Some(12),
+            bytes_downloaded: 120,
+            total_bytes: Some(1000),
+            speed_bytes_per_sec: None,
+            eta_seconds: None,
+            message: None,
+        }],
+    })));
+    assert!(state.pending_open_urls.is_empty());
+
+    // +5% emits progress again.
+    state.apply_event(BackendEvent::QueueUpdated(Ok(ApiQueueResponse {
+        jobs: vec![job],
+        progress: vec![ProgressEvent {
+            job_id,
+            state: JobState::Downloading,
+            percent: Some(17),
+            bytes_downloaded: 170,
+            total_bytes: Some(1000),
+            speed_bytes_per_sec: None,
+            eta_seconds: None,
+            message: None,
+        }],
+    })));
+    assert_eq!(state.pending_open_urls.len(), 1);
+    state.pending_open_urls.clear();
+
+    // Completion emits complete URL with profile_id and media_id.
+    let mut done_job = sample_job(job_id, JobState::Completed, Some("Clip Test"));
+    done_job.media_id = Some(media_id);
+    state.apply_event(BackendEvent::QueueUpdated(Ok(ApiQueueResponse {
+        jobs: vec![done_job],
+        progress: Vec::new(),
+    })));
+    assert_eq!(
+        state.pending_open_urls.pop_front(),
+        Some(notify_complete_action_url(
+            LOCAL_PROFILE_ID,
+            &job_id_str,
+            Some(&media_id.to_string()),
+            "Clip Test",
+        ))
+    );
+
+    // M10: Transition to Paused clears active progress notification.
+    let job_id_pause = JobId::new();
+    state.apply_event(BackendEvent::QueueUpdated(Ok(ApiQueueResponse {
+        jobs: vec![sample_job(
+            job_id_pause,
+            JobState::Downloading,
+            Some("Pause Me"),
+        )],
+        progress: Vec::new(),
+    })));
+    state.pending_open_urls.clear();
+    state.apply_event(BackendEvent::QueueUpdated(Ok(ApiQueueResponse {
+        jobs: vec![sample_job(job_id_pause, JobState::Paused, Some("Pause Me"))],
+        progress: Vec::new(),
+    })));
+    assert_eq!(
+        state.pending_open_urls.pop_front(),
+        Some(notify_clear_action_url(
+            LOCAL_PROFILE_ID,
+            &job_id_pause.to_string(),
+        ))
+    );
+
+    // Failed active job emits clear URL.
+    let job_id_2 = JobId::new();
+    state.apply_event(BackendEvent::QueueUpdated(Ok(ApiQueueResponse {
+        jobs: vec![sample_job(job_id_2, JobState::Downloading, Some("Fail Me"))],
+        progress: Vec::new(),
+    })));
+    state.pending_open_urls.clear();
+    state.apply_event(BackendEvent::QueueUpdated(Ok(ApiQueueResponse {
+        jobs: vec![sample_job(job_id_2, JobState::Failed, Some("Fail Me"))],
+        progress: Vec::new(),
+    })));
+    assert_eq!(
+        state.pending_open_urls.pop_front(),
+        Some(notify_clear_action_url(
+            LOCAL_PROFILE_ID,
+            &job_id_2.to_string()
+        ))
+    );
+
+    // Pending notification actions are idempotent by seq, acked after dispatch, and drained in order.
+    state.media = vec![sample_media(media_id, "Ready Media")];
+    state.pending_open_urls.clear();
+    state.apply_host_status(HostStatus {
+        pending_actions: vec![
+            PendingNotificationAction {
+                seq: 11,
+                kind: "clip".to_owned(),
+                profile_id: Some(LOCAL_PROFILE_ID.to_owned()),
+                job_id: None,
+                media_id: Some(media_id.to_string()),
+            },
+            PendingNotificationAction {
+                seq: 10,
+                kind: "play".to_owned(),
+                profile_id: Some(LOCAL_PROFILE_ID.to_owned()),
+                job_id: None,
+                media_id: Some(media_id.to_string()),
+            },
+        ],
+        ..HostStatus::default()
+    });
+    assert_eq!(state.tab, Tab::Library);
+    assert_eq!(state.selected_media_id, Some(media_id));
+    // M9: clip action sets focus_clip_studio and collapses transcript.
+    assert!(state.focus_clip_studio);
+    assert!(state.transcript_collapsed);
+    assert_eq!(state.config.last_handled_action_seq, 11);
+    assert_eq!(
+        state.pending_open_urls.pop_front(),
+        Some(notify_ack_action_url(10))
+    );
+    assert_eq!(
+        state.pending_open_urls.pop_front(),
+        Some(notify_ack_action_url(11))
+    );
+
+    // Replaying seq=10 must not re-open detail after closing.
+    state.close_media_detail();
+    state.apply_host_status(HostStatus {
+        pending_actions: vec![PendingNotificationAction {
+            seq: 10,
+            kind: "play".to_owned(),
+            profile_id: Some(LOCAL_PROFILE_ID.to_owned()),
+            job_id: None,
+            media_id: Some(media_id.to_string()),
+        }],
+        ..HostStatus::default()
+    });
+    assert!(state.selected_media_id.is_none());
+
+    // Low Play toggle fix: "play" action must NEVER pause an already-playing item.
+    state.apply_host_status(HostStatus {
+        pending_actions: vec![PendingNotificationAction {
+            seq: 12,
+            kind: "play".to_owned(),
+            profile_id: Some(LOCAL_PROFILE_ID.to_owned()),
+            job_id: None,
+            media_id: Some(media_id.to_string()),
+        }],
+        ..HostStatus::default()
+    });
+    assert!(state.player.playing);
+    state.apply_host_status(HostStatus {
+        pending_actions: vec![PendingNotificationAction {
+            seq: 13,
+            kind: "play".to_owned(),
+            profile_id: Some(LOCAL_PROFILE_ID.to_owned()),
+            job_id: None,
+            media_id: Some(media_id.to_string()),
+        }],
+        ..HostStatus::default()
+    });
+    assert!(state.player.playing);
+
+    // "open_queue" switches to Queue tab and stops playback.
+    state.apply_host_status(HostStatus {
+        pending_actions: vec![PendingNotificationAction {
+            seq: 14,
+            kind: "open_queue".to_owned(),
+            profile_id: Some(LOCAL_PROFILE_ID.to_owned()),
+            job_id: None,
+            media_id: None,
+        }],
+        ..HostStatus::default()
+    });
+    assert_eq!(state.tab, Tab::Queue);
+    assert!(!state.player.is_loaded());
+
+    // Action for deleted profile is safely skipped and acked.
+    state.pending_open_urls.clear();
+    state.apply_host_status(HostStatus {
+        pending_actions: vec![PendingNotificationAction {
+            seq: 15,
+            kind: "play".to_owned(),
+            profile_id: Some("deleted-profile".to_owned()),
+            job_id: None,
+            media_id: Some(media_id.to_string()),
+        }],
+        ..HostStatus::default()
+    });
+    assert_eq!(state.config.last_handled_action_seq, 15);
+    assert_eq!(
+        state.pending_open_urls.pop_front(),
+        Some(notify_ack_action_url(15))
+    );
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixture writes legacy config file into TempTestDir"
+)]
+fn multi_sandbox_profiles_migration_and_isolation() {
+    let dir = TempTestDir::new("profiles");
+    let cfg_path = dir.path().join("legacy.json");
+    std::fs::write(
+        &cfg_path,
+        r#"{"endpoint_url":"http://100.64.0.9:7780","bearer_token":"secret-tok"}"#,
+    )
+    .expect("write legacy config");
+
+    let loaded = load_config(&cfg_path);
+    assert_eq!(loaded.profiles.len(), 2);
+    assert_eq!(loaded.profiles[0].id, LOCAL_PROFILE_ID);
+    assert_eq!(loaded.profiles[0].name, "This Phone");
+    assert_eq!(loaded.active_profile_id, "remote");
+    assert_eq!(loaded.active_profile_name(), "Remote Host");
+
+    let mut state = AppState::from_config(loaded);
+    state.cookies_input = rune::TextEdit::new("# Netscape HTTP Cookie File\nsecret");
+    state.media = vec![sample_media(MediaId::new(), "Remote Item")];
+    state.player.open_media(OpenMediaArgs {
+        media_id: "m1".to_owned(),
+        target: None,
+        title: "Remote Item".to_owned(),
+        is_audio: false,
+        duration_hint_secs: Some(30.0),
+        local_path: None,
+        stream_url: "http://100.64.0.9:7780/v1/media/1/file",
+        bearer_token: Some("secret-tok"),
+        auto_play: true,
+    });
+
+    // Cannot delete built-in local profile.
+    state.delete_profile(LOCAL_PROFILE_ID);
+    assert!(
+        state
+            .config
+            .profiles
+            .iter()
+            .any(|p| p.id == LOCAL_PROFILE_ID)
+    );
+
+    // M6: applying Emulator preset must NOT leak the remote profile's bearer token.
+    state.apply_emulator_preset();
+    assert_eq!(state.endpoint_input.text, EMULATOR_ENDPOINT);
+    assert!(state.token_input.text.is_empty());
+
+    // Switching profile emits clear_profile, stops player, clears media/cookies, and isolates endpoint.
+    state.pending_open_urls.clear();
+    state.connect_to_profile(LOCAL_PROFILE_ID);
+    assert_eq!(
+        state.pending_open_urls.pop_front(),
+        Some(notify_clear_profile_action_url("remote"))
+    );
+    assert_eq!(state.config.endpoint_url, DEFAULT_ENDPOINT);
+    assert_eq!(state.config.active_profile_id, LOCAL_PROFILE_ID);
+    assert!(state.player.media_id.is_none());
+    assert!(state.media.is_empty());
+    assert!(state.cookies_input.text.is_empty());
+
+    // M5: legacy config with DEFAULT_ENDPOINT preserves bearer_token on local profile.
+    let local_cfg_path = dir.path().join("legacy-local.json");
+    std::fs::write(
+        &local_cfg_path,
+        r#"{"endpoint_url":"http://127.0.0.1:7780","bearer_token":"local-secret"}"#,
+    )
+    .expect("write legacy local config");
+    let local_loaded = load_config(&local_cfg_path);
+    assert_eq!(
+        local_loaded.profiles[0].bearer_token.as_deref(),
+        Some("local-secret")
+    );
+
+    // Delete non-local profile.
+    state.delete_profile("remote");
+    assert_eq!(state.config.profiles.len(), 1);
+
+    // Add a new named profile and verify JSON never contains cookies.
+    state.new_profile_form();
+    state.profile_name_input = rune::TextEdit::new("MacBook");
+    state.endpoint_input = rune::TextEdit::new("http://192.168.1.50:7780");
+    state.save_and_connect();
+    assert_eq!(state.config.active_profile_name(), "MacBook");
+    assert!(state.config.profiles.iter().any(|p| p.name == "MacBook"));
+    let encoded = serde_json::to_string(&state.config).expect("encode config");
+    assert!(!encoded.contains("cookies_txt"));
+    assert!(!encoded.contains("Netscape"));
+}
+
+#[test]
+fn cookies_client_roundtrip_and_state_clearing() {
+    let status_configured = ApiCookieStatusResponse {
+        configured: true,
+        valid: true,
+        summary: "2 valid cookies for youtube.com".to_owned(),
+    };
+    let status_cleared = ApiCookieStatusResponse {
+        configured: false,
+        valid: false,
+        summary: "No cookies configured.".to_owned(),
+    };
+    let (base_url, captured, server) = spawn_mock_server(vec![
+        MockReply::json(
+            200,
+            "OK",
+            serde_json::to_string(&status_cleared).expect("json"),
+        ),
+        MockReply::json(
+            200,
+            "OK",
+            serde_json::to_string(&status_configured).expect("json"),
+        ),
+        MockReply::json(
+            200,
+            "OK",
+            serde_json::to_string(&status_cleared).expect("json"),
+        ),
+    ]);
+
+    let client = SpoolClient::new(&SandboxConfig {
+        endpoint_url: base_url,
+        ..SandboxConfig::default()
+    })
+    .expect("client");
+
+    let initial = client.cookies_status().expect("GET cookies");
+    assert!(!initial.configured);
+    let imported = client
+        .import_cookies(
+            "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1999999999\tSID\tabc",
+        )
+        .expect("POST cookies/import");
+    assert!(imported.configured && imported.valid);
+    let cleared = client.clear_cookies().expect("DELETE cookies");
+    assert!(!cleared.configured);
+    server.join().expect("server thread");
+
+    let reqs = captured.lock().expect("reqs");
+    assert_eq!(reqs[0].request_line, "GET /v1/cookies HTTP/1.1");
+    assert_eq!(reqs[1].request_line, "POST /v1/cookies/import HTTP/1.1");
+    assert!(reqs[1].body.contains("cookies_txt"));
+    assert_eq!(reqs[2].request_line, "DELETE /v1/cookies HTTP/1.1");
+
+    // Verify stale-generation & stale-seq CookiesLoaded are discarded, silent Fetch preserves
+    // cookies_input, and explicit Import clears input.
+    let mut state = AppState::from_config(SandboxConfig {
+        profiles: vec![SandboxProfile::local_default()],
+        ..SandboxConfig::default()
+    });
+    state.cookies_input = rune::TextEdit::new("raw-cookie-value").secure();
+    state.apply_event(BackendEvent::CookiesLoaded {
+        generation: 999,
+        request_seq: 0,
+        op: CookieOpKind::Import,
+        result: Ok(status_configured.clone()),
+    });
+    assert!(state.cookies_status.is_none());
+    assert_eq!(state.cookies_input.text, "raw-cookie-value");
+
+    // Silent fetch preserves user's pasted draft.
+    state.apply_event(BackendEvent::CookiesLoaded {
+        generation: 1,
+        request_seq: 0,
+        op: CookieOpKind::Fetch,
+        result: Ok(status_configured.clone()),
+    });
+    assert!(state.cookies_status.as_ref().is_some_and(|s| s.configured));
+    assert_eq!(state.cookies_input.text, "raw-cookie-value");
+    assert!(state.notice.is_none());
+
+    // Explicit import completion clears input and sets notice.
+    state.cookies_busy = true;
+    state.apply_event(BackendEvent::CookiesLoaded {
+        generation: 1,
+        request_seq: 0,
+        op: CookieOpKind::Import,
+        result: Ok(status_configured),
+    });
+    assert!(state.cookies_input.text.is_empty());
+    assert!(state.cookies_input.is_secure());
+    assert_eq!(state.notice.as_deref(), Some("Browser cookies imported."));
+
+    // Low Debug redaction: ImportCookies must never print raw cookie contents.
+    let debug_str = format!(
+        "{:?}",
+        BackendCommand::ImportCookies {
+            generation: 1,
+            request_seq: 2,
+            cookies_txt: "SUPER_SECRET_SID=abc123\n".to_owned(),
+        }
+    );
+    assert!(!debug_str.contains("SUPER_SECRET_SID"));
+    assert!(debug_str.contains("<redacted>"));
+
+    state.connect_to_profile(LOCAL_PROFILE_ID);
+    assert!(state.cookies_status.is_none());
+    assert!(state.cookies_input.text.is_empty());
+}
+
+#[test]
+fn wave3c_cookies_textarea_preserves_multiline_tabs_and_fullscreen_back() {
+    // H1: secure TextArea preserves multiline Netscape cookies.txt including trailing tabs.
+    let mut rt = Runtime::new(
+        AppState::from_config(SandboxConfig::default()),
+        ui::view,
+        (METRICS.phone_w, METRICS.phone_h),
+        Env::new(true, 3.0),
+    );
+    rt.state.set_tab(Tab::Sandbox);
+    rt.frame(0.0);
+
+    let area = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("sandbox-cookies-input"))
+        .expect("sandbox-cookies-input TextArea rendered");
+    rt.pointer_down(area.rect[0] + 20.0, area.rect[1] + 20.0);
+    rt.pointer_up(area.rect[0] + 20.0, area.rect[1] + 20.0);
+    rt.frame(0.0);
+    assert!(rt.state.cookies_input.is_secure());
+
+    let netscape_sample = "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tTRUE\t0\tEMPTY\t";
+    rt.paste(netscape_sample);
+    rt.frame(0.0);
+    assert_eq!(rt.state.cookies_input.text, netscape_sample);
+
+    // Fullscreen overlay renders cleanly and Escape/Back exits fullscreen before detail.
+    let media_id = MediaId::new();
+    let media = sample_media(media_id, "Fullscreen Test");
+    let mut fs_rt = Runtime::new(
+        AppState::from_config(SandboxConfig::default()),
+        ui::view,
+        (METRICS.phone_w, METRICS.phone_h),
+        Env::new(true, 3.0),
+    );
+    fs_rt.state.set_tab(Tab::Library);
+    fs_rt.state.media = vec![media.clone()];
+    fs_rt.state.open_media_detail(media_id);
+    fs_rt.state.play_media_inline(&media);
+    fs_rt.state.toggle_player_fullscreen();
+    assert!(fs_rt.state.player.fullscreen);
+    fs_rt.frame(0.0);
+    assert!(
+        fs_rt
+            .elements()
+            .into_iter()
+            .any(|e| e.key.as_deref() == Some("player-fullscreen-overlay"))
+    );
+    assert!(fs_rt.state.handle_back());
+    assert!(!fs_rt.state.player.fullscreen);
+    assert_eq!(fs_rt.state.selected_media_id, Some(media_id));
+
+    // Chapter cache evicts beyond 32 entries.
+    for i in 0..40 {
+        fs_rt.state.apply_event(BackendEvent::DetailChaptersLoaded {
+            media_id: MediaId::new(),
+            chapters: vec![Chapter {
+                title: format!("Ch {i}"),
+                start_seconds: 0,
+                end_seconds: Some(10),
+            }],
+        });
+    }
+    assert_eq!(fs_rt.state.chapter_cache_len(), 32);
+}
+
+#[test]
+fn wave3c_ui_views_render_cleanly_in_dark_and_light() {
+    let media_id = MediaId::new();
+    let media = sample_media(media_id, "Wave 3C Preview");
+    let mut state = AppState::from_config(SandboxConfig::default());
+    state.media = vec![media.clone()];
+    state.sandbox_switcher_open = true;
+    state.cookies_status = Some(ApiCookieStatusResponse {
+        configured: true,
+        valid: true,
+        summary: "1 valid cookie".to_owned(),
+    });
+
+    for dark in [true, false] {
+        state.config.appearance = if dark {
+            AppearanceMode::Dark
+        } else {
+            AppearanceMode::Light
+        };
+
+        // Queue with switcher drawer open.
+        state.tab = Tab::Queue;
+        let mut queue_rt = Runtime::new(
+            AppState::from_config(state.config.clone()),
+            ui::view,
+            (METRICS.phone_w, METRICS.phone_h),
+            Env::new(dark, 3.0),
+        );
+        queue_rt.state.media = vec![media.clone()];
+        queue_rt.state.sandbox_switcher_open = true;
+        queue_rt.state.cookies_status = state.cookies_status.clone();
+        queue_rt.frame(0.0);
+
+        // Library detail with inline player controls, chapters, and clip studio.
+        queue_rt.state.tab = Tab::Library;
+        queue_rt.state.sandbox_switcher_open = false;
+        queue_rt.state.open_media_detail(media_id);
+        queue_rt.state.play_media_inline(&media);
+        queue_rt.state.detail_chapters = vec![Chapter {
+            title: "Part 1".to_owned(),
+            start_seconds: 0,
+            end_seconds: Some(60),
+        }];
+        queue_rt.state.focus_clip_studio = true;
+        queue_rt.frame(0.0);
+
+        // Sandbox tab with profiles and cookies cards.
+        queue_rt.state.set_tab(Tab::Sandbox);
+        queue_rt.frame(0.0);
+    }
 }

@@ -69,6 +69,17 @@ pub(crate) struct MediaSaveStatus {
     pub(crate) error: Option<String>,
 }
 
+/// Notification action tapped by the user and forwarded by `SpoolActivity`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct PendingNotificationAction {
+    pub(crate) seq: u64,
+    pub(crate) kind: String,
+    pub(crate) profile_id: Option<String>,
+    pub(crate) job_id: Option<String>,
+    pub(crate) media_id: Option<String>,
+}
+
 /// Host environment snapshot written by `SpoolActivity` to `filesDir/host_status.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -89,6 +100,11 @@ pub(crate) struct HostStatus {
     pub(crate) clipboard_url: Option<String>,
     pub(crate) clipboard_seq: u64,
     pub(crate) last_media_save: MediaSaveStatus,
+    pub(crate) notifications_granted: bool,
+    pub(crate) app_in_background: bool,
+    pub(crate) last_action_seq: u64,
+    pub(crate) pending_actions: Vec<PendingNotificationAction>,
+    pub(crate) pending_action: PendingNotificationAction,
 }
 
 /// Active stage of the gated local-sandbox onboarding wizard.

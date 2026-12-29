@@ -13,6 +13,7 @@ mod backend;
 mod client;
 mod config;
 mod host;
+mod player;
 mod state;
 #[cfg(test)]
 mod tests;

@@ -25,3 +25,8 @@ serde_json.workspace = true
 spool-core.workspace = true
 spool-protocol.workspace = true
 url.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Enable Rune's Android MediaCodec/AudioTrack player strictly on Android targets so
+# macOS/Linux desktop and CLI workspace builds never pull `rune-media-av`.
+rune = { workspace = true, features = ["media"] }

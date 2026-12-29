@@ -51,6 +51,11 @@ pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         return rune_kit::root(shell, Vec::new()).on_key_preview(handle_back_key);
     }
 
+    if state.player.fullscreen && state.player.is_loaded() && !state.player.is_audio {
+        shell = shell.child(library::fullscreen_view(state, p));
+        return rune_kit::root(shell, Vec::new()).on_key_preview(handle_back_key);
+    }
+
     let content = match state.tab {
         Tab::Queue => queue::view(state, p),
         Tab::Library => library::view(state, p),
@@ -129,7 +134,7 @@ fn nav_item(
     target: Tab,
     p: Paint,
 ) -> El {
-    let fg = if active { p.accent() } else { p.muted() };
+    let fg = if active { p.accent_text() } else { p.muted() };
     col()
         .key(key)
         .role("tab")
@@ -261,8 +266,9 @@ pub(crate) fn chip_button(
         .child(text(label).font(p.chip_text()).color(fg))
 }
 
-pub(crate) fn connection_pill(conn: &ConnectionState, p: Paint) -> El {
-    let (label, colors) = match conn {
+pub(crate) fn connection_pill(state: &AppState, p: Paint) -> El {
+    let conn = &state.connection;
+    let (status_label, colors) = match conn {
         ConnectionState::Connected {
             tools_ready: true, ..
         } => ("Connected", p.success_colors()),
@@ -272,10 +278,13 @@ pub(crate) fn connection_pill(conn: &ConnectionState, p: Paint) -> El {
         ConnectionState::Connecting => ("Connecting", p.info_colors()),
         ConnectionState::Offline { .. } => ("Offline", p.danger_colors()),
     };
+    let profile_name = state.config.active_profile_name();
+    let a11y_label = format!("{profile_name}, {status_label}");
     row()
         .key("header-connection-pill")
         .role("button")
-        .label(label)
+        .label(a11y_label)
+        .a11y_selected(state.sandbox_switcher_open)
         .focusable(true)
         .h_fit()
         .px(METRICS.pad_pill_x)
@@ -285,13 +294,114 @@ pub(crate) fn connection_pill(conn: &ConnectionState, p: Paint) -> El {
         .radius(METRICS.radius_pill)
         .fill(colors.bg)
         .border(METRICS.border_w, colors.border)
-        .on_press(|s: &mut AppState| s.set_tab(Tab::Sandbox))
+        .on_press(AppState::toggle_sandbox_switcher)
         .child(
             el().size(METRICS.dot_size, METRICS.dot_size)
                 .radius(METRICS.radius_pill)
                 .fill(colors.icon),
         )
-        .child(text(label).font(p.chip_text()).color(colors.fg))
+        .child(
+            text(profile_name)
+                .font(p.chip_text())
+                .color(colors.fg)
+                .max_lines(1),
+        )
+        .child(icon(&icons::CHEVRON_DOWN, METRICS.icon_sm).color(colors.fg))
+}
+
+/// Inline multi-sandbox switcher card rendered beneath Queue or Library headers.
+pub(crate) fn sandbox_switcher_drawer(state: &AppState, p: Paint) -> El {
+    let mut profiles_list = col()
+        .key("sandbox-switcher-profiles")
+        .w_full()
+        .gap(METRICS.gap_xs)
+        .max_h(METRICS.switcher_max_h)
+        .scroll(ScrollSpec::default());
+
+    for profile in &state.config.profiles {
+        let active = profile.id == state.config.active_profile_id;
+        let profile_id = profile.id.clone();
+        let row_bg = if active {
+            p.highlight_row_bg()
+        } else {
+            p.bg_card()
+        };
+        profiles_list = profiles_list.child(
+            row()
+                .key(format!("switcher-profile-{}", profile.id))
+                .role("button")
+                .label(&profile.name)
+                .a11y_selected(active)
+                .focusable(true)
+                .w_full()
+                .min_h(METRICS.touch_h)
+                .px(METRICS.pad_card)
+                .py(METRICS.pad_sm)
+                .items_center()
+                .gap(METRICS.gap_sm)
+                .radius(METRICS.radius_sm)
+                .fill(row_bg)
+                .border(
+                    METRICS.border_w,
+                    if active { p.accent() } else { p.border() },
+                )
+                .on_press(move |s: &mut AppState| s.connect_to_profile(&profile_id))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(text(&profile.name).font(p.card_title()).color(p.text()))
+                        .child(
+                            text(&profile.endpoint_url)
+                                .font(p.k.ty.mono)
+                                .color(p.muted())
+                                .max_lines(1),
+                        ),
+                )
+                .child(if active {
+                    icon(&icons::CHECK, METRICS.icon_sm).color(p.accent_text())
+                } else {
+                    el().size(METRICS.icon_sm, METRICS.icon_sm)
+                }),
+        );
+    }
+
+    let card = col()
+        .key("sandbox-switcher-drawer")
+        .w_full()
+        .padding(METRICS.pad_sm)
+        .gap(METRICS.gap_xs)
+        .radius(METRICS.radius_md)
+        .fill(p.bg_elevated())
+        .border(METRICS.border_w, p.border())
+        .child(profiles_list)
+        .child(Divider::horizontal().build(p.k))
+        .child(
+            row()
+                .key("switcher-manage-sandboxes")
+                .role("button")
+                .label("Manage sandboxes")
+                .focusable(true)
+                .w_full()
+                .h(METRICS.chip_h)
+                .px(METRICS.pad_card)
+                .items_center()
+                .justify_between()
+                .radius(METRICS.radius_sm)
+                .fill(p.bg_card())
+                .on_press(|s: &mut AppState| s.set_tab(Tab::Sandbox))
+                .child(
+                    text("Manage sandboxes...")
+                        .font(p.chip_text())
+                        .color(p.accent_text()),
+                )
+                .child(icon(&icons::SANDBOX, METRICS.icon_sm).color(p.accent_text())),
+        );
+    col()
+        .w_full()
+        .px(METRICS.pad_outer)
+        .pb(METRICS.gap_sm)
+        .child(card)
 }
 
 /// Rounded 16:9 thumbnail preview with cover fit, audio/video fallback icon, and optional

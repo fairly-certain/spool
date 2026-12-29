@@ -15,8 +15,8 @@ use crate::state::{
 };
 use crate::theme::{METRICS, Paint};
 use crate::ui::{
-    chip_button, connection_pill, format_bytes, format_duration, format_speed, icons, scroll_pane,
-    status_pill, thumbnail_box,
+    chip_button, connection_pill, format_bytes, format_duration, format_speed, icons,
+    sandbox_switcher_drawer, scroll_pane, status_pill, thumbnail_box,
 };
 
 const QUALITY_CHIPS: &[(VideoQuality, &str, &str)] = &[
@@ -68,14 +68,14 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .px(METRICS.pad_outer)
         .pt(METRICS.pad_outer)
         .pb(METRICS.gap_sm)
-        .child(icon(&icons::BRAND, METRICS.icon_brand).color(p.accent()))
+        .child(icon(&icons::BRAND, METRICS.icon_brand).color(p.accent_text()))
         .child(
             text("Spool")
                 .font(p.screen_title())
                 .color(p.text())
                 .grow(1.0),
         )
-        .child(connection_pill(&state.connection, p));
+        .child(connection_pill(state, p));
 
     let has_terminal_jobs = state.jobs.iter().any(|j| j.state.is_terminal());
     let mut queue_header = row()
@@ -158,14 +158,17 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         }
     }
 
-    col()
+    let mut screen = col()
         .key("queue-screen")
         .grow(1.0)
         .w_full()
         .min_w(0.0)
         .min_h(0.0)
-        .child(header)
-        .child(scroll_pane("queue-scroll-area", "queue-scroll", content, p))
+        .child(header);
+    if state.sandbox_switcher_open {
+        screen = screen.child(sandbox_switcher_drawer(state, p));
+    }
+    screen.child(scroll_pane("queue-scroll-area", "queue-scroll", content, p))
 }
 
 fn clipboard_pill(url: &str, p: Paint) -> El {
@@ -192,7 +195,7 @@ fn clipboard_pill(url: &str, p: Paint) -> El {
                 .items_center()
                 .gap(METRICS.gap_sm)
                 .on_press(AppState::accept_clipboard_suggestion)
-                .child(icon(&icons::LINK, METRICS.icon_sm).color(p.accent()))
+                .child(icon(&icons::LINK, METRICS.icon_sm).color(p.accent_text()))
                 .child(
                     col()
                         .grow(1.0)
@@ -522,7 +525,7 @@ fn playlist_choice_row(choice: PlaylistGrabChoice, p: Paint) -> El {
         .items_center()
         .flex_wrap()
         .gap(METRICS.gap_sm)
-        .child(icon(&icons::LIST, METRICS.icon_sm).color(p.accent()))
+        .child(icon(&icons::LIST, METRICS.icon_sm).color(p.accent_text()))
         .child(chip_button(
             "playlist-choice-single",
             "This video only",

@@ -5,17 +5,17 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use rune::{Image, ImageCache, ImageLimits, SurfaceFit, Waker};
 use spool_protocol::{
-    ApiClearQueueResponse, ApiClipRequest, ApiClipResponse, ApiDeleteResponse, ApiDoctorResponse,
-    ApiDoctorUpdateResponse, ApiGrabRequest, ApiHealthResponse, ApiLibraryResponse,
-    ApiMediaDetailResponse, ApiPlaylistGrabRequest, ApiPlaylistGrabResponse, ApiQueueResponse,
-    ApiShutdownResponse, ApiTranscriptRequest, ApiTranscriptResponse, ClipId, JobId, JobRecord,
-    JobState, MediaId, MediaProbe,
+    ApiClearQueueResponse, ApiClipRequest, ApiClipResponse, ApiCookieStatusResponse,
+    ApiDeleteResponse, ApiDoctorResponse, ApiDoctorUpdateResponse, ApiGrabRequest,
+    ApiHealthResponse, ApiLibraryResponse, ApiMediaDetailResponse, ApiPlaylistGrabRequest,
+    ApiPlaylistGrabResponse, ApiQueueResponse, ApiShutdownResponse, ApiTranscriptRequest,
+    ApiTranscriptResponse, Chapter, ClipId, JobId, JobRecord, JobState, MediaId, MediaProbe,
 };
 
 use crate::client::{ClientError, SpoolClient};
@@ -31,7 +31,7 @@ const LIBRARY_LIMIT: usize = 100;
 const POLL_ACTIVE: Duration = Duration::from_secs(2);
 const POLL_OFFLINE: Duration = Duration::from_secs(5);
 const POLL_IDLE: Duration = Duration::from_secs(8);
-const POLL_HOST_STATUS: Duration = Duration::from_millis(500);
+const POLL_HOST_STATUS: Duration = Duration::from_millis(300);
 const MAX_THUMB_DECODE_SIDE: u32 = 1_024;
 const MAX_THUMB_ENCODED_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -60,8 +60,15 @@ pub(crate) enum ThumbnailSource {
     Remote(String),
 }
 
+/// Distinguishes cookie status checks from explicit import/clear mutations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CookieOpKind {
+    Fetch,
+    Import,
+    Clear,
+}
+
 /// Commands sent from the UI thread to the background HTTP worker.
-#[derive(Debug)]
 pub(crate) enum BackendCommand {
     Configure {
         generation: u64,
@@ -77,6 +84,24 @@ pub(crate) enum BackendCommand {
     ProbeUrl {
         seq: u64,
         url: String,
+    },
+    ProbeDetail {
+        generation: u64,
+        media_id: MediaId,
+        url: String,
+    },
+    FetchCookies {
+        generation: u64,
+        request_seq: u64,
+    },
+    ImportCookies {
+        generation: u64,
+        request_seq: u64,
+        cookies_txt: String,
+    },
+    ClearCookies {
+        generation: u64,
+        request_seq: u64,
     },
     Grab(ApiGrabRequest),
     GrabPlaylist(ApiPlaylistGrabRequest),
@@ -119,6 +144,129 @@ pub(crate) enum BackendCommand {
     Shutdown,
 }
 
+impl fmt::Debug for BackendCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Configure {
+                generation,
+                config,
+                persist,
+            } => f
+                .debug_struct("Configure")
+                .field("generation", generation)
+                .field("config", config)
+                .field("persist", persist)
+                .finish(),
+            Self::SaveConfig(config) => f.debug_tuple("SaveConfig").field(config).finish(),
+            Self::CheckDoctor => f.write_str("CheckDoctor"),
+            Self::UpdateDoctor => f.write_str("UpdateDoctor"),
+            Self::RefreshLibrary { query } => f
+                .debug_struct("RefreshLibrary")
+                .field("query", query)
+                .finish(),
+            Self::ProbeUrl { seq, url } => f
+                .debug_struct("ProbeUrl")
+                .field("seq", seq)
+                .field("url", url)
+                .finish(),
+            Self::ProbeDetail {
+                generation,
+                media_id,
+                url,
+            } => f
+                .debug_struct("ProbeDetail")
+                .field("generation", generation)
+                .field("media_id", media_id)
+                .field("url", url)
+                .finish(),
+            Self::FetchCookies {
+                generation,
+                request_seq,
+            } => f
+                .debug_struct("FetchCookies")
+                .field("generation", generation)
+                .field("request_seq", request_seq)
+                .finish(),
+            Self::ImportCookies {
+                generation,
+                request_seq,
+                cookies_txt,
+            } => f
+                .debug_struct("ImportCookies")
+                .field("generation", generation)
+                .field("request_seq", request_seq)
+                .field("cookies_txt", &"<redacted>")
+                .field("cookies_len", &cookies_txt.len())
+                .finish(),
+            Self::ClearCookies {
+                generation,
+                request_seq,
+            } => f
+                .debug_struct("ClearCookies")
+                .field("generation", generation)
+                .field("request_seq", request_seq)
+                .finish(),
+            Self::Grab(req) => f.debug_tuple("Grab").field(req).finish(),
+            Self::GrabPlaylist(req) => f.debug_tuple("GrabPlaylist").field(req).finish(),
+            Self::CancelJob(id) => f.debug_tuple("CancelJob").field(id).finish(),
+            Self::RetryJob(id) => f.debug_tuple("RetryJob").field(id).finish(),
+            Self::ClearQueue => f.write_str("ClearQueue"),
+            Self::LoadMediaDetail(id) => f.debug_tuple("LoadMediaDetail").field(id).finish(),
+            Self::DeleteMedia(id) => f.debug_tuple("DeleteMedia").field(id).finish(),
+            Self::DeleteClip { media_id, clip_id } => f
+                .debug_struct("DeleteClip")
+                .field("media_id", media_id)
+                .field("clip_id", clip_id)
+                .finish(),
+            Self::FetchTranscript { id, refresh } => f
+                .debug_struct("FetchTranscript")
+                .field("id", id)
+                .field("refresh", refresh)
+                .finish(),
+            Self::CreateClip { id, req } => f
+                .debug_struct("CreateClip")
+                .field("id", id)
+                .field("req", req)
+                .finish(),
+            Self::FetchThumbnail { key, source } => f
+                .debug_struct("FetchThumbnail")
+                .field("key", key)
+                .field("source", source)
+                .finish(),
+            Self::ExportMedia {
+                id,
+                title,
+                file_path,
+                mime,
+                action,
+            } => f
+                .debug_struct("ExportMedia")
+                .field("id", id)
+                .field("title", title)
+                .field("file_path", file_path)
+                .field("mime", mime)
+                .field("action", action)
+                .finish(),
+            Self::ExportClip {
+                id,
+                title,
+                file_path,
+                mime,
+                action,
+            } => f
+                .debug_struct("ExportClip")
+                .field("id", id)
+                .field("title", title)
+                .field("file_path", file_path)
+                .field("mime", mime)
+                .field("action", action)
+                .finish(),
+            Self::ShutdownSandbox => f.write_str("ShutdownSandbox"),
+            Self::Shutdown => f.write_str("Shutdown"),
+        }
+    }
+}
+
 /// Generation-tagged event envelope so stale responses from a previous sandbox are discarded.
 #[derive(Debug)]
 pub(crate) struct BackendMessage {
@@ -138,6 +286,16 @@ pub(crate) enum BackendEvent {
         seq: u64,
         url: String,
         result: Result<MediaProbe, String>,
+    },
+    DetailChaptersLoaded {
+        media_id: MediaId,
+        chapters: Vec<Chapter>,
+    },
+    CookiesLoaded {
+        generation: u64,
+        request_seq: u64,
+        op: CookieOpKind,
+        result: Result<ApiCookieStatusResponse, String>,
     },
     GrabFinished(Result<JobRecord, String>),
     PlaylistGrabFinished(Result<ApiPlaylistGrabResponse, String>),
@@ -202,16 +360,32 @@ enum ThumbCommand {
     Shutdown,
 }
 
-/// Handle owning the background HTTP and thumbnail worker threads and draining events into UI state.
+/// Single-slot latest-wins queue for isolated chapter probes so slow external probes never
+/// block control commands (`Grab`, `Cancel`, `Delete`, `Save & Connect`).
+struct ProbeQueue {
+    generation: u64,
+    config: Option<SandboxConfig>,
+    pending: Option<(u64, MediaId, String)>,
+    shutdown: bool,
+}
+
+type SharedProbeQueue = Arc<(Mutex<ProbeQueue>, Condvar)>;
+type SharedHostShutdown = Arc<(Mutex<bool>, Condvar)>;
+
+/// Handle owning the background HTTP, thumbnail, chapter-probe, and host-status watcher threads.
 pub(crate) struct BackendHandle {
     tx: Sender<BackendCommand>,
     thumb_tx: Sender<ThumbCommand>,
+    probe_queue: SharedProbeQueue,
+    host_shutdown: SharedHostShutdown,
     rx: Receiver<BackendMessage>,
     waker: SharedWaker,
     shutdown: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     worker: Option<JoinHandle<()>>,
     thumb_worker: Option<JoinHandle<()>>,
+    probe_worker: Option<JoinHandle<()>>,
+    host_worker: Option<JoinHandle<()>>,
 }
 
 impl fmt::Debug for BackendHandle {
@@ -219,6 +393,8 @@ impl fmt::Debug for BackendHandle {
         f.debug_struct("BackendHandle")
             .field("running", &self.worker.is_some())
             .field("thumb_running", &self.thumb_worker.is_some())
+            .field("probe_running", &self.probe_worker.is_some())
+            .field("host_running", &self.host_worker.is_some())
             .finish()
     }
 }
@@ -227,7 +403,7 @@ impl BackendHandle {
     /// Spawns the owned worker threads configured with `initial_config`.
     #[expect(
         clippy::disallowed_methods,
-        reason = "home(android-backend): BackendHandle owns background HTTP and thumbnail worker threads and signals shutdown via AtomicBool on Drop"
+        reason = "home(android-backend): BackendHandle owns background HTTP, thumbnail, probe, and host-status threads and signals shutdown via AtomicBool/Condvar on Drop"
     )]
     pub(crate) fn spawn(
         initial_config: SandboxConfig,
@@ -242,13 +418,34 @@ impl BackendHandle {
         let waker: SharedWaker = Arc::new(Mutex::new(None));
         let worker_waker = Arc::clone(&waker);
         let thumb_waker = Arc::clone(&waker);
+        let probe_waker = Arc::clone(&waker);
+        let host_waker = Arc::clone(&waker);
         let shutdown = Arc::new(AtomicBool::new(false));
         let worker_shutdown = Arc::clone(&shutdown);
         let thumb_shutdown = Arc::clone(&shutdown);
         let generation = Arc::new(AtomicU64::new(initial_generation));
         let thumb_generation = Arc::clone(&generation);
+        let probe_generation = Arc::clone(&generation);
+        let host_generation = Arc::clone(&generation);
         let thumb_evt_tx = evt_tx.clone();
+        let probe_evt_tx = evt_tx.clone();
+        let host_evt_tx = evt_tx.clone();
         let thumb_initial_config = initial_config.clone();
+        let probe_initial_config = initial_config.clone();
+
+        let probe_queue: SharedProbeQueue = Arc::new((
+            Mutex::new(ProbeQueue {
+                generation: initial_generation,
+                config: None,
+                pending: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let probe_queue_worker = Arc::clone(&probe_queue);
+
+        let host_shutdown: SharedHostShutdown = Arc::new((Mutex::new(false), Condvar::new()));
+        let host_shutdown_worker = Arc::clone(&host_shutdown);
 
         let worker = std::thread::Builder::new()
             .name("spool-android-net".to_owned())
@@ -256,7 +453,6 @@ impl BackendHandle {
                 let paths = WorkerPaths {
                     config_path: config_path.as_deref(),
                     export_dir: export_dir.as_deref(),
-                    host_status_path: host_status_path.as_deref(),
                 };
                 worker_loop(
                     &initial_config,
@@ -292,15 +488,56 @@ impl BackendHandle {
             }
         };
 
+        let probe_worker = match std::thread::Builder::new()
+            .name("spool-android-probe".to_owned())
+            .spawn(move || {
+                probe_worker_loop(
+                    &probe_initial_config,
+                    &probe_generation,
+                    &probe_queue_worker,
+                    &probe_evt_tx,
+                    &probe_waker,
+                );
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                shutdown.store(true, Ordering::Release);
+                drop(cmd_tx.send(BackendCommand::Shutdown));
+                drop(thumb_tx.send(ThumbCommand::Shutdown));
+                drop(worker);
+                drop(thumb_worker);
+                return Err(format!("Failed to spawn chapter probe worker: {err}"));
+            }
+        };
+
+        let host_worker = host_status_path.and_then(|path| {
+            std::thread::Builder::new()
+                .name("spool-android-host".to_owned())
+                .spawn(move || {
+                    host_status_watcher_loop(
+                        &path,
+                        &host_generation,
+                        &host_shutdown_worker,
+                        &host_evt_tx,
+                        &host_waker,
+                    );
+                })
+                .ok()
+        });
+
         Ok(Self {
             tx: cmd_tx,
             thumb_tx,
+            probe_queue,
+            host_shutdown,
             rx: evt_rx,
             waker,
             shutdown,
             generation,
             worker: Some(worker),
             thumb_worker: Some(thumb_worker),
+            probe_worker: Some(probe_worker),
+            host_worker,
         })
     }
 
@@ -318,6 +555,12 @@ impl BackendHandle {
                 persist,
             } => {
                 self.generation.store(generation, Ordering::Release);
+                if let Ok(mut q) = self.probe_queue.0.lock() {
+                    q.generation = generation;
+                    q.config = Some(config.clone());
+                    q.pending = None;
+                    self.probe_queue.1.notify_all();
+                }
                 drop(self.thumb_tx.send(ThumbCommand::Configure {
                     generation,
                     config: config.clone(),
@@ -336,11 +579,26 @@ impl BackendHandle {
                     source,
                 }));
             }
+            BackendCommand::ProbeDetail {
+                generation,
+                media_id,
+                url,
+            } => {
+                if let Ok(mut q) = self.probe_queue.0.lock()
+                    && generation == q.generation
+                {
+                    q.pending = Some((generation, media_id, url));
+                    self.probe_queue.1.notify_one();
+                }
+            }
             other @ (BackendCommand::SaveConfig(_)
             | BackendCommand::CheckDoctor
             | BackendCommand::UpdateDoctor
             | BackendCommand::RefreshLibrary { .. }
             | BackendCommand::ProbeUrl { .. }
+            | BackendCommand::FetchCookies { .. }
+            | BackendCommand::ImportCookies { .. }
+            | BackendCommand::ClearCookies { .. }
             | BackendCommand::Grab(_)
             | BackendCommand::GrabPlaylist(_)
             | BackendCommand::CancelJob(_)
@@ -378,11 +636,22 @@ impl Drop for BackendHandle {
         self.shutdown.store(true, Ordering::Release);
         drop(self.tx.send(BackendCommand::Shutdown));
         drop(self.thumb_tx.send(ThumbCommand::Shutdown));
+        if let Ok(mut q) = self.probe_queue.0.lock() {
+            q.shutdown = true;
+            q.pending = None;
+            self.probe_queue.1.notify_all();
+        }
+        if let Ok(mut stop) = self.host_shutdown.0.lock() {
+            *stop = true;
+            self.host_shutdown.1.notify_all();
+        }
         if let Ok(mut guard) = self.waker.lock() {
             *guard = None;
         }
         drop(self.worker.take());
         drop(self.thumb_worker.take());
+        drop(self.probe_worker.take());
+        drop(self.host_worker.take());
     }
 }
 
@@ -405,7 +674,6 @@ struct WorkerState {
     client: Result<SpoolClient, ClientError>,
     last_query: Option<String>,
     last_media_count: Option<usize>,
-    last_host_stamp: Option<(Option<SystemTime>, u64)>,
     has_active_jobs: bool,
     connected: bool,
 }
@@ -417,7 +685,6 @@ impl WorkerState {
             client: SpoolClient::new(config),
             last_query: None,
             last_media_count: None,
-            last_host_stamp: None,
             has_active_jobs: false,
             connected: false,
         }
@@ -430,32 +697,6 @@ impl WorkerState {
             }
         } else {
             self.refresh_all(true, evt_tx, waker);
-        }
-    }
-
-    fn poll_host_status(
-        &mut self,
-        host_status_path: Option<&Path>,
-        evt_tx: &Sender<BackendMessage>,
-        waker: &SharedWaker,
-    ) {
-        let Some(path) = host_status_path else {
-            return;
-        };
-        let Some(stamp) = host_status_stamp(path) else {
-            return;
-        };
-        if self.last_host_stamp == Some(stamp) {
-            return;
-        }
-        if let Some(status) = load_host_status(path) {
-            self.last_host_stamp = Some(stamp);
-            emit(
-                evt_tx,
-                waker,
-                self.generation,
-                BackendEvent::HostStatusUpdated(status),
-            );
         }
     }
 
@@ -618,7 +859,95 @@ fn monotonic_now() -> Instant {
 struct WorkerPaths<'a> {
     config_path: Option<&'a Path>,
     export_dir: Option<&'a Path>,
-    host_status_path: Option<&'a Path>,
+}
+
+fn host_status_watcher_loop(
+    path: &Path,
+    shared_generation: &AtomicU64,
+    shutdown: &SharedHostShutdown,
+    evt_tx: &Sender<BackendMessage>,
+    waker: &SharedWaker,
+) {
+    let mut last_stamp: Option<(Option<SystemTime>, u64)> = None;
+    loop {
+        if let Some(stamp) = host_status_stamp(path)
+            && last_stamp != Some(stamp)
+            && let Some(status) = load_host_status(path)
+        {
+            last_stamp = Some(stamp);
+            let generation = shared_generation.load(Ordering::Acquire);
+            emit(
+                evt_tx,
+                waker,
+                generation,
+                BackendEvent::HostStatusUpdated(status),
+            );
+        }
+        let Ok(guard) = shutdown.0.lock() else {
+            break;
+        };
+        if *guard {
+            break;
+        }
+        let Ok((guard, _)) = shutdown.1.wait_timeout(guard, POLL_HOST_STATUS) else {
+            break;
+        };
+        if *guard {
+            break;
+        }
+    }
+}
+
+fn probe_worker_loop(
+    initial_config: &SandboxConfig,
+    shared_generation: &AtomicU64,
+    queue: &SharedProbeQueue,
+    evt_tx: &Sender<BackendMessage>,
+    waker: &SharedWaker,
+) {
+    let mut client = SpoolClient::new(initial_config);
+    loop {
+        let (req_gen, media_id, url, next_cfg) = {
+            let Ok(mut guard) = queue.0.lock() else {
+                break;
+            };
+            while !guard.shutdown && guard.pending.is_none() {
+                match queue.1.wait(guard) {
+                    Ok(g) => guard = g,
+                    Err(_) => return,
+                }
+            }
+            if guard.shutdown {
+                break;
+            }
+            let cfg = guard.config.take();
+            let Some((req_gen, media_id, url)) = guard.pending.take() else {
+                continue;
+            };
+            (req_gen, media_id, url, cfg)
+        };
+        if let Some(cfg) = next_cfg {
+            client = SpoolClient::new(&cfg);
+        }
+        if req_gen != shared_generation.load(Ordering::Acquire) {
+            continue;
+        }
+        if let Ok(c) = &client
+            && let Ok(probe) = c.probe(&url)
+            && !probe.chapters.is_empty()
+            && req_gen == shared_generation.load(Ordering::Acquire)
+        {
+            emit(
+                evt_tx,
+                waker,
+                req_gen,
+                BackendEvent::DetailChaptersLoaded {
+                    media_id,
+                    chapters: probe.chapters,
+                },
+            );
+        }
+    }
 }
 
 fn thumb_worker_loop(
@@ -710,36 +1039,22 @@ fn worker_loop(
     }
     let mut pending: VecDeque<BackendCommand> = VecDeque::new();
     if !shutdown.load(Ordering::Acquire) {
-        state.poll_host_status(paths.host_status_path, evt_tx, waker);
         state.refresh_all(true, evt_tx, waker);
     }
     let mut next_poll_at = monotonic_now() + state.poll_interval();
-    let mut next_host_poll_at = monotonic_now() + POLL_HOST_STATUS;
 
     while !shutdown.load(Ordering::Acquire) {
         if pending.is_empty() {
             let now = monotonic_now();
-            let wake_at = if paths.host_status_path.is_some() {
-                next_poll_at.min(next_host_poll_at)
-            } else {
-                next_poll_at
-            };
-            let wait = wake_at.saturating_duration_since(now);
+            let wait = next_poll_at.saturating_duration_since(now);
             match cmd_rx.recv_timeout(wait) {
                 Ok(BackendCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {
                     if shutdown.load(Ordering::Acquire) {
                         break;
                     }
-                    let tick_now = monotonic_now();
-                    if paths.host_status_path.is_some() && tick_now >= next_host_poll_at {
-                        state.poll_host_status(paths.host_status_path, evt_tx, waker);
-                        next_host_poll_at = tick_now + POLL_HOST_STATUS;
-                    }
-                    if tick_now >= next_poll_at {
-                        state.run_scheduled_poll(evt_tx, waker);
-                        next_poll_at = monotonic_now() + state.poll_interval();
-                    }
+                    state.run_scheduled_poll(evt_tx, waker);
+                    next_poll_at = monotonic_now() + state.poll_interval();
                     continue;
                 }
                 Ok(cmd) => pending.push_back(cmd),
@@ -776,10 +1091,6 @@ fn worker_loop(
         );
         handle_command(&mut state, paths, cmd, evt_tx, waker);
         let after = monotonic_now();
-        if paths.host_status_path.is_some() && after >= next_host_poll_at {
-            state.poll_host_status(paths.host_status_path, evt_tx, waker);
-            next_host_poll_at = after + POLL_HOST_STATUS;
-        }
         if resets_poll {
             next_poll_at = after + state.poll_interval();
         } else if after >= next_poll_at {
@@ -869,6 +1180,84 @@ fn handle_command(
                 BackendEvent::ProbeFinished {
                     seq,
                     url,
+                    result: res,
+                },
+            );
+        }
+        BackendCommand::ProbeDetail { .. }
+        | BackendCommand::FetchThumbnail { .. }
+        | BackendCommand::Shutdown => {
+            // ProbeDetail runs on spool-android-probe; FetchThumbnail runs on spool-android-thumbs;
+            // Shutdown exits in worker_loop.
+        }
+        BackendCommand::FetchCookies {
+            generation,
+            request_seq,
+        } => {
+            if generation != state.generation {
+                return;
+            }
+            let res = match &state.client {
+                Ok(client) => client.cookies_status().map_err(|e| e.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            emit(
+                evt_tx,
+                waker,
+                generation,
+                BackendEvent::CookiesLoaded {
+                    generation,
+                    request_seq,
+                    op: CookieOpKind::Fetch,
+                    result: res,
+                },
+            );
+        }
+        BackendCommand::ImportCookies {
+            generation,
+            request_seq,
+            cookies_txt,
+        } => {
+            if generation != state.generation {
+                return;
+            }
+            let res = match &state.client {
+                Ok(client) => client
+                    .import_cookies(&cookies_txt)
+                    .map_err(|e| e.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            emit(
+                evt_tx,
+                waker,
+                generation,
+                BackendEvent::CookiesLoaded {
+                    generation,
+                    request_seq,
+                    op: CookieOpKind::Import,
+                    result: res,
+                },
+            );
+        }
+        BackendCommand::ClearCookies {
+            generation,
+            request_seq,
+        } => {
+            if generation != state.generation {
+                return;
+            }
+            let res = match &state.client {
+                Ok(client) => client.clear_cookies().map_err(|e| e.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            emit(
+                evt_tx,
+                waker,
+                generation,
+                BackendEvent::CookiesLoaded {
+                    generation,
+                    request_seq,
+                    op: CookieOpKind::Clear,
                     result: res,
                 },
             );
@@ -1067,9 +1456,6 @@ fn handle_command(
                 let query = state.last_query.clone();
                 state.refresh_library(query.as_deref(), evt_tx, waker);
             }
-        }
-        BackendCommand::FetchThumbnail { .. } | BackendCommand::Shutdown => {
-            // FetchThumbnail runs on spool-android-thumbs; Shutdown exits in worker_loop.
         }
         BackendCommand::ExportMedia {
             id,

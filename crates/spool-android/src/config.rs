@@ -41,6 +41,97 @@ pub(crate) const TERMUX_PROBE_ACTION_URL: &str = "https://spool-local.invalid/te
 /// Internal action URI intercepted by `SpoolActivity` to run resumable local sandbox bootstrap.
 pub(crate) const TERMUX_BOOTSTRAP_ACTION_URL: &str = "https://spool-local.invalid/termux/bootstrap";
 
+/// Internal action URI intercepted by `SpoolActivity` to request `POST_NOTIFICATIONS` permission.
+pub(crate) const NOTIFY_REQUEST_ACTION_URL: &str = "https://spool-local.invalid/notify/request";
+
+/// Builds the internal URI to post or update a job progress notification.
+#[must_use]
+pub(crate) fn notify_progress_action_url(
+    profile_id: &str,
+    job_id: &str,
+    title: &str,
+    percent: Option<u8>,
+    stage: &str,
+) -> String {
+    let pct_part = percent.map_or_else(String::new, |p| format!("&percent={p}"));
+    format!(
+        "https://spool-local.invalid/notify/progress?profile_id={}&job_id={}&title={}{pct_part}&stage={}",
+        percent_encode_query_value(profile_id),
+        percent_encode_query_value(job_id),
+        percent_encode_query_value(title),
+        percent_encode_query_value(stage),
+    )
+}
+
+/// Builds the internal URI to post a job completion notification with Play/Clip/Share actions.
+#[must_use]
+pub(crate) fn notify_complete_action_url(
+    profile_id: &str,
+    job_id: &str,
+    media_id: Option<&str>,
+    title: &str,
+) -> String {
+    let media_part = media_id
+        .filter(|id| !id.trim().is_empty())
+        .map_or_else(String::new, |id| {
+            format!("&media_id={}", percent_encode_query_value(id))
+        });
+    format!(
+        "https://spool-local.invalid/notify/complete?profile_id={}&job_id={}{media_part}&title={}",
+        percent_encode_query_value(profile_id),
+        percent_encode_query_value(job_id),
+        percent_encode_query_value(title),
+    )
+}
+
+/// Builds the internal URI to dismiss an active job notification.
+#[must_use]
+pub(crate) fn notify_clear_action_url(profile_id: &str, job_id: &str) -> String {
+    format!(
+        "https://spool-local.invalid/notify/clear?profile_id={}&job_id={}",
+        percent_encode_query_value(profile_id),
+        percent_encode_query_value(job_id),
+    )
+}
+
+/// Builds the internal URI to dismiss all notifications belonging to `profile_id`.
+#[must_use]
+pub(crate) fn notify_clear_profile_action_url(profile_id: &str) -> String {
+    format!(
+        "https://spool-local.invalid/notify/clear_profile?profile_id={}",
+        percent_encode_query_value(profile_id),
+    )
+}
+
+/// Builds the internal URI to reconcile stranded progress notifications for `profile_id`.
+#[must_use]
+pub(crate) fn notify_reconcile_action_url(profile_id: &str, active_job_ids: &[&str]) -> String {
+    let active = active_job_ids
+        .iter()
+        .map(|id| percent_encode_query_value(id))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "https://spool-local.invalid/notify/reconcile?profile_id={}&active_jobs={active}",
+        percent_encode_query_value(profile_id),
+    )
+}
+
+/// Builds the internal URI acknowledging that notification action `seq` has been dispatched.
+#[must_use]
+pub(crate) fn notify_ack_action_url(seq: u64) -> String {
+    format!("https://spool-local.invalid/notify/ack?seq={seq}")
+}
+
+/// Default profile identifier for the built-in local Termux / loopback sandbox.
+pub(crate) const LOCAL_PROFILE_ID: &str = "local";
+
+/// Default display name for the built-in local sandbox profile.
+pub(crate) const LOCAL_PROFILE_NAME: &str = "This Phone";
+
+/// Default profile identifier used when migrating a legacy custom endpoint.
+pub(crate) const MIGRATED_REMOTE_PROFILE_ID: &str = "remote";
+
 /// Builds the internal action URI intercepted by `SpoolActivity` to save an exported file into
 /// the device gallery or music collection via `MediaStore`.
 #[must_use]
@@ -62,6 +153,18 @@ pub(crate) fn media_open_action_url(file_name: &str, mime: &str) -> String {
         percent_encode_query_value(file_name),
         percent_encode_query_value(mime),
     )
+}
+
+/// Builds the direct HTTP stream URL for a library media item on the active sandbox.
+#[must_use]
+pub(crate) fn media_stream_url(endpoint: &str, id: spool_protocol::MediaId) -> String {
+    format!("{}/v1/media/{id}/file", endpoint.trim_end_matches('/'))
+}
+
+/// Builds the direct HTTP stream URL for a saved clip on the active sandbox.
+#[must_use]
+pub(crate) fn clip_stream_url(endpoint: &str, id: spool_protocol::ClipId) -> String {
+    format!("{}/v1/clips/{id}/file", endpoint.trim_end_matches('/'))
 }
 
 /// Percent-encodes a query-string parameter value per RFC 3986 unreserved characters.
@@ -185,6 +288,40 @@ impl AppearanceMode {
     }
 }
 
+/// Named connection profile for a `spool serve` sandbox.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SandboxProfile {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) endpoint_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bearer_token: Option<String>,
+}
+
+impl fmt::Debug for SandboxProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SandboxProfile")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("endpoint_url", &self.endpoint_url)
+            .field("has_bearer_token", &self.bearer_token.is_some())
+            .finish()
+    }
+}
+
+impl SandboxProfile {
+    /// Returns the built-in local loopback profile (`This Phone`).
+    #[must_use]
+    pub(crate) fn local_default() -> Self {
+        Self {
+            id: LOCAL_PROFILE_ID.to_owned(),
+            name: LOCAL_PROFILE_NAME.to_owned(),
+            endpoint_url: DEFAULT_ENDPOINT.to_owned(),
+            bearer_token: None,
+        }
+    }
+}
+
 /// Persisted connection and UI settings for talking to a `spool serve` sandbox.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SandboxConfig {
@@ -201,6 +338,14 @@ pub(crate) struct SandboxConfig {
     pub(crate) auto_grab_on_share: bool,
     #[serde(default)]
     pub(crate) auto_transcribe_on_grab: bool,
+    #[serde(default)]
+    pub(crate) notification_permission_requested: bool,
+    #[serde(default)]
+    pub(crate) last_handled_action_seq: u64,
+    #[serde(default)]
+    pub(crate) profiles: Vec<SandboxProfile>,
+    #[serde(default)]
+    pub(crate) active_profile_id: String,
 }
 
 impl fmt::Debug for SandboxConfig {
@@ -213,6 +358,13 @@ impl fmt::Debug for SandboxConfig {
             .field("manual_termux_mode", &self.manual_termux_mode)
             .field("auto_grab_on_share", &self.auto_grab_on_share)
             .field("auto_transcribe_on_grab", &self.auto_transcribe_on_grab)
+            .field(
+                "notification_permission_requested",
+                &self.notification_permission_requested,
+            )
+            .field("last_handled_action_seq", &self.last_handled_action_seq)
+            .field("profiles", &self.profiles)
+            .field("active_profile_id", &self.active_profile_id)
             .finish()
     }
 }
@@ -227,7 +379,100 @@ impl Default for SandboxConfig {
             manual_termux_mode: false,
             auto_grab_on_share: false,
             auto_transcribe_on_grab: false,
+            notification_permission_requested: false,
+            last_handled_action_seq: 0,
+            profiles: vec![SandboxProfile::local_default()],
+            active_profile_id: LOCAL_PROFILE_ID.to_owned(),
         }
+    }
+}
+
+impl SandboxConfig {
+    /// Ensures the built-in local profile always exists, migrates legacy custom endpoints,
+    /// and keeps `active_profile_id` valid.
+    pub(crate) fn ensure_profiles(&mut self) {
+        let had_profiles = !self.profiles.is_empty();
+        // Normalise and deduplicate saved profiles by id.
+        let mut seen = std::collections::HashSet::new();
+        let mut cleaned = Vec::with_capacity(self.profiles.len().max(1));
+        for mut profile in std::mem::take(&mut self.profiles) {
+            let id = profile.id.trim().to_owned();
+            if id.is_empty() || !seen.insert(id.clone()) {
+                continue;
+            }
+            profile.id = id;
+            let trimmed_name = profile.name.trim();
+            profile.name = if profile.id == LOCAL_PROFILE_ID {
+                LOCAL_PROFILE_NAME.to_owned()
+            } else if trimmed_name.is_empty() {
+                "Sandbox".to_owned()
+            } else {
+                trimmed_name.to_owned()
+            };
+            profile.endpoint_url = normalize_endpoint(&profile.endpoint_url)
+                .unwrap_or_else(|_| DEFAULT_ENDPOINT.to_owned());
+            profile.bearer_token = profile
+                .bearer_token
+                .as_deref()
+                .and_then(|t| normalize_token(t).ok().flatten());
+            cleaned.push(profile);
+        }
+        self.profiles = cleaned;
+
+        if !self.profiles.iter().any(|p| p.id == LOCAL_PROFILE_ID) {
+            let mut local = SandboxProfile::local_default();
+            if !had_profiles && self.endpoint_url == DEFAULT_ENDPOINT {
+                local.bearer_token = self
+                    .bearer_token
+                    .as_deref()
+                    .and_then(|t| normalize_token(t).ok().flatten());
+            }
+            self.profiles.insert(0, local);
+        }
+
+        if !had_profiles && self.endpoint_url != DEFAULT_ENDPOINT {
+            let remote_id = MIGRATED_REMOTE_PROFILE_ID.to_owned();
+            if !self.profiles.iter().any(|p| p.id == remote_id) {
+                self.profiles.push(SandboxProfile {
+                    id: remote_id.clone(),
+                    name: "Remote Host".to_owned(),
+                    endpoint_url: self.endpoint_url.clone(),
+                    bearer_token: self.bearer_token.clone(),
+                });
+            }
+            self.active_profile_id = remote_id;
+            return;
+        }
+
+        if self.active_profile_id.trim().is_empty()
+            || !self.profiles.iter().any(|p| p.id == self.active_profile_id)
+        {
+            if let Some(matched) = self
+                .profiles
+                .iter()
+                .find(|p| p.endpoint_url == self.endpoint_url)
+            {
+                self.active_profile_id = matched.id.clone();
+            } else {
+                self.active_profile_id = LOCAL_PROFILE_ID.to_owned();
+            }
+        }
+    }
+
+    /// Returns the currently active sandbox profile.
+    #[must_use]
+    pub(crate) fn active_profile(&self) -> Option<&SandboxProfile> {
+        self.profiles
+            .iter()
+            .find(|p| p.id == self.active_profile_id)
+            .or_else(|| self.profiles.first())
+    }
+
+    /// Display name for the active sandbox profile.
+    #[must_use]
+    pub(crate) fn active_profile_name(&self) -> &str {
+        self.active_profile()
+            .map_or(LOCAL_PROFILE_NAME, |p| p.name.as_str())
     }
 }
 
@@ -451,7 +696,7 @@ pub(crate) fn load_config(path: &Path) -> SandboxConfig {
         .bearer_token
         .as_deref()
         .and_then(|t| normalize_token(t).ok().flatten());
-    SandboxConfig {
+    let mut cfg = SandboxConfig {
         endpoint_url,
         bearer_token,
         appearance: decoded.appearance,
@@ -459,7 +704,13 @@ pub(crate) fn load_config(path: &Path) -> SandboxConfig {
         manual_termux_mode: decoded.manual_termux_mode,
         auto_grab_on_share: decoded.auto_grab_on_share,
         auto_transcribe_on_grab: decoded.auto_transcribe_on_grab,
-    }
+        notification_permission_requested: decoded.notification_permission_requested,
+        last_handled_action_seq: decoded.last_handled_action_seq,
+        profiles: decoded.profiles,
+        active_profile_id: decoded.active_profile_id,
+    };
+    cfg.ensure_profiles();
+    cfg
 }
 
 /// Atomically writes `config` to `path` via a sibling temporary file and rename.

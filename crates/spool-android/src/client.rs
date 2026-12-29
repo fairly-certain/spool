@@ -10,11 +10,12 @@ use rune_http::{BodyReader, Client, ClientConfig, Method, ProxyConfig, Request};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use spool_protocol::{
-    ApiClearQueueResponse, ApiClipRequest, ApiClipResponse, ApiDeleteResponse, ApiDoctorResponse,
-    ApiDoctorUpdateResponse, ApiErrorBody, ApiGrabRequest, ApiHealthResponse, ApiJobResponse,
-    ApiLibraryResponse, ApiMediaDetailResponse, ApiPlaylistGrabRequest, ApiPlaylistGrabResponse,
-    ApiProbeRequest, ApiQueueResponse, ApiShutdownResponse, ApiTranscriptRequest,
-    ApiTranscriptResponse, ClipId, JobId, MediaId, MediaProbe,
+    ApiClearQueueResponse, ApiClipRequest, ApiClipResponse, ApiCookieImportRequest,
+    ApiCookieStatusResponse, ApiDeleteResponse, ApiDoctorResponse, ApiDoctorUpdateResponse,
+    ApiErrorBody, ApiGrabRequest, ApiHealthResponse, ApiJobResponse, ApiLibraryResponse,
+    ApiMediaDetailResponse, ApiPlaylistGrabRequest, ApiPlaylistGrabResponse, ApiProbeRequest,
+    ApiQueueResponse, ApiShutdownResponse, ApiTranscriptRequest, ApiTranscriptResponse, ClipId,
+    JobId, MediaId, MediaProbe,
 };
 
 #[cfg(test)]
@@ -331,6 +332,28 @@ impl SpoolClient {
     ) -> Result<ApiTranscriptResponse, ClientError> {
         let path = format!("/v1/library/{id}/transcript");
         self.post_json(&self.slow, &path, req)
+    }
+
+    /// Calls `GET /v1/cookies`.
+    pub(crate) fn cookies_status(&self) -> Result<ApiCookieStatusResponse, ClientError> {
+        self.get_json("/v1/cookies")
+    }
+
+    /// Calls `POST /v1/cookies/import`.
+    pub(crate) fn import_cookies(
+        &self,
+        cookies_txt: &str,
+    ) -> Result<ApiCookieStatusResponse, ClientError> {
+        let req = ApiCookieImportRequest {
+            cookies_txt: cookies_txt.to_owned(),
+        };
+        self.post_json(&self.fast, "/v1/cookies/import", &req)
+    }
+
+    /// Calls `DELETE /v1/cookies`.
+    pub(crate) fn clear_cookies(&self) -> Result<ApiCookieStatusResponse, ClientError> {
+        let req = self.request(Method::Delete, "/v1/cookies");
+        Self::send_json(&self.fast, &req)
     }
 
     /// Calls `POST /v1/library/{id}/clip`.

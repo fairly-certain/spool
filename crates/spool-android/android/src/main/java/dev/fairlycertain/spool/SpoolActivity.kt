@@ -1,11 +1,13 @@
 package dev.fairlycertain.spool
 
+import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.util.TypedValue
@@ -41,11 +43,19 @@ class SpoolActivity : RuneActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         TermuxHostStatusStore.refreshHostFacts(this)
+        TermuxHostStatusStore.setAppInBackground(this, false)
+        handleNotificationActionIntent(intent)
         TermuxBootstrapManager.refreshLocalPortStatusAsync(this)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleNotificationActionIntent(intent)
     }
 
     override fun onResume() {
         super.onResume()
+        TermuxHostStatusStore.setAppInBackground(this, false)
         val facts = TermuxHostStatusStore.refreshHostFacts(this)
         if (facts.termuxHasRunCommand && facts.termuxPermissionGranted) {
             Thread({
@@ -64,11 +74,13 @@ class SpoolActivity : RuneActivity() {
 
     override fun onPause() {
         super.onPause()
+        TermuxHostStatusStore.setAppInBackground(this, true)
         clearClipboardUrl()
     }
 
     override fun onStop() {
         super.onStop()
+        TermuxHostStatusStore.setAppInBackground(this, true)
         clearClipboardUrl()
     }
 
@@ -134,6 +146,10 @@ class SpoolActivity : RuneActivity() {
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_NOTIFICATIONS_PERMISSION) {
+            TermuxHostStatusStore.refreshHostFacts(this)
+            return
+        }
         if (requestCode != REQUEST_TERMUX_PERMISSION) {
             return
         }
@@ -202,6 +218,49 @@ class SpoolActivity : RuneActivity() {
                 mimeParam = uri.getQueryParameter("mime"),
                 launch = { chooser -> super.startActivity(chooser) },
             )
+            "/notify/request" -> requestNotificationPermission()
+            "/notify/progress" -> SpoolNotificationManager.showProgress(
+                context = this,
+                profileId = uri.getQueryParameter("profile_id"),
+                jobId = uri.getQueryParameter("job_id").orEmpty(),
+                title = uri.getQueryParameter("title").orEmpty(),
+                percent = uri.getQueryParameter("percent")?.trim()?.toIntOrNull(),
+                stage = uri.getQueryParameter("stage"),
+            )
+            "/notify/complete" -> SpoolNotificationManager.showComplete(
+                context = this,
+                profileId = uri.getQueryParameter("profile_id"),
+                jobId = uri.getQueryParameter("job_id").orEmpty(),
+                mediaId = uri.getQueryParameter("media_id"),
+                title = uri.getQueryParameter("title").orEmpty(),
+            )
+            "/notify/clear" -> SpoolNotificationManager.clearJob(
+                context = this,
+                profileId = uri.getQueryParameter("profile_id"),
+                jobId = uri.getQueryParameter("job_id").orEmpty(),
+            )
+            "/notify/clear_profile" -> SpoolNotificationManager.clearProfileProgress(
+                context = this,
+                profileId = uri.getQueryParameter("profile_id"),
+            )
+            "/notify/reconcile" -> {
+                val activeJobs = uri.getQueryParameter("active_jobs")
+                    ?.split(',')
+                    ?.mapNotNull { it.trim().takeIf { id -> id.isNotEmpty() } }
+                    ?.toSet()
+                    ?: emptySet()
+                SpoolNotificationManager.reconcileActiveProgress(
+                    context = this,
+                    profileId = uri.getQueryParameter("profile_id"),
+                    activeJobIds = activeJobs,
+                )
+            }
+            "/notify/ack" -> {
+                val seq = uri.getQueryParameter("seq")?.trim()?.toLongOrNull()
+                if (seq != null && seq > 0L) {
+                    TermuxHostStatusStore.ackPendingActions(this, seq)
+                }
+            }
             else -> return false
         }
         return true
@@ -374,6 +433,51 @@ class SpoolActivity : RuneActivity() {
         }
     }
 
+    private fun requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                REQUEST_NOTIFICATIONS_PERMISSION,
+            )
+        } else {
+            TermuxHostStatusStore.refreshHostFacts(this)
+        }
+    }
+
+    private fun handleNotificationActionIntent(intent: Intent?) {
+        if (intent == null) {
+            return
+        }
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
+            return
+        }
+        val rawKind = intent.getStringExtra(SpoolNotificationManager.EXTRA_NOTIF_ACTION) ?: return
+        val kind = rawKind.trim().lowercase(Locale.ROOT)
+        val profileId = intent.getStringExtra(SpoolNotificationManager.EXTRA_NOTIF_PROFILE_ID)
+        val jobId = intent.getStringExtra(SpoolNotificationManager.EXTRA_NOTIF_JOB_ID)
+        val mediaId = intent.getStringExtra(SpoolNotificationManager.EXTRA_NOTIF_MEDIA_ID)
+        val notifTag = intent.getStringExtra(SpoolNotificationManager.EXTRA_NOTIF_TAG)
+        val notifId = intent.getIntExtra(SpoolNotificationManager.EXTRA_NOTIF_ID, -1)
+
+        intent.removeExtra(SpoolNotificationManager.EXTRA_NOTIF_ACTION)
+        intent.removeExtra(SpoolNotificationManager.EXTRA_NOTIF_PROFILE_ID)
+        intent.removeExtra(SpoolNotificationManager.EXTRA_NOTIF_JOB_ID)
+        intent.removeExtra(SpoolNotificationManager.EXTRA_NOTIF_MEDIA_ID)
+        intent.removeExtra(SpoolNotificationManager.EXTRA_NOTIF_TAG)
+        intent.removeExtra(SpoolNotificationManager.EXTRA_NOTIF_ID)
+
+        if (kind !in SpoolNotificationManager.VALID_ACTIONS) {
+            return
+        }
+        if (notifId > 0) {
+            SpoolNotificationManager.cancelByTagAndId(this, notifTag, notifId)
+        }
+        TermuxHostStatusStore.recordPendingAction(this, kind, profileId, jobId, mediaId)
+    }
+
     private fun clearClipboardUrl() {
         if (TermuxHostStatusStore.snapshot().clipboardUrl == null) {
             return
@@ -445,6 +549,7 @@ class SpoolActivity : RuneActivity() {
     companion object {
         private const val INTERNAL_HOST = "spool-local.invalid"
         private const val REQUEST_TERMUX_PERMISSION = 0x5350
+        private const val REQUEST_NOTIFICATIONS_PERMISSION = 0x5351
         private const val FDROID_TERMUX_URL = "https://f-droid.org/packages/com.termux/"
         private const val TERMUX_RELEASES_LATEST_URL = "https://github.com/termux/termux-app/releases/latest"
 
