@@ -424,6 +424,15 @@ fn media_details(
         .child(detail_kv("URL", &item.url, false, p))
         .child(detail_kv("Saved to", &item.file_path, true, p));
 
+    if !item.chapters.is_empty() {
+        details = details.child(detail_kv(
+            "Chapters",
+            &item.chapters.len().to_string(),
+            false,
+            p,
+        ));
+    }
+
     if clip_count > 0 {
         details = details.child(detail_kv("Clips", &clip_count.to_string(), false, p));
     }

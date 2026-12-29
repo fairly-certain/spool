@@ -556,6 +556,8 @@ struct HttpError {
     reason: &'static str,
     code: &'static str,
     message: String,
+    hint: Option<String>,
+    retryable: Option<bool>,
     www_authenticate: bool,
     content_range: Option<String>,
 }
@@ -572,9 +574,17 @@ impl HttpError {
             reason,
             code,
             message: message.into(),
+            hint: None,
+            retryable: None,
             www_authenticate: false,
             content_range: None,
         }
+    }
+
+    fn with_hint(mut self, hint: Option<String>, retryable: Option<bool>) -> Self {
+        self.hint = hint;
+        self.retryable = retryable;
+        self
     }
 
     fn bad_request(message: impl Into<String>) -> Self {
@@ -1345,12 +1355,14 @@ fn handle_doctor(stream: &mut TcpStream, state: &SharedState) -> Result<(), Http
     let report = ToolDoctor::standard().probe_all();
     let all_available = report.all_available();
     state.tools_ready.store(all_available, Ordering::Relaxed);
-    if let Ok(store) = open_store(state) {
-        drop(store.record_tool_statuses(&report.tools));
-    }
+    let cookies = open_ops(state).ok().map(|ops| {
+        drop(ops.store.record_tool_statuses(&report.tools));
+        ops.cookies_status()
+    });
     let payload = ApiDoctorResponse {
         all_available,
         tools: report.tools,
+        cookies,
     };
     write_json_response(stream, 200, "OK", &payload)
 }
@@ -1379,6 +1391,7 @@ fn handle_doctor_update(stream: &mut TcpStream, state: &SharedState) -> Result<(
         doctor: ApiDoctorResponse {
             all_available,
             tools: outcome.tools,
+            cookies: Some(outcome.cookies),
         },
     };
     write_json_response(stream, 200, "OK", &payload)
@@ -1866,7 +1879,14 @@ fn handle_grab_playlist(
     let doctor = ToolDoctor::standard();
     let Some(yt_dlp) = doctor.resolve_binary(ToolKind::YtDlp) else {
         return Err(HttpError::service_unavailable(
-            "yt-dlp not found in search paths; run `spool doctor`",
+            "yt-dlp not found in search paths; run `spool doctor --update`",
+        )
+        .with_hint(
+            Some(
+                "Run `spool doctor --update` or POST /v1/doctor/update to install managed yt-dlp."
+                    .to_owned(),
+            ),
+            Some(true),
         ));
     };
 
@@ -2086,6 +2106,19 @@ fn handle_probe(
     let probe: MediaProbe = ops
         .probe(&payload.url, None, None)
         .map_err(ops_err_to_http)?;
+    // Backfill persisted chapters/external_id on any matching legacy media item.
+    if (!probe.chapters.is_empty() || probe.id.is_some())
+        && let Ok(Some(existing)) = ops
+            .store
+            .find_media_by_url(payload.url.trim())
+            .or_else(|_| ops.store.find_media_by_url(&probe.url))
+        && (existing.chapters.is_empty() || existing.external_id.is_none())
+    {
+        drop(
+            ops.store
+                .update_media_chapters(existing.id, probe.id.as_deref(), &probe.chapters),
+        );
+    }
     write_json_response(stream, 200, "OK", &probe)
 }
 
@@ -2133,20 +2166,24 @@ fn search_media(
     let mut transcript_hits = Vec::new();
 
     let hits = store
-        .search_transcripts(query, limit)
+        .search_library(query, limit)
         .map_err(|err| store_err_to_http(&err))?;
     for hit in hits {
-        let timestamp_ms = store
-            .get_transcript(hit.media_id, Some(&hit.language))
-            .ok()
-            .flatten()
-            .or_else(|| store.get_transcript(hit.media_id, None).ok().flatten())
-            .and_then(|record| find_matching_timestamp_ms(&record.segments, query, &hit.snippet));
-        transcript_hits.push(ApiTranscriptHit {
-            media_id: hit.media_id,
-            snippet: hit.snippet,
-            timestamp_ms,
-        });
+        if hit.match_source.as_deref() != Some("metadata") {
+            let timestamp_ms = store
+                .get_transcript(hit.media_id, Some(&hit.language))
+                .ok()
+                .flatten()
+                .or_else(|| store.get_transcript(hit.media_id, None).ok().flatten())
+                .and_then(|record| {
+                    find_matching_timestamp_ms(&record.segments, query, &hit.snippet)
+                });
+            transcript_hits.push(ApiTranscriptHit {
+                media_id: hit.media_id,
+                snippet: hit.snippet,
+                timestamp_ms,
+            });
+        }
 
         if seen.contains(&hit.media_id) {
             continue;
@@ -2339,7 +2376,10 @@ fn handle_library_transcript(
             language,
             format: TranscriptFormat::Json,
             max_chars: None,
+            offset_chars: None,
+            after_ms: None,
             range: None,
+            chapter: None,
             cookie_override: None,
             refresh: payload.refresh,
             from_audio: false,
@@ -3051,6 +3091,8 @@ fn write_error_response(
     let body = ApiErrorBody {
         error: err.message.clone(),
         code: err.code.to_owned(),
+        hint: err.hint.clone(),
+        retryable: err.retryable,
     };
     let encoded = serde_json::to_vec(&body)
         .unwrap_or_else(|_| br#"{"error":"internal error","code":"internal_error"}"#.to_vec());
@@ -3095,7 +3137,8 @@ fn store_err_to_http(err: &StoreError) -> HttpError {
 }
 
 fn ops_err_to_http(err: OpsError) -> HttpError {
-    match err {
+    let structured = err.to_structured();
+    let http = match err {
         OpsError::Core(core_err) => HttpError::bad_request(core_err.to_string()),
         OpsError::InvalidArgument(msg) | OpsError::Engine(EngineError::InvalidArgument(msg)) => {
             HttpError::bad_request(msg)
@@ -3113,7 +3156,8 @@ fn ops_err_to_http(err: OpsError) -> HttpError {
         }
         OpsError::Engine(engine_err) => HttpError::internal(engine_err.to_string()),
         OpsError::Io(io_err) => HttpError::internal(io_err.to_string()),
-    }
+    };
+    http.with_hint(structured.hint, structured.retryable)
 }
 
 fn worker_loop(state: &SharedState) {
@@ -3378,9 +3422,23 @@ fn run_grab_job(state: &SharedState, job_id: JobId, cancel: &AtomicBool) {
         let codec = ffmpeg_path
             .as_deref()
             .and_then(|ffmpeg| spool_engine::probe_media_codec(ffmpeg, Path::new(path_str), None));
+        let resolved_external_id = outcome
+            .probe
+            .as_ref()
+            .and_then(|p| p.id.clone())
+            .or_else(|| outcome.meta.as_ref().and_then(|m| m.external_id.clone()));
+        let resolved_chapters = if outcome.chapters.is_empty() {
+            outcome
+                .probe
+                .as_ref()
+                .map_or_else(Vec::new, |p| p.chapters.clone())
+        } else {
+            outcome.chapters
+        };
         let media = MediaRecord {
             id: MediaId::new(),
             url: url.as_str().to_owned(),
+            external_id: resolved_external_id,
             title: resolved_title.to_owned(),
             uploader: resolved_uploader.map(str::to_owned),
             duration_seconds: resolved_duration,
@@ -3388,6 +3446,7 @@ fn run_grab_job(state: &SharedState, job_id: JobId, cancel: &AtomicBool) {
             codec,
             size_bytes: meta.len(),
             thumbnail_path,
+            chapters: resolved_chapters,
             created_at_ms: now_ms(),
         };
         if let Err(err) = store.insert_media(&media) {
@@ -3426,7 +3485,10 @@ fn run_grab_job(state: &SharedState, job_id: JobId, cancel: &AtomicBool) {
                 language: "en",
                 format: TranscriptFormat::Json,
                 max_chars: None,
+                offset_chars: None,
+                after_ms: None,
                 range: None,
+                chapter: None,
                 cookie_override: None,
                 refresh: false,
                 from_audio: false,
@@ -3543,6 +3605,7 @@ mod tests {
         MediaRecord {
             id,
             url: format!("https://example.com/watch?v={id}"),
+            external_id: None,
             title: title.to_owned(),
             uploader: Some("Channel".to_owned()),
             duration_seconds: Some(120),
@@ -3550,6 +3613,7 @@ mod tests {
             codec: Some("h264".to_owned()),
             size_bytes: 11,
             thumbnail_path: None,
+            chapters: Vec::new(),
             created_at_ms: now_ms(),
         }
     }

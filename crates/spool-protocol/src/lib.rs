@@ -857,6 +857,208 @@ pub struct MediaProbe {
     pub subtitle_languages: Vec<String>,
 }
 
+/// Compact probe summary tailored for agent context budgets and quick inspection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaProbeSummary {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uploader: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chapters: Vec<Chapter>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_resolutions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub video_codecs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_codecs: Vec<String>,
+    pub format_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subtitle_languages: Vec<String>,
+    pub total_subtitle_languages: usize,
+}
+
+fn normalize_codec_family(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "none" {
+        return None;
+    }
+    if lower.starts_with("av01") || lower == "av1" {
+        Some("av1")
+    } else if lower.starts_with("vp09") || lower == "vp9" {
+        Some("vp9")
+    } else if lower.starts_with("vp8") {
+        Some("vp8")
+    } else if lower.starts_with("avc1") || lower == "h264" || lower == "x264" {
+        Some("h264")
+    } else if lower.starts_with("hvc1")
+        || lower.starts_with("hev1")
+        || lower == "hevc"
+        || lower == "h265"
+    {
+        Some("hevc")
+    } else if lower.starts_with("mp4a") || lower == "aac" {
+        Some("aac")
+    } else if lower.starts_with("opus") {
+        Some("opus")
+    } else if lower.starts_with("mp3") || lower == "mp4a.69" {
+        Some("mp3")
+    } else if lower.starts_with("flac") {
+        Some("flac")
+    } else if lower.starts_with("vorbis") {
+        Some("vorbis")
+    } else {
+        None
+    }
+}
+
+fn parse_resolution_height(res: &str) -> Option<(u64, u64)> {
+    let (w_raw, h_raw) = res.split_once('x')?;
+    let w = w_raw.trim().parse::<u64>().ok()?;
+    let h = h_raw.trim().parse::<u64>().ok()?;
+    Some((w, h))
+}
+
+impl MediaProbe {
+    /// Produces a compact summary omitting verbose raw format rows and auto-translated subtitle bloat.
+    #[must_use]
+    pub fn to_summary(&self) -> MediaProbeSummary {
+        let mut res_pairs: Vec<(u64, u64, String)> = Vec::new();
+        let mut vcodecs: Vec<String> = Vec::new();
+        let mut acodecs: Vec<String> = Vec::new();
+
+        for fmt in &self.formats {
+            if fmt.ext.eq_ignore_ascii_case("mhtml") {
+                continue;
+            }
+            if let Some(ref res) = fmt.resolution
+                && let Some((w, h)) = parse_resolution_height(res)
+                && w >= 200
+                && h >= 140
+                && !res_pairs.iter().any(|(_, _, existing)| existing == res)
+            {
+                res_pairs.push((h, w, res.clone()));
+            }
+            if let Some(ref vc) = fmt.vcodec {
+                let family = normalize_codec_family(vc).map_or_else(
+                    || {
+                        let trimmed = vc.trim();
+                        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                            None
+                        } else {
+                            Some(trimmed.to_owned())
+                        }
+                    },
+                    |f| Some(f.to_owned()),
+                );
+                if let Some(name) = family
+                    && !vcodecs.contains(&name)
+                {
+                    vcodecs.push(name);
+                }
+            }
+            if let Some(ref ac) = fmt.acodec {
+                let family = normalize_codec_family(ac).map_or_else(
+                    || {
+                        let trimmed = ac.trim();
+                        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                            None
+                        } else {
+                            Some(trimmed.to_owned())
+                        }
+                    },
+                    |f| Some(f.to_owned()),
+                );
+                if let Some(name) = family
+                    && !acodecs.contains(&name)
+                {
+                    acodecs.push(name);
+                }
+            }
+        }
+
+        res_pairs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let available_resolutions: Vec<String> =
+            res_pairs.into_iter().take(8).map(|(_, _, s)| s).collect();
+
+        let total_subtitle_languages = self.subtitle_languages.len();
+        let subtitle_languages = if total_subtitle_languages <= 12 {
+            self.subtitle_languages.clone()
+        } else {
+            let mut primary: Vec<String> = Vec::new();
+            for lang in &self.subtitle_languages {
+                if let Some(base) = lang.strip_suffix("-orig") {
+                    if self.subtitle_languages.iter().any(|l| l == base)
+                        && !primary.iter().any(|p| p == base)
+                    {
+                        primary.push(base.to_owned());
+                    }
+                    if !primary.contains(lang) {
+                        primary.push(lang.clone());
+                    }
+                }
+            }
+            if primary.is_empty() {
+                for preferred in ["en", "en-US", "en-GB"] {
+                    if self.subtitle_languages.iter().any(|l| l == preferred)
+                        && !primary.iter().any(|p| p == preferred)
+                    {
+                        primary.push(preferred.to_owned());
+                    }
+                }
+            }
+            if primary.is_empty() {
+                primary.extend(self.subtitle_languages.iter().take(6).cloned());
+            }
+            primary
+        };
+
+        MediaProbeSummary {
+            url: self.url.clone(),
+            id: self.id.clone(),
+            title: self.title.clone(),
+            uploader: self.uploader.clone(),
+            duration_seconds: self.duration_seconds,
+            thumbnail_url: self.thumbnail_url.clone(),
+            chapters: self.chapters.clone(),
+            available_resolutions,
+            video_codecs: vcodecs,
+            audio_codecs: acodecs,
+            format_count: self.formats.len(),
+            subtitle_languages,
+            total_subtitle_languages,
+        }
+    }
+}
+
+/// Metadata for a single extracted keyframe image.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameEntry {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapter: Option<String>,
+}
+
+/// Machine-readable structured error payload for CLI `--json` and MCP tool errors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuredError {
+    pub ok: bool,
+    pub code: String,
+    pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
+}
+
 /// Single cleaned, timestamped subtitle/transcript segment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptSegment {
@@ -899,6 +1101,8 @@ pub struct JobRecord {
 pub struct MediaRecord {
     pub id: MediaId,
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
     pub title: String,
     pub uploader: Option<String>,
     pub duration_seconds: Option<u64>,
@@ -907,6 +1111,8 @@ pub struct MediaRecord {
     pub size_bytes: u64,
     #[serde(default)]
     pub thumbnail_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chapters: Vec<Chapter>,
     pub created_at_ms: i64,
 }
 
@@ -930,13 +1136,15 @@ pub struct TranscriptRecord {
     pub created_at_ms: i64,
 }
 
-/// Ranked FTS5 search hit across cached transcripts.
+/// Ranked FTS5 search hit across cached transcripts or library metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptSearchHit {
     pub media_id: MediaId,
     pub title: String,
     pub language: String,
     pub snippet: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_source: Option<String>,
 }
 
 /// Persistent clipped segment derived from a saved media item.
@@ -1154,6 +1362,10 @@ pub const HTTP_API_VERSION: u32 = 1;
 pub struct ApiErrorBody {
     pub error: String,
     pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
 }
 
 /// Response for `GET /v1/health`.
@@ -1172,6 +1384,8 @@ pub struct ApiHealthResponse {
 pub struct ApiDoctorResponse {
     pub all_available: bool,
     pub tools: Vec<ToolStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookies: Option<CookieHealthReport>,
 }
 
 /// Response for `POST /v1/doctor/update`.
@@ -1203,6 +1417,8 @@ pub struct ApiGrabRequest {
     pub output_format: Option<OutputFormat>,
     #[serde(default)]
     pub auto_transcribe: bool,
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// Request body for `POST /v1/grab/playlist`.
@@ -1644,6 +1860,7 @@ mod tests {
         let media = MediaRecord {
             id: media_id,
             url: "https://example.com/watch?v=1".to_owned(),
+            external_id: Some("1".to_owned()),
             title: "Example Video".to_owned(),
             uploader: Some("Channel".to_owned()),
             duration_seconds: Some(180),
@@ -1651,6 +1868,11 @@ mod tests {
             codec: Some("h264".to_owned()),
             size_bytes: 2_048,
             thumbnail_path: Some("/tmp/thumbs/1.img".to_owned()),
+            chapters: vec![Chapter {
+                title: "Intro".to_owned(),
+                start_seconds: 0,
+                end_seconds: Some(30),
+            }],
             created_at_ms: 1_700_000_010_000,
         };
         assert_eq!(
@@ -1683,6 +1905,7 @@ mod tests {
             title: "Example Video".to_owned(),
             language: "en".to_owned(),
             snippet: "...Hello world...".to_owned(),
+            match_source: Some("transcript".to_owned()),
         };
         assert_eq!(
             serde_json::to_string(&hit)
@@ -2115,5 +2338,83 @@ mod tests {
         assert!(!debug.contains(secret));
         assert!(debug.contains("<redacted>"));
         assert!(debug.contains(&format!("bytes: {}", req.cookies_txt.len())));
+    }
+
+    #[test]
+    fn media_probe_to_summary_compacts_formats_and_auto_translated_subs() {
+        let mut langs: Vec<String> = (0..20).map(|i| format!("lang-{i}")).collect();
+        langs.push("en".to_owned());
+        langs.push("en-orig".to_owned());
+        let probe = MediaProbe {
+            url: "https://www.youtube.com/watch?v=u9KNtnCZDMI".to_owned(),
+            id: Some("u9KNtnCZDMI".to_owned()),
+            title: "Learning From Failure".to_owned(),
+            uploader: Some("Media Molecule".to_owned()),
+            duration_seconds: Some(1846),
+            thumbnail_url: Some("https://i.ytimg.com/vi/u9KNtnCZDMI/maxresdefault.jpg".to_owned()),
+            chapters: vec![Chapter {
+                title: "Intro".to_owned(),
+                start_seconds: 0,
+                end_seconds: Some(90),
+            }],
+            formats: vec![
+                FormatDescriptor {
+                    format_id: "sb0".to_owned(),
+                    ext: "mhtml".to_owned(),
+                    resolution: Some("320x180".to_owned()),
+                    vcodec: Some("none".to_owned()),
+                    acodec: Some("none".to_owned()),
+                    filesize_bytes: None,
+                },
+                FormatDescriptor {
+                    format_id: "251".to_owned(),
+                    ext: "webm".to_owned(),
+                    resolution: Some("audio only".to_owned()),
+                    vcodec: Some("none".to_owned()),
+                    acodec: Some("opus".to_owned()),
+                    filesize_bytes: Some(10_000),
+                },
+                FormatDescriptor {
+                    format_id: "136".to_owned(),
+                    ext: "mp4".to_owned(),
+                    resolution: Some("1280x720".to_owned()),
+                    vcodec: Some("avc1.64001F".to_owned()),
+                    acodec: Some("none".to_owned()),
+                    filesize_bytes: Some(100_000),
+                },
+                FormatDescriptor {
+                    format_id: "398".to_owned(),
+                    ext: "mp4".to_owned(),
+                    resolution: Some("1280x720".to_owned()),
+                    vcodec: Some("av01.0.05M.08".to_owned()),
+                    acodec: Some("none".to_owned()),
+                    filesize_bytes: Some(40_000),
+                },
+            ],
+            subtitle_languages: langs,
+        };
+
+        let summary = probe.to_summary();
+        assert_eq!(summary.format_count, 4);
+        assert_eq!(summary.available_resolutions, vec!["1280x720"]);
+        assert_eq!(summary.video_codecs, vec!["h264", "av1"]);
+        assert_eq!(summary.audio_codecs, vec!["opus"]);
+        assert_eq!(summary.total_subtitle_languages, 22);
+        assert_eq!(summary.subtitle_languages, vec!["en", "en-orig"]);
+        assert_eq!(summary.chapters.len(), 1);
+    }
+
+    #[test]
+    fn legacy_media_record_deserializes_without_external_id_or_chapters() {
+        let id = MediaId::new();
+        let raw = format!(
+            r#"{{"id":"{id}","url":"https://example.com/v","title":"Legacy","uploader":null,"duration_seconds":60,"file_path":"/tmp/a.mp4","codec":"h264","size_bytes":100,"thumbnail_path":null,"created_at_ms":1000}}"#
+        );
+        let decoded: Result<MediaRecord, _> = serde_json::from_str(&raw);
+        assert!(decoded.is_ok(), "decode failed: {decoded:?}");
+        if let Ok(record) = decoded {
+            assert_eq!(record.external_id, None);
+            assert!(record.chapters.is_empty());
+        }
     }
 }

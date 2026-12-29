@@ -284,6 +284,50 @@ fn media_inspector(
         )
         .child(Divider::horizontal().build(p.k));
 
+    if !media.chapters.is_empty() {
+        let mut chapters_box = col()
+            .w_full()
+            .gap(METRICS.gap_xs)
+            .child(text("Chapters").font(p.card_title()).color(p.text()));
+        for (idx, ch) in media.chapters.iter().enumerate() {
+            let start = ch.start_seconds;
+            let end = ch
+                .end_seconds
+                .or_else(|| media.chapters.get(idx + 1).map(|next| next.start_seconds))
+                .or(media.duration_seconds);
+            let title_owned = ch.title.clone();
+            let ts_label = format_duration(start);
+            chapters_box = chapters_box.child(
+                row()
+                    .key(format!("inspector-chapter-{idx}"))
+                    .w_full()
+                    .padding(METRICS.pad_xs)
+                    .radius(p.k.radius.sm)
+                    .fill(p.bg_subtle())
+                    .hover_fill(p.bg_elevated())
+                    .border(METRICS.border_w, p.border())
+                    .items_center()
+                    .gap(METRICS.gap_sm)
+                    .on_press(move |s: &mut AppState, _tx: &mut Tx| {
+                        s.select_chapter_for_clip(start, end, &title_owned);
+                    })
+                    .child(pill(&ts_label, p.bg_base(), p.muted(), p))
+                    .child(
+                        text(&ch.title)
+                            .font(p.k.ty.small)
+                            .color(p.text())
+                            .max_lines(1)
+                            .truncate_fade()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    ),
+            );
+        }
+        content = content
+            .child(chapters_box)
+            .child(Divider::horizontal().build(p.k));
+    }
+
     let mut clips_box = col()
         .w_full()
         .gap(METRICS.gap_xs)

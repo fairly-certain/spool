@@ -983,9 +983,19 @@ fn handle_grab<Img>(
                 let codec = ffmpeg_path
                     .as_deref()
                     .and_then(|ffmpeg| probe_media_codec(ffmpeg, file_path, Some(&cancel_flag)));
+                let external_id = final_meta.as_ref().and_then(|m| m.external_id.clone());
+                let chapters = if outcome.chapters.is_empty() {
+                    outcome
+                        .probe
+                        .as_ref()
+                        .map_or_else(Vec::new, |p| p.chapters.clone())
+                } else {
+                    outcome.chapters
+                };
                 let media_record = MediaRecord {
                     id: MediaId::new(),
                     url: url.as_str().to_owned(),
+                    external_id,
                     title,
                     uploader,
                     duration_seconds,
@@ -993,6 +1003,7 @@ fn handle_grab<Img>(
                     codec,
                     size_bytes,
                     thumbnail_path,
+                    chapters,
                     created_at_ms: now_ms(),
                 };
                 match store.insert_media(&media_record) {

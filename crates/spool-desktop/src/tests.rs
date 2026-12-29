@@ -1142,3 +1142,19 @@ fn resolves_enclosing_macos_app_bundle_and_reveals_it() {
         BackendCommand::RevealPath(path) if !path.is_empty()
     ));
 }
+
+#[test]
+fn desktop_inspector_chapters_fill_clip_range_inputs() {
+    let mut state = scene_library_transcript();
+    assert!(!state.media[0].chapters.is_empty());
+    let ch = state.media[0].chapters[1].clone();
+    state.select_chapter_for_clip(ch.start_seconds, ch.end_seconds, &ch.title);
+    assert_eq!(state.clip_from_input.text, "5:20");
+    assert_eq!(state.clip_to_input.text, "13:00");
+    assert!(
+        state
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.contains(&ch.title))
+    );
+}

@@ -89,6 +89,9 @@ enum Command {
     /// Fetch metadata for a URL without downloading media.
     Probe {
         url: String,
+        /// Emit full raw yt-dlp formats and all subtitle languages instead of a compact summary.
+        #[arg(long)]
+        full: bool,
         /// Optional proxy URL or named route (via `SPOOL_ROUTE_<NAME>`).
         #[arg(long)]
         route: Option<String>,
@@ -150,10 +153,22 @@ enum Command {
         /// Offload the grab to a remote provider via `sw`.
         #[arg(long)]
         offload: Option<String>,
+        /// Also fetch and cache subtitles/transcript alongside the downloaded media.
+        #[arg(long)]
+        with_transcript: bool,
+        /// Preferred subtitle language when `--with-transcript` is set.
+        #[arg(long, default_value = "en")]
+        lang: String,
+        /// Force a fresh download even when this URL is already present in the library.
+        #[arg(long)]
+        force: bool,
+        /// Include full raw yt-dlp probe formats and subtitle languages in `--json` output.
+        #[arg(long)]
+        full: bool,
     },
     /// Fetch, display, transcribe, or ingest a cleaned transcript.
     Transcript {
-        /// `MediaId` UUID or HTTP(S) URL.
+        /// `MediaId` UUID, prefix, external video ID, or HTTP(S) URL.
         target: String,
         #[arg(long, default_value = "en")]
         lang: String,
@@ -162,9 +177,21 @@ enum Command {
         /// Maximum number of characters to emit.
         #[arg(long)]
         max_chars: Option<usize>,
+        /// Character offset for paginating long transcripts.
+        #[arg(long)]
+        offset_chars: Option<usize>,
+        /// Only include segments starting at or after this millisecond timestamp.
+        #[arg(long)]
+        after_ms: Option<u64>,
         /// Optional timestamp range filter (START-END).
         #[arg(long)]
         range: Option<String>,
+        /// Optional chapter number (1-based) or title substring filter.
+        #[arg(long)]
+        chapter: Option<String>,
+        /// Write the formatted transcript to a file path instead of stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
         /// Optional browser to read cookies from (overrides saved default).
         #[arg(long, value_enum, conflicts_with_all = ["cookies_file", "no_cookies"])]
         cookies_from_browser: Option<BrowserCookiesArg>,
@@ -312,7 +339,7 @@ enum Command {
     },
     /// Extract bounded JPEG keyframes for vision agents.
     Frames {
-        /// `MediaId` UUID or local media file path.
+        /// `MediaId` UUID, prefix, external ID, URL, or local media file path.
         target: String,
         /// Extract one frame every N seconds.
         #[arg(long)]
@@ -320,6 +347,12 @@ enum Command {
         /// Comma-separated timestamps (SS, MM:SS, or HH:MM:SS).
         #[arg(long, value_delimiter = ',')]
         at: Vec<String>,
+        /// Extract one representative keyframe per stored media chapter.
+        #[arg(long)]
+        chapters: bool,
+        /// Also stitch extracted frames into a single tiled `contact-sheet.jpg`.
+        #[arg(long)]
+        contact_sheet: bool,
         /// Maximum number of extracted frames.
         #[arg(long, default_value_t = 12)]
         max_frames: usize,
@@ -688,6 +721,8 @@ fn format_doctor_cookie_line(report: &CookieHealthReport) -> String {
 enum TranscriptFormatArg {
     Text,
     Timestamped,
+    Paragraphs,
+    Chapters,
     Json,
 }
 
@@ -696,6 +731,8 @@ impl From<TranscriptFormatArg> for TranscriptFormat {
         match value {
             TranscriptFormatArg::Text => Self::Text,
             TranscriptFormatArg::Timestamped => Self::Timestamped,
+            TranscriptFormatArg::Paragraphs => Self::Paragraphs,
+            TranscriptFormatArg::Chapters => Self::Chapters,
             TranscriptFormatArg::Json => Self::Json,
         }
     }
@@ -751,13 +788,13 @@ enum LibraryCommand {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// Full-text search across cached transcripts.
+    /// Full-text search across cached transcripts, titles, uploaders, and IDs.
     Search {
         query: String,
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// Show metadata, clips, and transcript status for a media item.
+    /// Show metadata, chapters, clips, and transcript status for a media item.
     Show { media_id: String },
     /// Remove a media item and its transcripts/clips from the store.
     Rm { media_id: String },
@@ -988,6 +1025,7 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
     match &cli.command {
         Command::Probe {
             url,
+            full,
             route,
             cookies_from_browser,
             cookie_profile,
@@ -1002,21 +1040,45 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
             )?;
             let probe = ops.probe(url, route.as_deref(), cookie_override.as_ref())?;
             if cli.json {
-                write_json_output(&probe)?;
+                if *full {
+                    write_json_output(&probe)?;
+                } else {
+                    write_json_output(&probe.to_summary())?;
+                }
             } else {
-                let mut lines = vec![format!("title: {}", probe.title)];
-                if let Some(uploader) = &probe.uploader {
+                let summary = probe.to_summary();
+                let mut lines = vec![format!("title: {}", summary.title)];
+                if let Some(uploader) = &summary.uploader {
                     lines.push(format!("uploader: {uploader}"));
                 }
-                if let Some(dur) = probe.duration_seconds {
+                if let Some(dur) = summary.duration_seconds {
                     lines.push(format!("duration: {dur}s"));
                 }
-                lines.push(format!("formats: {}", probe.formats.len()));
-                if !probe.subtitle_languages.is_empty() {
+                if !summary.chapters.is_empty() {
+                    lines.push(format!("chapters: {}", summary.chapters.len()));
+                }
+                if summary.available_resolutions.is_empty() {
+                    lines.push(format!("formats: {}", summary.format_count));
+                } else {
                     lines.push(format!(
-                        "subtitles: {}",
-                        probe.subtitle_languages.join(", ")
+                        "resolutions: {} ({} formats)",
+                        summary.available_resolutions.join(", "),
+                        summary.format_count
                     ));
+                }
+                if !summary.subtitle_languages.is_empty() {
+                    if summary.total_subtitle_languages > summary.subtitle_languages.len() {
+                        lines.push(format!(
+                            "subtitles: {} (+{} translated)",
+                            summary.subtitle_languages.join(", "),
+                            summary.total_subtitle_languages - summary.subtitle_languages.len()
+                        ));
+                    } else {
+                        lines.push(format!(
+                            "subtitles: {}",
+                            summary.subtitle_languages.join(", ")
+                        ));
+                    }
                 }
                 write_line(&lines.join("\n"))?;
             }
@@ -1038,6 +1100,10 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
             from_shelf,
             to_shelf,
             offload,
+            with_transcript,
+            lang,
+            force,
+            full,
         } => {
             let cookie_override = resolve_cli_cookie_override(
                 *cookies_from_browser,
@@ -1129,7 +1195,10 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
                     output_dir: output_dir.as_deref(),
                     route: route.as_deref(),
                     cookie_override,
-                    include_full_probe: cli.json,
+                    include_full_probe: *full,
+                    with_transcript: *with_transcript,
+                    transcript_language: lang,
+                    force: *force,
                 })?;
                 if *to_shelf && let Some(ref file_path) = outcome.file_path {
                     SpoolOps::send_text_to_shelf(file_path, "Spool Download")?;
@@ -1138,7 +1207,11 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
                     write_json_output(&outcome)?;
                 } else {
                     let path = outcome.file_path.as_deref().unwrap_or("-");
-                    write_line(&format!("job {} completed -> {path}", outcome.job.id))?;
+                    let suffix = if outcome.reused { " (reused)" } else { "" };
+                    write_line(&format!(
+                        "job {} completed{suffix} -> {path}",
+                        outcome.job.id
+                    ))?;
                 }
                 return Ok(ExitCode::SUCCESS);
             }
@@ -1152,7 +1225,10 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
                 output_dir.as_deref(),
                 route.as_deref(),
                 cookie_override.as_ref(),
-                cli.json,
+                *full,
+                *with_transcript,
+                lang,
+                *force,
                 *concurrency,
             )?;
             let mut completed_paths = Vec::new();
@@ -1166,15 +1242,23 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
                         }
                         if !cli.json {
                             let path = outcome.file_path.as_deref().unwrap_or("-");
-                            write_line(&format!("job {} completed -> {path}", outcome.job.id))?;
+                            let suffix = if outcome.reused { " (reused)" } else { "" };
+                            write_line(&format!(
+                                "job {} completed{suffix} -> {path}",
+                                outcome.job.id
+                            ))?;
                         }
                         json_results.push(serde_json::json!({
                             "url": url,
                             "ok": true,
+                            "reused": outcome.reused,
                             "job": outcome.job,
                             "media": outcome.media,
                             "file_path": outcome.file_path,
                             "probe": outcome.probe,
+                            "probe_summary": outcome.probe_summary,
+                            "transcript": outcome.transcript,
+                            "transcript_error": outcome.transcript_error,
                         }));
                     }
                     Err(err) => {
@@ -1182,10 +1266,14 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
                         if !cli.json {
                             eprintln!("spool: {url}: {err}");
                         }
+                        let structured = err.to_structured();
                         json_results.push(serde_json::json!({
                             "url": url,
                             "ok": false,
-                            "error": err.to_string(),
+                            "code": structured.code,
+                            "error": structured.error,
+                            "hint": structured.hint,
+                            "retryable": structured.retryable,
                         }));
                     }
                 }
@@ -1209,7 +1297,11 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
             lang,
             format,
             max_chars,
+            offset_chars,
+            after_ms,
             range,
+            chapter,
+            out,
             cookies_from_browser,
             cookie_profile,
             cookies_file,
@@ -1227,14 +1319,21 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
                 cookies_file.as_deref(),
                 *no_cookies,
             )?;
-            let outcome = if let Some(ingest_path) = ingest.as_deref() {
-                if *refresh || *from_audio || range.is_some() || transcriber.is_some() {
+            let mut outcome = if let Some(ingest_path) = ingest.as_deref() {
+                if *refresh
+                    || *from_audio
+                    || range.is_some()
+                    || chapter.is_some()
+                    || offset_chars.is_some()
+                    || after_ms.is_some()
+                    || transcriber.is_some()
+                {
                     return Err(OpsError::InvalidArgument(
-                        "--ingest cannot be combined with --refresh, --from-audio, --transcriber, or --range"
+                        "--ingest cannot be combined with --refresh, --from-audio, --transcriber, --range, --chapter, --offset-chars, or --after-ms"
                             .to_owned(),
                     ));
                 }
-                let media_id = parse_media_id(target)?;
+                let media_id = ops.resolve_media_id(target)?;
                 let raw_input = read_ingest_input(ingest_path)?;
                 ops.transcript_ingest(
                     media_id,
@@ -1251,7 +1350,10 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
                     language: lang,
                     format: (*format).into(),
                     max_chars: *max_chars,
+                    offset_chars: *offset_chars,
+                    after_ms: *after_ms,
                     range: range_pair,
+                    chapter: chapter.as_deref(),
                     cookie_override,
                     refresh: *refresh,
                     from_audio: *from_audio,
@@ -1261,14 +1363,57 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
             if *to_shelf {
                 SpoolOps::send_text_to_shelf(&outcome.plain_text, "Spool Transcript")?;
             }
+            if let Some(out_path) = out.as_deref() {
+                if let Some(parent) = out_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                spool_store::durable::write_atomic(out_path, outcome.formatted.as_bytes())?;
+                outcome.output_path = Some(out_path.display().to_string());
+            }
             if cli.json {
-                write_json_output(&outcome)?;
+                let returned_chars = outcome.formatted.chars().count();
+                let mut payload = serde_json::json!({
+                    "source": outcome.source,
+                    "media_id": outcome.media_id,
+                    "language": outcome.language,
+                    "format": outcome.format,
+                    "total_chars": outcome.total_chars,
+                    "returned_chars": returned_chars,
+                    "truncated": outcome.truncated,
+                    "segment_count": outcome.segments.len(),
+                });
+                if let Some(map) = payload.as_object_mut() {
+                    if let Some(next_offset) = outcome.next_offset_chars {
+                        map.insert(
+                            "next_offset_chars".to_owned(),
+                            serde_json::json!(next_offset),
+                        );
+                    }
+                    if let Some(next_ms) = outcome.next_from_ms {
+                        map.insert("next_from_ms".to_owned(), serde_json::json!(next_ms));
+                    }
+                    if let Some(ref ch) = outcome.chapter {
+                        map.insert("chapter".to_owned(), serde_json::json!(ch));
+                    }
+                    if let Some(ref saved) = outcome.output_path {
+                        map.insert("output_path".to_owned(), serde_json::json!(saved));
+                    } else if outcome.format == TranscriptFormat::Json && !outcome.truncated {
+                        map.insert("segments".to_owned(), serde_json::json!(outcome.segments));
+                    } else {
+                        map.insert("text".to_owned(), serde_json::json!(outcome.formatted));
+                    }
+                }
+                write_json_output(&payload)?;
+            } else if let Some(ref saved) = outcome.output_path {
+                write_line(&format!("transcript saved -> {saved}"))?;
             } else {
                 write_line(&outcome.formatted)?;
                 if outcome.truncated {
                     eprintln!(
-                        "spool: transcript truncated ({} total chars)",
-                        outcome.total_chars
+                        "spool: transcript truncated ({} total chars; next_offset_chars={:?}, next_from_ms={:?})",
+                        outcome.total_chars, outcome.next_offset_chars, outcome.next_from_ms
                     );
                 }
             }
@@ -1636,6 +1781,8 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
             target,
             every,
             at,
+            chapters,
+            contact_sheet,
             max_frames,
             width,
             output_dir,
@@ -1644,6 +1791,8 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
                 target,
                 *every,
                 at,
+                *chapters,
+                *contact_sheet,
                 *max_frames,
                 *width,
                 output_dir.as_deref(),
@@ -1651,7 +1800,19 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
             if cli.json {
                 write_json_output(&outcome)?;
             } else {
-                write_line(&outcome.frames.join("\n"))?;
+                let mut lines: Vec<String> = outcome
+                    .frames
+                    .iter()
+                    .map(|f| match (f.timestamp_seconds, f.chapter.as_deref()) {
+                        (Some(ts), Some(ch)) => format!("{ts}s [{ch}] {}", f.path),
+                        (Some(ts), None) => format!("{ts}s {}", f.path),
+                        (None, _) => f.path.clone(),
+                    })
+                    .collect();
+                if let Some(ref sheet) = outcome.contact_sheet_path {
+                    lines.push(format!("contact-sheet: {sheet}"));
+                }
+                write_line(&lines.join("\n"))?;
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -1768,10 +1929,12 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
                     let lines: Vec<String> = hits
                         .iter()
                         .map(|h| {
-                            format!(
-                                "{} [{}] {} — {}",
-                                h.media_id, h.language, h.title, h.snippet
-                            )
+                            let tag = if h.language.is_empty() {
+                                h.match_source.as_deref().unwrap_or("metadata")
+                            } else {
+                                h.language.as_str()
+                            };
+                            format!("{} [{tag}] {} — {}", h.media_id, h.title, h.snippet)
                         })
                         .collect();
                     write_line(&lines.join("\n"))?;
@@ -1779,7 +1942,8 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
                 Ok(ExitCode::SUCCESS)
             }
             LibraryCommand::Show { media_id } => {
-                let outcome = ops.library_show(parse_media_id(media_id)?)?;
+                let resolved_id = ops.resolve_media_id(media_id)?;
+                let outcome = ops.library_show(resolved_id)?;
                 if cli.json {
                     write_json_output(&outcome)?;
                 } else {
@@ -1792,8 +1956,17 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
                             "transcript: {}",
                             outcome.transcript_language.as_deref().unwrap_or("none")
                         ),
+                        format!("chapters: {}", outcome.media.chapters.len()),
                         format!("clips: {}", outcome.clips.len()),
                     ];
+                    for (idx, ch) in outcome.media.chapters.iter().enumerate() {
+                        lines.push(format!(
+                            "  chapter {} ({}s): {}",
+                            idx + 1,
+                            ch.start_seconds,
+                            ch.title
+                        ));
+                    }
                     for clip in &outcome.clips {
                         lines.push(format!(
                             "  {} ({}s-{}s) {}",
@@ -1805,7 +1978,7 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
                 Ok(ExitCode::SUCCESS)
             }
             LibraryCommand::Rm { media_id } => {
-                let id = parse_media_id(media_id)?;
+                let id = ops.resolve_media_id(media_id)?;
                 let removed = ops.library_rm(id)?;
                 if cli.json {
                     write_json_output(&serde_json::json!({
@@ -2066,13 +2239,20 @@ fn main() -> ExitCode {
 }
 
 fn emit_error(cli: &Cli, err: &OpsError) {
+    let structured = err.to_structured();
     if cli.json {
-        let payload = serde_json::json!({ "ok": false, "error": err.to_string() });
-        if let Err(io_err) = write_line(&payload.to_string()) {
+        let encoded = serde_json::to_string(&structured).unwrap_or_else(|_| {
+            serde_json::json!({ "ok": false, "code": structured.code, "error": structured.error })
+                .to_string()
+        });
+        if let Err(io_err) = write_line(&encoded) {
             eprintln!("spool: failed to write error JSON to stdout: {io_err}");
         }
     } else {
-        eprintln!("spool: {err}");
+        eprintln!("spool: {}", structured.error);
+        if let Some(hint) = structured.hint {
+            eprintln!("hint: {hint}");
+        }
     }
 }
 

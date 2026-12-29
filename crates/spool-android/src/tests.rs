@@ -97,6 +97,7 @@ fn sample_media(id: MediaId, title: &str) -> MediaRecord {
     MediaRecord {
         id,
         url: "https://example.com/watch?v=xyz".to_owned(),
+        external_id: None,
         title: title.to_owned(),
         uploader: Some("Example Author".to_owned()),
         duration_seconds: Some(185),
@@ -104,6 +105,7 @@ fn sample_media(id: MediaId, title: &str) -> MediaRecord {
         codec: Some("h264".to_owned()),
         size_bytes: 12_345_678,
         thumbnail_path: None,
+        chapters: Vec::new(),
         created_at_ms: 1_700_000_010_000,
     }
 }
@@ -420,6 +422,8 @@ fn http_client_health_auth_queue_grab_search_and_error_decoding() {
     let err_resp = ApiErrorBody {
         error: "invalid bearer token".to_owned(),
         code: "unauthorized".to_owned(),
+        hint: None,
+        retryable: None,
     };
 
     let (base_url, captured, server) = spawn_mock_server(vec![
@@ -466,6 +470,7 @@ fn http_client_health_auth_queue_grab_search_and_error_decoding() {
         quality: Some(VideoQuality::Fhd1080p),
         output_format: Some(OutputFormat::Mp4),
         auto_transcribe: false,
+        force: false,
     };
     assert_eq!(client.grab(&grab_req).expect("grab"), grab_resp);
     assert_eq!(
@@ -614,6 +619,7 @@ fn ui_grab_submission_and_share_prefill() {
                     path: Some("/usr/bin/yt-dlp".to_owned()),
                     error: None,
                 }],
+                cookies: None,
             })
             .expect("doctor"),
         ),
@@ -924,6 +930,7 @@ fn http_client_update_doctor_retry_clear_and_streaming_downloads() {
                 path: Some("/usr/bin/yt-dlp".to_owned()),
                 error: None,
             }],
+            cookies: None,
         },
     };
     let retry_resp = ApiJobResponse {
@@ -935,6 +942,8 @@ fn http_client_update_doctor_retry_clear_and_streaming_downloads() {
     let not_found = ApiErrorBody {
         error: "media file missing".to_owned(),
         code: "not_found".to_owned(),
+        hint: None,
+        retryable: None,
     };
 
     let (base_url, captured, server) = spawn_mock_server(vec![
@@ -1536,6 +1545,7 @@ fn local_setup_completed_auto_persists_and_skips_onboarding_on_offline_restart()
             serde_json::to_string(&ApiDoctorResponse {
                 all_available: true,
                 tools: Vec::new(),
+                cookies: None,
             })
             .expect("doctor"),
         ),
@@ -3356,6 +3366,7 @@ fn update_doctor_and_retry_queues_retry_only_on_success_and_clears_on_switch() {
             doctor: ApiDoctorResponse {
                 all_available: true,
                 tools: Vec::new(),
+                cookies: None,
             },
         },
     )));
@@ -3377,6 +3388,7 @@ fn update_doctor_and_retry_queues_retry_only_on_success_and_clears_on_switch() {
             doctor: ApiDoctorResponse {
                 all_available: false,
                 tools: Vec::new(),
+                cookies: None,
             },
         },
     )));
@@ -3388,4 +3400,35 @@ fn update_doctor_and_retry_queues_retry_only_on_success_and_clears_on_switch() {
     state.pending_retry_after_update = Some(job_id);
     state.connect_to_profile(LOCAL_PROFILE_ID);
     assert!(state.pending_retry_after_update.is_none());
+}
+
+#[test]
+fn persisted_media_chapters_populate_detail_immediately_without_network_probe() {
+    let media_id = MediaId::new();
+    let mut media = sample_media(media_id, "Offline Chaptered Talk");
+    media.chapters = vec![
+        Chapter {
+            title: "Intro".to_owned(),
+            start_seconds: 0,
+            end_seconds: Some(45),
+        },
+        Chapter {
+            title: "Splat Engine".to_owned(),
+            start_seconds: 45,
+            end_seconds: Some(185),
+        },
+    ];
+
+    let mut state = AppState::from_config(SandboxConfig::default());
+    state.selected_media_id = Some(media_id);
+    state.apply_event(BackendEvent::MediaDetailLoaded {
+        media_id,
+        result: Ok(ApiMediaDetailResponse {
+            media: media.clone(),
+            transcript: None,
+            clips: Vec::new(),
+        }),
+    });
+    assert_eq!(state.detail_chapters, media.chapters);
+    assert_eq!(state.chapter_cache_len(), 1);
 }

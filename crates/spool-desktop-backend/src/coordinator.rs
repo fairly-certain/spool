@@ -638,12 +638,12 @@ pub(crate) fn run_worker<D: ThumbDecoder>(
                 let media_ids = if trimmed.is_empty() {
                     HashSet::new()
                 } else {
-                    match store.search_transcripts(trimmed, TRANSCRIPT_SEARCH_LIMIT) {
+                    match store.search_library(trimmed, TRANSCRIPT_SEARCH_LIMIT) {
                         Ok(hits) => hits.into_iter().map(|h| h.media_id).collect(),
                         Err(err) => {
                             log_line(
                                 log,
-                                format_args!("spool-desktop: transcript search failed: {err}"),
+                                format_args!("spool-desktop: library search failed: {err}"),
                             );
                             HashSet::new()
                         }

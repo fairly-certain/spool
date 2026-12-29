@@ -20,10 +20,11 @@ use spool_engine::{
     InlineMediaMeta, ToolDoctor,
 };
 use spool_protocol::{
-    BrowserCookies, ClipId, ClipRecord, CookieHealthReport, CookiePolicy, CookieSource, EventKind,
-    HookId, HookRecord, JobId, JobRecord, JobState, MediaId, MediaProbe, MediaRecord, OutputFormat,
-    PlaylistEntry, Preset, SpoolEvent, SubscribeRequest, SubscriptionId, SubscriptionRecord,
-    ToolKind, ToolStatus, TranscriptRecord, TranscriptSegment, VideoQuality, WaitOutcome,
+    BrowserCookies, Chapter, ClipId, ClipRecord, CookieHealthReport, CookiePolicy, CookieSource,
+    EventKind, FrameEntry, HookId, HookRecord, JobId, JobRecord, JobState, MediaId, MediaProbe,
+    MediaProbeSummary, MediaRecord, OutputFormat, PlaylistEntry, Preset, SpoolEvent,
+    StructuredError, SubscribeRequest, SubscriptionId, SubscriptionRecord, ToolKind, ToolStatus,
+    TranscriptRecord, TranscriptSegment, VideoQuality, WaitOutcome,
 };
 use spool_store::{EventFilter, EventPruneOutcome, SpoolStore, StoreError};
 use uuid::Uuid;
@@ -233,12 +234,127 @@ pub(crate) enum OpsError {
     NotFound(String),
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T signature"
+)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl OpsError {
+    /// Converts an operational error into a machine-readable [`StructuredError`] with actionable hints.
+    pub(crate) fn to_structured(&self) -> StructuredError {
+        let message = self.to_string();
+        match self {
+            Self::Engine(EngineError::ToolUnavailable {
+                tool: ToolKind::YtDlp,
+                ..
+            }) => StructuredError {
+                ok: false,
+                code: "tool_unavailable".to_owned(),
+                error: message,
+                hint: Some(
+                    "Run `spool doctor --update` (or call `spool_doctor` with `update: true`) to install managed yt-dlp."
+                        .to_owned(),
+                ),
+                retryable: Some(true),
+            },
+            Self::Engine(EngineError::ToolUnavailable { tool, .. }) => StructuredError {
+                ok: false,
+                code: "tool_unavailable".to_owned(),
+                error: message,
+                hint: Some(format!(
+                    "Install `{}` and run `spool doctor` to verify tool health.",
+                    tool.binary_name()
+                )),
+                retryable: Some(false),
+            },
+            Self::Engine(EngineError::AuthRequired { .. }) => StructuredError {
+                ok: false,
+                code: "auth_required".to_owned(),
+                error: message,
+                hint: Some(
+                    "Configure browser cookies or import cookies.txt (`spool cookies set` / `spool cookies import`) and retry."
+                        .to_owned(),
+                ),
+                retryable: Some(true),
+            },
+            Self::Engine(EngineError::CookieAccessDenied { .. }) => StructuredError {
+                ok: false,
+                code: "cookie_access_denied".to_owned(),
+                error: message,
+                hint: Some(
+                    "Check cookie status with `spool cookies status` (or `spool_doctor`) or import a cookies.txt file."
+                        .to_owned(),
+                ),
+                retryable: Some(false),
+            },
+            Self::Engine(EngineError::TimedOut { .. }) => StructuredError {
+                ok: false,
+                code: "timed_out".to_owned(),
+                error: message,
+                hint: None,
+                retryable: Some(true),
+            },
+            Self::Engine(EngineError::Cancelled { .. }) => StructuredError {
+                ok: false,
+                code: "cancelled".to_owned(),
+                error: message,
+                hint: None,
+                retryable: Some(false),
+            },
+            Self::Core(_)
+            | Self::InvalidArgument(_)
+            | Self::Engine(EngineError::InvalidUrl(_) | EngineError::InvalidArgument(_)) => {
+                StructuredError {
+                    ok: false,
+                    code: "invalid_argument".to_owned(),
+                    error: message,
+                    hint: None,
+                    retryable: Some(false),
+                }
+            }
+            Self::NotFound(_) => StructuredError {
+                ok: false,
+                code: "not_found".to_owned(),
+                error: message,
+                hint: None,
+                retryable: Some(false),
+            },
+            Self::Store(_) => StructuredError {
+                ok: false,
+                code: "store_error".to_owned(),
+                error: message,
+                hint: None,
+                retryable: Some(false),
+            },
+            Self::Io(_) => StructuredError {
+                ok: false,
+                code: "io_error".to_owned(),
+                error: message,
+                hint: None,
+                retryable: Some(false),
+            },
+            Self::Engine(_) => StructuredError {
+                ok: false,
+                code: "engine_error".to_owned(),
+                error: message,
+                hint: None,
+                retryable: Some(false),
+            },
+        }
+    }
+}
+
 /// Output format for transcript queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum TranscriptFormat {
     Text,
     Timestamped,
+    Paragraphs,
+    Chapters,
     Json,
 }
 
@@ -247,6 +363,8 @@ impl TranscriptFormat {
         match raw.trim().to_ascii_lowercase().as_str() {
             "text" | "plain" => Some(Self::Text),
             "timestamped" | "ts" => Some(Self::Timestamped),
+            "paragraphs" | "compact" => Some(Self::Paragraphs),
+            "chapters" => Some(Self::Chapters),
             "json" => Some(Self::Json),
             _ => None,
         }
@@ -264,10 +382,15 @@ pub(crate) struct GrabRequest<'a> {
     pub output_dir: Option<&'a Path>,
     pub route: Option<&'a str>,
     pub cookie_override: Option<CookieSource>,
-    /// When `true`, ask `yt-dlp` to emit `.info.json` and parse the full [`MediaProbe`]
-    /// (formats, chapters, subtitle languages). CLI human-text mode sets this to `false`
-    /// to skip writing and parsing large `.info.json` files.
+    /// When `true`, ask `yt-dlp` to emit `.info.json` and include the full [`MediaProbe`]
+    /// (formats, chapters, subtitle languages). Defaults to `false` for compact agent payloads.
     pub include_full_probe: bool,
+    /// When `true`, fetch and cache subtitles alongside the downloaded media item.
+    pub with_transcript: bool,
+    /// Preferred subtitle language when `with_transcript` is `true` (default: `"en"`).
+    pub transcript_language: &'a str,
+    /// Bypass URL deduplication and force a fresh download even when already in the library.
+    pub force: bool,
 }
 
 impl Default for GrabRequest<'_> {
@@ -281,9 +404,20 @@ impl Default for GrabRequest<'_> {
             output_dir: None,
             route: None,
             cookie_override: None,
-            include_full_probe: true,
+            include_full_probe: false,
+            with_transcript: false,
+            transcript_language: "en",
+            force: false,
         }
     }
+}
+
+/// Lightweight transcript summary attached to [`GrabOutcome`] when `with_transcript` is enabled.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct GrabTranscriptSummary {
+    pub language: String,
+    pub segment_count: usize,
+    pub total_chars: usize,
 }
 
 /// Result returned by [`SpoolOps::grab`].
@@ -292,7 +426,16 @@ pub(crate) struct GrabOutcome {
     pub job: JobRecord,
     pub media: Option<MediaRecord>,
     pub file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe: Option<MediaProbe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_summary: Option<MediaProbeSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<GrabTranscriptSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_error: Option<String>,
 }
 
 /// Per-URL outcome entry returned by [`SpoolOps::grab_batch`].
@@ -305,7 +448,10 @@ pub(crate) struct TranscriptRequest<'a> {
     pub language: &'a str,
     pub format: TranscriptFormat,
     pub max_chars: Option<usize>,
+    pub offset_chars: Option<usize>,
+    pub after_ms: Option<u64>,
     pub range: Option<(&'a str, &'a str)>,
+    pub chapter: Option<&'a str>,
     pub cookie_override: Option<CookieSource>,
     pub refresh: bool,
     pub from_audio: bool,
@@ -324,6 +470,14 @@ pub(crate) struct TranscriptOutcome {
     pub segments: Vec<TranscriptSegment>,
     pub truncated: bool,
     pub total_chars: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_from_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapter: Option<Chapter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_path: Option<String>,
 }
 
 /// Result returned by [`SpoolOps::extract_audio`].
@@ -365,7 +519,9 @@ pub(crate) struct HookTestOutcome {
 pub(crate) struct FramesOutcome {
     pub source: String,
     pub output_dir: String,
-    pub frames: Vec<String>,
+    pub frames: Vec<FrameEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact_sheet_path: Option<String>,
 }
 
 /// Result returned by [`SpoolOps::library_show`].
@@ -536,14 +692,58 @@ impl SpoolOps {
 
     fn require_tool(&self, tool: ToolKind) -> Result<PathBuf, OpsError> {
         self.doctor.resolve_binary(tool).ok_or_else(|| {
-            OpsError::Engine(EngineError::ToolUnavailable {
-                tool,
-                detail: format!(
+            let detail = if tool == ToolKind::YtDlp {
+                "yt-dlp not found in search paths; run `spool doctor --update`".to_owned()
+            } else {
+                format!(
                     "{} not found in search paths; run `spool doctor`",
                     tool.binary_name()
-                ),
-            })
+                )
+            };
+            OpsError::Engine(EngineError::ToolUnavailable { tool, detail })
         })
+    }
+
+    /// Resolves a flexible media target (full UUID, unique UUID prefix, external platform ID,
+    /// or exact URL) to a [`MediaId`] stored in SQLite.
+    pub(crate) fn resolve_media_id(&self, raw: &str) -> Result<MediaId, OpsError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(OpsError::InvalidArgument(
+                "media target must not be empty".to_owned(),
+            ));
+        }
+        if let Ok(uuid) = Uuid::parse_str(trimmed) {
+            return Ok(MediaId(uuid));
+        }
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            let url = validate_media_url(trimmed)?;
+            if let Some(media) = self.store.find_media_by_url(url.as_str())? {
+                return Ok(media.id);
+            }
+            return Err(OpsError::NotFound(format!(
+                "no saved media item found for URL: {}",
+                url.as_str()
+            )));
+        }
+        if let Some(media) = self.store.find_media_by_external_id(trimmed)? {
+            return Ok(media.id);
+        }
+        if trimmed.len() >= 4 && trimmed.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+            let matches = self.store.find_media_by_id_prefix(trimmed, 2)?;
+            match matches.as_slice() {
+                [only] => return Ok(only.id),
+                [_, _, ..] => {
+                    return Err(OpsError::InvalidArgument(format!(
+                        "ambiguous media_id prefix '{trimmed}'; provide more characters"
+                    )));
+                }
+                [] => {}
+            }
+        }
+        Err(OpsError::NotFound(format!(
+            "media item not found: {trimmed}"
+        )))
     }
 
     /// Loads saved cookie configuration from the shared SQLite `settings` table.
@@ -724,7 +924,7 @@ impl SpoolOps {
         let yt_dlp = self.require_tool(ToolKind::YtDlp)?;
         let (cookie_source, cookie_policy, auth_domains) =
             self.resolve_effective_cookies(cookie_override);
-        Ok(run_with_cookie_retry(
+        let probe = run_with_cookie_retry(
             &self.store,
             url.as_str(),
             &cookie_source,
@@ -740,7 +940,20 @@ impl SpoolOps {
                     None,
                 )
             },
-        )?)
+        )?;
+        if (!probe.chapters.is_empty() || probe.id.is_some())
+            && let Ok(Some(existing)) = self.store.find_media_by_url(url.as_str())
+            && (existing.chapters.is_empty() || existing.external_id.is_none())
+            && let Err(err) =
+                self.store
+                    .update_media_chapters(existing.id, probe.id.as_deref(), &probe.chapters)
+        {
+            eprintln!(
+                "spool: failed to backfill chapters for {}: {err}",
+                existing.id
+            );
+        }
+        Ok(probe)
     }
 
     /// Reads the most recent HTTP(S) URL from Shelf.
@@ -794,6 +1007,9 @@ impl SpoolOps {
         route: Option<&str>,
         cookie_override: Option<&CookieSource>,
         include_full_probe: bool,
+        with_transcript: bool,
+        transcript_language: &str,
+        force: bool,
         concurrency: usize,
     ) -> Result<Vec<GrabBatchItem>, OpsError> {
         let requests: Vec<GrabRequest<'_>> = urls
@@ -808,6 +1024,9 @@ impl SpoolOps {
                 route,
                 cookie_override: cookie_override.cloned(),
                 include_full_probe,
+                with_transcript,
+                transcript_language,
+                force,
             })
             .collect();
         self.grab_requests(&requests, concurrency)
@@ -923,6 +1142,86 @@ impl SpoolOps {
 
         let (cookie_source, cookie_policy, auth_domains) =
             self.resolve_effective_cookies(req.cookie_override.as_ref());
+
+        // Idempotent reuse when the URL is already downloaded on disk (unless `--force`, clipped, or subs-only).
+        if !req.force
+            && clip_range.is_none()
+            && req.preset != Preset::SubsOnly
+            && let Some(existing) = self.store.find_media_by_url(url.as_str())?
+        {
+            let existing_path = Path::new(&existing.file_path);
+            let dir_ok = req
+                .output_dir
+                .is_none_or(|dir| existing_path.parent().is_some_and(|parent| parent == dir));
+            let format_ok = req.output_format.is_none_or(|fmt| {
+                fmt == OutputFormat::Auto
+                    || existing_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case(fmt.as_str()))
+            });
+            if existing_path.is_file() && dir_ok && format_ok {
+                let mut transcript_summary = None;
+                let mut transcript_error = None;
+                if req.with_transcript {
+                    let target_id = existing.id.to_string();
+                    match self.transcript(&TranscriptRequest {
+                        target: &target_id,
+                        language: req.transcript_language,
+                        format: TranscriptFormat::Text,
+                        max_chars: None,
+                        offset_chars: None,
+                        after_ms: None,
+                        range: None,
+                        chapter: None,
+                        cookie_override: req.cookie_override.clone(),
+                        refresh: false,
+                        from_audio: false,
+                        transcriber: None,
+                    }) {
+                        Ok(tr) => {
+                            transcript_summary = Some(GrabTranscriptSummary {
+                                language: tr.language,
+                                segment_count: tr.segments.len(),
+                                total_chars: tr.total_chars,
+                            });
+                        }
+                        Err(err) => {
+                            transcript_error = Some(err.to_string());
+                        }
+                    }
+                }
+                let reused_job = JobRecord {
+                    id: JobId::new(),
+                    url: existing.url.clone(),
+                    preset: req.preset,
+                    quality: req.quality,
+                    output_format: req.output_format,
+                    cookies: cookie_source.browser(),
+                    state: JobState::Completed,
+                    source_agent: self.agent.clone(),
+                    media_id: Some(existing.id),
+                    output_path: Some(existing.file_path.clone()),
+                    error: None,
+                    title: Some(existing.title.clone()),
+                    uploader: existing.uploader.clone(),
+                    duration_seconds: existing.duration_seconds,
+                    thumbnail_path: existing.thumbnail_path.clone(),
+                    created_at_ms: existing.created_at_ms,
+                    updated_at_ms: existing.created_at_ms,
+                };
+                return Ok(GrabOutcome {
+                    job: reused_job,
+                    file_path: Some(existing.file_path.clone()),
+                    media: Some(existing),
+                    reused: true,
+                    probe: None,
+                    probe_summary: None,
+                    transcript: transcript_summary,
+                    transcript_error,
+                });
+            }
+        }
 
         let created_at = now_ms();
         let job_id = JobId::new();
@@ -1083,15 +1382,17 @@ impl SpoolOps {
             }
         };
 
+        let chapters = outcome.chapters;
+        let inline_external_id = outcome.meta.as_ref().and_then(|m| m.external_id.clone());
         let probe = outcome.probe.or_else(|| {
             outcome.meta.map(|meta| MediaProbe {
                 url: url.as_str().to_owned(),
-                id: None,
+                id: meta.external_id,
                 title: meta.title.unwrap_or_else(|| url.as_str().to_owned()),
                 uploader: meta.uploader,
                 duration_seconds: meta.duration_seconds,
                 thumbnail_url: meta.thumbnail_url,
-                chapters: Vec::new(),
+                chapters: chapters.clone(),
                 formats: Vec::new(),
                 subtitle_languages: Vec::new(),
             })
@@ -1116,6 +1417,15 @@ impl SpoolOps {
             .map_or_else(|| url.as_str(), |p| p.title.as_str());
         let resolved_uploader = probe.as_ref().and_then(|p| p.uploader.as_deref());
         let resolved_duration = probe.as_ref().and_then(|p| p.duration_seconds);
+        let resolved_external_id = probe
+            .as_ref()
+            .and_then(|p| p.id.clone())
+            .or(inline_external_id);
+        let resolved_chapters = if chapters.is_empty() {
+            probe.as_ref().map_or_else(Vec::new, |p| p.chapters.clone())
+        } else {
+            chapters
+        };
         if let Err(err) = self.store.update_job_metadata(
             job_id,
             Some(resolved_title),
@@ -1158,6 +1468,7 @@ impl SpoolOps {
             let media_record = MediaRecord {
                 id: MediaId::new(),
                 url: url.as_str().to_owned(),
+                external_id: resolved_external_id,
                 title: resolved_title.to_owned(),
                 uploader: resolved_uploader.map(str::to_owned),
                 duration_seconds: resolved_duration,
@@ -1165,6 +1476,7 @@ impl SpoolOps {
                 codec,
                 size_bytes: meta.len(),
                 thumbnail_path,
+                chapters: resolved_chapters,
                 created_at_ms: now_ms(),
             };
             self.store.insert_media(&media_record)?;
@@ -1182,22 +1494,71 @@ impl SpoolOps {
 
         notify_desktop(&self.paths);
 
+        let mut transcript_summary = None;
+        let mut transcript_error = None;
+        if req.with_transcript
+            && let Some(ref m) = media
+        {
+            let target_id = m.id.to_string();
+            match self.transcript(&TranscriptRequest {
+                target: &target_id,
+                language: req.transcript_language,
+                format: TranscriptFormat::Text,
+                max_chars: None,
+                offset_chars: None,
+                after_ms: None,
+                range: None,
+                chapter: None,
+                cookie_override: req.cookie_override.clone(),
+                refresh: false,
+                from_audio: false,
+                transcriber: None,
+            }) {
+                Ok(tr) => {
+                    transcript_summary = Some(GrabTranscriptSummary {
+                        language: tr.language,
+                        segment_count: tr.segments.len(),
+                        total_chars: tr.total_chars,
+                    });
+                }
+                Err(err) => {
+                    transcript_error = Some(err.to_string());
+                }
+            }
+        }
+
+        let (full_probe, probe_summary) = if req.include_full_probe {
+            (probe, None)
+        } else {
+            (None, probe.map(|p| p.to_summary()))
+        };
+
         Ok(GrabOutcome {
             job,
             media,
             file_path: file_path_str,
-            probe,
+            reused: false,
+            probe: full_probe,
+            probe_summary,
+            transcript: transcript_summary,
+            transcript_error,
         })
     }
 
-    /// Loads a cached transcript by [`MediaId`], fetches missing subtitles (with optional
-    /// external transcriber fallback), transcribes directly from audio, or fetches from a URL.
+    /// Loads a cached transcript by [`MediaId`] (or flexible ID/URL), fetches missing subtitles
+    /// (with optional external transcriber fallback), transcribes directly from audio, or fetches
+    /// from an unindexed URL.
     pub(crate) fn transcript(
         &self,
         req: &TranscriptRequest<'_>,
     ) -> Result<TranscriptOutcome, OpsError> {
         let trimmed = req.target.trim();
-        let range_ms = match req.range {
+        if req.range.is_some() && req.chapter.is_some() {
+            return Err(OpsError::InvalidArgument(
+                "cannot combine --range and --chapter in the same transcript query".to_owned(),
+            ));
+        }
+        let explicit_range_ms = match req.range {
             Some((from_raw, to_raw)) => {
                 let start_s = parse_timestamp_seconds(from_raw)?;
                 let end_s = parse_timestamp_seconds(to_raw)?;
@@ -1210,40 +1571,75 @@ impl SpoolOps {
         self.audit("transcript", trimmed);
         let transcriber_spec = resolve_configured_transcriber(req.transcriber);
 
-        let (media_id, resolved_lang, all_segments) = if let Ok(uuid) = Uuid::parse_str(trimmed) {
-            let id = MediaId(uuid);
+        let is_http_url = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+        let resolved_library_id: Option<MediaId> = if let Ok(uuid) = Uuid::parse_str(trimmed) {
+            Some(MediaId(uuid))
+        } else if is_http_url {
+            let parsed_url = validate_media_url(trimmed)?;
+            self.store
+                .find_media_by_url(parsed_url.as_str())?
+                .map(|m| m.id)
+        } else if req.from_audio && Path::new(trimmed).is_file() {
+            None
+        } else {
+            self.resolve_media_id(trimmed).ok()
+        };
+
+        let (media_id, resolved_lang, all_segments, media_chapters, media_duration) = if let Some(
+            id,
+        ) =
+            resolved_library_id
+        {
+            let media = self
+                .store
+                .get_media(id)?
+                .ok_or_else(|| OpsError::NotFound(format!("media item not found: {id}")))?;
+            let chapters = media.chapters.clone();
+            let duration = media.duration_seconds;
+
             if !req.refresh && !req.from_audio {
                 let cached = match self.store.get_transcript(id, Some(req.language))? {
                     Some(found) => Some(found),
                     None => self.store.get_transcript(id, None)?,
                 };
                 if let Some(record) = cached {
+                    let (range_ms, matched_chapter) = resolve_transcript_window(
+                        explicit_range_ms,
+                        req.chapter,
+                        &chapters,
+                        duration,
+                    )?;
                     return Ok(build_transcript_outcome(
                         trimmed,
                         Some(id),
                         record.language,
                         req.format,
                         record.segments,
+                        &chapters,
                         range_ms,
+                        req.after_ms,
+                        req.offset_chars,
                         req.max_chars,
+                        matched_chapter,
                     ));
                 }
             }
 
-            let media = self
-                .store
-                .get_media(id)?
-                .ok_or_else(|| OpsError::NotFound(format!("media item not found: {id}")))?;
-
             if req.from_audio {
                 let spec = transcriber_spec.as_deref().ok_or_else(|| {
-                    OpsError::InvalidArgument(
-                        "no transcriber configured; pass --transcriber <SPEC> or set SPOOL_TRANSCRIBER_CMD"
-                            .to_owned(),
-                    )
-                })?;
+                        OpsError::InvalidArgument(
+                            "no transcriber configured; pass --transcriber <SPEC> or set SPOOL_TRANSCRIBER_CMD"
+                                .to_owned(),
+                        )
+                    })?;
                 let record = self.transcribe_media_audio(&media, req.language, spec)?;
-                (Some(id), record.language, record.segments)
+                (
+                    Some(id),
+                    record.language,
+                    record.segments,
+                    chapters,
+                    duration,
+                )
             } else {
                 let url = validate_media_url(&media.url)?;
                 let yt_dlp = self.require_tool(ToolKind::YtDlp)?;
@@ -1272,58 +1668,41 @@ impl SpoolOps {
                     Ok(fetched) => {
                         let (segments, plain_text) = clean_subtitles(&fetched.raw);
                         if segments.is_empty() || plain_text.trim().is_empty() {
-                            return self
-                                .handle_missing_transcript(
-                                    &media,
-                                    req.language,
-                                    transcriber_spec.as_deref(),
-                                    OpsError::NotFound(format!(
-                                        "empty subtitles returned for {id}"
-                                    )),
-                                )
-                                .map(|(mid, lang, segs)| {
-                                    build_transcript_outcome(
-                                        trimmed,
-                                        mid,
-                                        lang,
-                                        req.format,
-                                        segs,
-                                        range_ms,
-                                        req.max_chars,
-                                    )
-                                });
-                        }
-                        let record = TranscriptRecord {
-                            media_id: id,
-                            language: fetched.language,
-                            plain_text,
-                            segments,
-                            created_at_ms: now_ms(),
-                        };
-                        self.store.upsert_transcript(&record)?;
-                        notify_desktop(&self.paths);
-                        (Some(id), record.language, record.segments)
-                    }
-                    Err(err) => {
-                        let ops_err = OpsError::Engine(err);
-                        return self
-                            .handle_missing_transcript(
+                            let (mid, lang, segs) = self.handle_missing_transcript(
                                 &media,
                                 req.language,
                                 transcriber_spec.as_deref(),
-                                ops_err,
+                                OpsError::NotFound(format!("empty subtitles returned for {id}")),
+                            )?;
+                            (mid, lang, segs, chapters, duration)
+                        } else {
+                            let record = TranscriptRecord {
+                                media_id: id,
+                                language: fetched.language,
+                                plain_text,
+                                segments,
+                                created_at_ms: now_ms(),
+                            };
+                            self.store.upsert_transcript(&record)?;
+                            notify_desktop(&self.paths);
+                            (
+                                Some(id),
+                                record.language,
+                                record.segments,
+                                chapters,
+                                duration,
                             )
-                            .map(|(mid, lang, segs)| {
-                                build_transcript_outcome(
-                                    trimmed,
-                                    mid,
-                                    lang,
-                                    req.format,
-                                    segs,
-                                    range_ms,
-                                    req.max_chars,
-                                )
-                            });
+                        }
+                    }
+                    Err(err) => {
+                        let ops_err = OpsError::Engine(err);
+                        let (mid, lang, segs) = self.handle_missing_transcript(
+                            &media,
+                            req.language,
+                            transcriber_spec.as_deref(),
+                            ops_err,
+                        )?;
+                        (mid, lang, segs, chapters, duration)
                     }
                 }
             }
@@ -1331,7 +1710,7 @@ impl SpoolOps {
             let input_path = Path::new(trimmed);
             if !input_path.is_file() {
                 return Err(OpsError::InvalidArgument(
-                    "--from-audio requires a library media_id UUID or existing local file path"
+                    "--from-audio requires a library media_id or existing local file path"
                         .to_owned(),
                 ));
             }
@@ -1343,7 +1722,13 @@ impl SpoolOps {
             })?;
             let (_plain_text, segments) =
                 self.transcribe_audio_file(input_path, req.language, spec)?;
-            (None, req.language.trim().to_owned(), segments)
+            (
+                None,
+                req.language.trim().to_owned(),
+                segments,
+                Vec::new(),
+                None,
+            )
         } else {
             let url = validate_media_url(trimmed)?;
             let yt_dlp = self.require_tool(ToolKind::YtDlp)?;
@@ -1370,17 +1755,27 @@ impl SpoolOps {
                 },
             )?;
             let (segments, _plain) = clean_subtitles(&fetched.raw);
-            (None, fetched.language, segments)
+            (None, fetched.language, segments, Vec::new(), None)
         };
 
+        let (range_ms, matched_chapter) = resolve_transcript_window(
+            explicit_range_ms,
+            req.chapter,
+            &media_chapters,
+            media_duration,
+        )?;
         Ok(build_transcript_outcome(
             trimmed,
             media_id,
             resolved_lang,
             req.format,
             all_segments,
+            &media_chapters,
             range_ms,
+            req.after_ms,
+            req.offset_chars,
             req.max_chars,
+            matched_chapter,
         ))
     }
 
@@ -1558,8 +1953,12 @@ impl SpoolOps {
             record.language,
             format,
             record.segments,
+            &[],
+            None,
+            None,
             None,
             max_chars,
+            None,
         ))
     }
 
@@ -1571,7 +1970,7 @@ impl SpoolOps {
         mono_16k: bool,
         output: Option<&Path>,
     ) -> Result<AudioOutcome, OpsError> {
-        let (media_id, input_path, _duration) = self.resolve_media_target(target)?;
+        let (media_id, input_path, _duration, _chapters) = self.resolve_media_target(target)?;
         self.audit("audio", target.trim());
 
         let ffmpeg = self.require_tool(ToolKind::Ffmpeg)?;
@@ -1869,7 +2268,7 @@ impl SpoolOps {
     ) -> Result<ClipOutcome, OpsError> {
         let start_sec = parse_timestamp_seconds(from)?;
         let end_sec = parse_timestamp_seconds(to)?;
-        let (media_id, input_path, duration) = self.resolve_media_target(target)?;
+        let (media_id, input_path, duration, _chapters) = self.resolve_media_target(target)?;
         validate_clip_range(start_sec, end_sec, duration)?;
         self.audit("clip", target.trim());
 
@@ -1920,21 +2319,42 @@ impl SpoolOps {
     }
 
     /// Extracts bounded JPEG keyframes from a library item or local media file.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors frames CLI and MCP parameter set including chapters and contact sheet modes"
+    )]
     pub(crate) fn frames(
         &self,
         target: &str,
         every_seconds: Option<u64>,
         timestamps: &[String],
+        chapters_mode: bool,
+        contact_sheet: bool,
         max_frames: usize,
         width: u32,
         output_dir: Option<&Path>,
     ) -> Result<FramesOutcome, OpsError> {
-        let (media_id, input_path, duration) = self.resolve_media_target(target)?;
+        let (media_id, input_path, duration, chapters) = self.resolve_media_target(target)?;
         self.audit("frames", target.trim());
 
         let mut timestamps_seconds = Vec::with_capacity(timestamps.len());
         for raw in timestamps {
             timestamps_seconds.push(parse_timestamp_seconds(raw)?);
+        }
+
+        if chapters_mode {
+            if !timestamps_seconds.is_empty() || every_seconds.is_some() {
+                return Err(OpsError::InvalidArgument(
+                    "--chapters cannot be combined with --every or --at".to_owned(),
+                ));
+            }
+            if chapters.is_empty() {
+                return Err(OpsError::InvalidArgument(
+                    "no chapters stored for this media item; pass --every or --at instead"
+                        .to_owned(),
+                ));
+            }
+            timestamps_seconds = pick_chapter_frame_timestamps(&chapters, duration, max_frames);
         }
 
         let ffmpeg = self.require_tool(ToolKind::Ffmpeg)?;
@@ -1956,12 +2376,12 @@ impl SpoolOps {
 
         let pattern = out_dir.join("frame-%03d.jpg");
         let opts = FrameExtractOptions {
-            every_seconds,
+            every_seconds: if chapters_mode { None } else { every_seconds },
             timestamps_seconds,
             max_frames,
             width,
         };
-        drop(spool_engine::extract_frames_with_duration(
+        let extracted = spool_engine::extract_frames_detailed(
             &ffmpeg,
             &input_path,
             &pattern,
@@ -1969,26 +2389,44 @@ impl SpoolOps {
             duration,
             FFMPEG_TIMEOUT,
             None,
-        )?);
+        )?;
 
-        let mut frames = Vec::new();
-        for entry in fs::read_dir(&out_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let is_jpg = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
-            if path.is_file() && is_jpg {
-                frames.push(path.display().to_string());
-            }
-        }
-        frames.sort();
+        let contact_sheet_path = if contact_sheet && !extracted.is_empty() {
+            let paths: Vec<PathBuf> = extracted.iter().map(|f| f.path.clone()).collect();
+            let sheet_dest = out_dir.join("contact-sheet.jpg");
+            let tile_width = width.clamp(160, 360);
+            let saved = spool_engine::create_contact_sheet(
+                &ffmpeg,
+                &paths,
+                &sheet_dest,
+                tile_width,
+                FFMPEG_TIMEOUT,
+                None,
+            )?;
+            Some(saved.display().to_string())
+        } else {
+            None
+        };
+
+        let frames: Vec<FrameEntry> = extracted
+            .into_iter()
+            .map(|f| {
+                let chapter = f
+                    .timestamp_seconds
+                    .and_then(|ts| chapter_title_for_timestamp(&chapters, ts));
+                FrameEntry {
+                    path: f.path.display().to_string(),
+                    timestamp_seconds: f.timestamp_seconds,
+                    chapter,
+                }
+            })
+            .collect();
 
         Ok(FramesOutcome {
             source: input_path.display().to_string(),
             output_dir: out_dir.display().to_string(),
             frames,
+            contact_sheet_path,
         })
     }
 
@@ -2054,7 +2492,7 @@ impl SpoolOps {
         Ok(self.store.list_media(limit)?)
     }
 
-    /// Runs a safe FTS5 full-text search across cached transcripts.
+    /// Runs a safe FTS5 full-text search across cached transcripts, titles, uploaders, and IDs.
     pub(crate) fn library_search(
         &self,
         query: &str,
@@ -2065,7 +2503,7 @@ impl SpoolOps {
                 "search query must not be empty".to_owned(),
             ));
         }
-        Ok(self.store.search_transcripts(query, limit)?)
+        Ok(self.store.search_library(query, limit)?)
     }
 
     /// Shows a media item together with its clips and transcript availability.
@@ -2420,35 +2858,30 @@ impl SpoolOps {
         })
     }
 
-    fn resolve_media_target(
-        &self,
-        target: &str,
-    ) -> Result<(Option<MediaId>, PathBuf, Option<u64>), OpsError> {
+    fn resolve_media_target(&self, target: &str) -> Result<ResolvedMediaTarget, OpsError> {
         let trimmed = target.trim();
-        if let Ok(uuid) = Uuid::parse_str(trimmed) {
-            let id = MediaId(uuid);
+        let path = PathBuf::from(trimmed);
+        if path.is_file() {
+            return Ok((None, path, None, Vec::new()));
+        }
+        if let Ok(id) = self.resolve_media_id(trimmed) {
             let media = self
                 .store
                 .get_media(id)?
                 .ok_or_else(|| OpsError::NotFound(format!("media item not found: {id}")))?;
-            let path = PathBuf::from(&media.file_path);
-            if !path.is_file() {
+            let media_path = PathBuf::from(&media.file_path);
+            if !media_path.is_file() {
                 return Err(OpsError::NotFound(format!(
                     "media file missing on disk: {}",
-                    path.display()
+                    media_path.display()
                 )));
             }
-            return Ok((Some(id), path, media.duration_seconds));
+            return Ok((Some(id), media_path, media.duration_seconds, media.chapters));
         }
 
-        let path = PathBuf::from(trimmed);
-        if !path.is_file() {
-            return Err(OpsError::NotFound(format!(
-                "file not found: {}",
-                path.display()
-            )));
-        }
-        Ok((None, path, None))
+        Err(OpsError::NotFound(format!(
+            "media item or file not found: {trimmed}"
+        )))
     }
 }
 
@@ -2524,22 +2957,133 @@ fn resolve_configured_transcriber(explicit: Option<&str>) -> Option<String> {
         })
 }
 
+const PARAGRAPH_WINDOW_MS: u64 = 25_000;
+
+fn chapter_title_for_timestamp(chapters: &[Chapter], timestamp_seconds: u64) -> Option<String> {
+    for (idx, ch) in chapters.iter().enumerate() {
+        let next_start = chapters.get(idx + 1).map(|c| c.start_seconds);
+        let end = ch.end_seconds.or(next_start);
+        let after_start = timestamp_seconds >= ch.start_seconds;
+        let before_end = end.is_none_or(|e| timestamp_seconds < e);
+        if after_start && before_end {
+            return Some(ch.title.clone());
+        }
+    }
+    None
+}
+
+fn pick_chapter_frame_timestamps(
+    chapters: &[Chapter],
+    duration: Option<u64>,
+    max_frames: usize,
+) -> Vec<u64> {
+    if chapters.is_empty() || max_frames == 0 {
+        return Vec::new();
+    }
+    let selected: Vec<&Chapter> = if chapters.len() <= max_frames {
+        chapters.iter().collect()
+    } else {
+        (0..max_frames)
+            .map(|i| {
+                let idx = (i * chapters.len()) / max_frames;
+                &chapters[idx.min(chapters.len() - 1)]
+            })
+            .collect()
+    };
+    let mut out = Vec::with_capacity(selected.len());
+    for (idx, ch) in selected.iter().enumerate() {
+        let next_start = chapters
+            .iter()
+            .find(|c| c.start_seconds > ch.start_seconds)
+            .map(|c| c.start_seconds);
+        let end = ch.end_seconds.or(next_start).or(duration);
+        let offset = match end {
+            Some(e) if e.saturating_sub(ch.start_seconds) >= 6 => 2,
+            _ if idx == 0 => 0,
+            _ => 0,
+        };
+        let ts = ch.start_seconds.saturating_add(offset);
+        if !out.contains(&ts) {
+            out.push(ts);
+        }
+    }
+    out
+}
+
+type ResolvedMediaTarget = (Option<MediaId>, PathBuf, Option<u64>, Vec<Chapter>);
+type TranscriptWindow = (Option<(u64, u64)>, Option<Chapter>);
+
+fn resolve_transcript_window(
+    explicit_range_ms: Option<(u64, u64)>,
+    chapter_selector: Option<&str>,
+    chapters: &[Chapter],
+    duration_seconds: Option<u64>,
+) -> Result<TranscriptWindow, OpsError> {
+    let Some(raw) = chapter_selector.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((explicit_range_ms, None));
+    };
+    if chapters.is_empty() {
+        return Err(OpsError::InvalidArgument(
+            "no chapters stored for this media item".to_owned(),
+        ));
+    }
+    let matched_idx = if let Ok(one_based) = raw.parse::<usize>() {
+        if one_based == 0 || one_based > chapters.len() {
+            return Err(OpsError::InvalidArgument(format!(
+                "chapter {one_based} out of range (1..={})",
+                chapters.len()
+            )));
+        }
+        one_based - 1
+    } else {
+        let needle = raw.to_ascii_lowercase();
+        chapters
+            .iter()
+            .position(|c| c.title.to_ascii_lowercase().contains(&needle))
+            .ok_or_else(|| {
+                OpsError::NotFound(format!("no chapter matching '{raw}' in media chapters"))
+            })?
+    };
+
+    let ch = chapters[matched_idx].clone();
+    let start_s = ch.start_seconds;
+    let end_s = ch
+        .end_seconds
+        .or_else(|| chapters.get(matched_idx + 1).map(|next| next.start_seconds))
+        .or(duration_seconds)
+        .unwrap_or(u64::MAX / 1_000);
+    Ok((
+        Some((start_s.saturating_mul(1_000), end_s.saturating_mul(1_000))),
+        Some(ch),
+    ))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "transcript formatting takes source metadata, format, chapters, windowing, and pagination bounds"
+)]
 fn build_transcript_outcome(
     source: &str,
     media_id: Option<MediaId>,
     language: String,
     format: TranscriptFormat,
     all_segments: Vec<TranscriptSegment>,
+    chapters: &[Chapter],
     range_ms: Option<(u64, u64)>,
+    after_ms: Option<u64>,
+    offset_chars: Option<usize>,
     max_chars: Option<usize>,
+    chapter: Option<Chapter>,
 ) -> TranscriptOutcome {
-    let segments: Vec<TranscriptSegment> = match range_ms {
-        Some((start_ms, end_ms)) => all_segments
-            .into_iter()
-            .filter(|seg| seg.end_ms > start_ms && seg.start_ms < end_ms)
-            .collect(),
-        None => all_segments,
-    };
+    let segments: Vec<TranscriptSegment> = all_segments
+        .into_iter()
+        .filter(|seg| {
+            let in_range = range_ms
+                .is_none_or(|(start_ms, end_ms)| seg.end_ms > start_ms && seg.start_ms < end_ms);
+            let after_ok = after_ms.is_none_or(|ms| seg.start_ms >= ms);
+            in_range && after_ok
+        })
+        .collect();
 
     let plain_text = segments
         .iter()
@@ -2547,8 +3091,15 @@ fn build_transcript_outcome(
         .collect::<Vec<_>>()
         .join("\n");
 
-    let (formatted, truncated, total_chars) =
-        format_transcript_output(format, &plain_text, &segments, max_chars);
+    let (formatted, truncated, total_chars, next_offset_chars, next_from_ms) =
+        format_transcript_output(
+            format,
+            &plain_text,
+            &segments,
+            chapters,
+            offset_chars,
+            max_chars,
+        );
 
     TranscriptOutcome {
         source: source.to_owned(),
@@ -2560,6 +3111,10 @@ fn build_transcript_outcome(
         segments,
         truncated,
         total_chars,
+        next_offset_chars,
+        next_from_ms,
+        chapter,
+        output_path: None,
     }
 }
 
@@ -2718,54 +3273,213 @@ fn format_timestamp_ms(ms: u64) -> String {
     }
 }
 
+fn render_paragraph_blocks(segments: &[TranscriptSegment]) -> Vec<(u64, String)> {
+    let mut blocks: Vec<(u64, String)> = Vec::new();
+    let mut cur_start: Option<u64> = None;
+    let mut cur_text = String::new();
+    for seg in segments {
+        let trimmed = seg.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match cur_start {
+            None => {
+                cur_start = Some(seg.start_ms);
+                cur_text.push_str(trimmed);
+            }
+            Some(start)
+                if seg.start_ms.saturating_sub(start) >= PARAGRAPH_WINDOW_MS
+                    && cur_text.len() >= 120 =>
+            {
+                blocks.push((
+                    start,
+                    format!("[{}] {cur_text}", format_timestamp_ms(start)),
+                ));
+                cur_start = Some(seg.start_ms);
+                cur_text.clear();
+                cur_text.push_str(trimmed);
+            }
+            Some(_) => {
+                cur_text.push(' ');
+                cur_text.push_str(trimmed);
+            }
+        }
+    }
+    if let Some(start) = cur_start
+        && !cur_text.is_empty()
+    {
+        blocks.push((
+            start,
+            format!("[{}] {cur_text}", format_timestamp_ms(start)),
+        ));
+    }
+    blocks
+}
+
+fn render_chapter_blocks(
+    segments: &[TranscriptSegment],
+    chapters: &[Chapter],
+) -> Vec<(u64, String)> {
+    if chapters.is_empty() {
+        return render_paragraph_blocks(segments);
+    }
+    let mut out: Vec<(u64, String)> = Vec::new();
+    for (idx, ch) in chapters.iter().enumerate() {
+        let start_ms = ch.start_seconds.saturating_mul(1_000);
+        let end_ms = ch
+            .end_seconds
+            .or_else(|| chapters.get(idx + 1).map(|next| next.start_seconds))
+            .map(|s| s.saturating_mul(1_000));
+        let ch_segs: Vec<TranscriptSegment> = segments
+            .iter()
+            .filter(|seg| seg.start_ms >= start_ms && end_ms.is_none_or(|end| seg.start_ms < end))
+            .cloned()
+            .collect();
+        if ch_segs.is_empty() {
+            continue;
+        }
+        out.push((
+            start_ms,
+            format!("## [{}] {}", format_timestamp_ms(start_ms), ch.title),
+        ));
+        out.extend(render_paragraph_blocks(&ch_segs));
+    }
+    if out.is_empty() {
+        return render_paragraph_blocks(segments);
+    }
+    out
+}
+
+fn paginate_blocks(
+    blocks: &[(u64, String)],
+    separator: &str,
+    offset_chars: Option<usize>,
+    max_chars: Option<usize>,
+) -> (String, bool, usize, Option<usize>, Option<u64>) {
+    let sep_len = separator.chars().count();
+    let mut full = String::new();
+    let mut starts: Vec<(usize, u64)> = Vec::with_capacity(blocks.len());
+    let mut cursor = 0usize;
+    for (idx, (ms, text)) in blocks.iter().enumerate() {
+        if idx > 0 {
+            full.push_str(separator);
+            cursor += sep_len;
+        }
+        starts.push((cursor, *ms));
+        full.push_str(text);
+        cursor += text.chars().count();
+    }
+
+    let total = cursor;
+    let skip = offset_chars.unwrap_or(0).min(total);
+    let remaining = total.saturating_sub(skip);
+    let (slice, truncated, next_offset) = match max_chars {
+        Some(limit) if remaining > limit => {
+            let text: String = full.chars().skip(skip).take(limit).collect();
+            (text, true, Some(skip + limit))
+        }
+        _ => {
+            let text: String = full.chars().skip(skip).collect();
+            (text, false, None)
+        }
+    };
+    let next_from_ms = next_offset.and_then(|end_pos| {
+        starts
+            .iter()
+            .find(|(char_pos, _)| *char_pos >= end_pos)
+            .map(|(_, ms)| *ms)
+    });
+    (slice, truncated, total, next_offset, next_from_ms)
+}
+
 fn format_transcript_output(
     format: TranscriptFormat,
-    plain_text: &str,
+    _plain_text: &str,
     segments: &[TranscriptSegment],
+    chapters: &[Chapter],
+    offset_chars: Option<usize>,
     max_chars: Option<usize>,
-) -> (String, bool, usize) {
+) -> (String, bool, usize, Option<usize>, Option<u64>) {
     match format {
-        TranscriptFormat::Text => truncate_chars(plain_text, max_chars),
-        TranscriptFormat::Timestamped => {
-            let rendered = segments
+        TranscriptFormat::Text => {
+            let blocks: Vec<(u64, String)> = segments
                 .iter()
-                .map(|seg| format!("[{}] {}", format_timestamp_ms(seg.start_ms), seg.text))
-                .collect::<Vec<_>>()
-                .join("\n");
-            truncate_chars(&rendered, max_chars)
+                .map(|seg| (seg.start_ms, seg.text.clone()))
+                .collect();
+            paginate_blocks(&blocks, "\n", offset_chars, max_chars)
         }
-        TranscriptFormat::Json => truncate_json_segments(segments, max_chars),
+        TranscriptFormat::Timestamped => {
+            let blocks: Vec<(u64, String)> = segments
+                .iter()
+                .map(|seg| {
+                    (
+                        seg.start_ms,
+                        format!("[{}] {}", format_timestamp_ms(seg.start_ms), seg.text),
+                    )
+                })
+                .collect();
+            paginate_blocks(&blocks, "\n", offset_chars, max_chars)
+        }
+        TranscriptFormat::Paragraphs => {
+            let blocks = render_paragraph_blocks(segments);
+            paginate_blocks(&blocks, "\n\n", offset_chars, max_chars)
+        }
+        TranscriptFormat::Chapters => {
+            let blocks = render_chapter_blocks(segments, chapters);
+            paginate_blocks(&blocks, "\n\n", offset_chars, max_chars)
+        }
+        TranscriptFormat::Json => {
+            let (text, truncated, total, emitted) =
+                truncate_json_segments_count(segments, max_chars);
+            let next_from_ms = if truncated {
+                segments.get(emitted).map(|seg| seg.start_ms)
+            } else {
+                None
+            };
+            (text, truncated, total, None, next_from_ms)
+        }
     }
 }
 
-fn truncate_json_segments(
+fn truncate_json_segments_count(
     segments: &[TranscriptSegment],
     max_chars: Option<usize>,
-) -> (String, bool, usize) {
+) -> (String, bool, usize, usize) {
     let full = serde_json::to_string_pretty(segments).unwrap_or_else(|_| "[]".to_owned());
     let total = full.chars().count();
     let Some(limit) = max_chars else {
-        return (full, false, total);
+        return (full, false, total, segments.len());
     };
     if total <= limit {
-        return (full, false, total);
+        return (full, false, total, segments.len());
     }
 
     let mut lo = 0usize;
     let mut hi = segments.len();
     let mut best = "[]".to_owned();
+    let mut best_count = 0usize;
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
         let candidate =
             serde_json::to_string_pretty(&segments[..mid]).unwrap_or_else(|_| "[]".to_owned());
         if candidate.chars().count() <= limit {
             best = candidate;
+            best_count = mid;
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
-    (best, true, total)
+    (best, true, total, best_count)
+}
+
+#[cfg(test)]
+fn truncate_json_segments(
+    segments: &[TranscriptSegment],
+    max_chars: Option<usize>,
+) -> (String, bool, usize) {
+    let (text, truncated, total, _) = truncate_json_segments_count(segments, max_chars);
+    (text, truncated, total)
 }
 
 fn truncate_chars(input: &str, max_chars: Option<usize>) -> (String, bool, usize) {
@@ -2880,7 +3594,9 @@ mod tests {
     #[test]
     fn grab_request_defaults_and_include_full_probe_false() {
         let default_req = GrabRequest::default();
-        assert!(default_req.include_full_probe);
+        assert!(!default_req.include_full_probe);
+        assert!(!default_req.with_transcript);
+        assert!(!default_req.force);
         assert_eq!(default_req.preset, Preset::Best);
         assert_eq!(default_req.quality, None);
         assert_eq!(default_req.output_format, None);
@@ -2889,20 +3605,20 @@ mod tests {
         assert_eq!(default_req.route, None);
         assert_eq!(default_req.cookie_override, None);
 
-        let fast_req = GrabRequest {
+        let full_req = GrabRequest {
             url: "https://example.com/video",
-            include_full_probe: false,
+            include_full_probe: true,
             ..GrabRequest::default()
         };
-        assert_eq!(fast_req.url, "https://example.com/video");
-        assert!(!fast_req.include_full_probe);
-        assert_eq!(fast_req.preset, Preset::Best);
-        assert_eq!(fast_req.quality, None);
-        assert_eq!(fast_req.output_format, None);
-        assert_eq!(fast_req.clip, None);
-        assert_eq!(fast_req.output_dir, None);
-        assert_eq!(fast_req.route, None);
-        assert_eq!(fast_req.cookie_override, None);
+        assert_eq!(full_req.url, "https://example.com/video");
+        assert!(full_req.include_full_probe);
+        assert_eq!(full_req.preset, Preset::Best);
+        assert_eq!(full_req.quality, None);
+        assert_eq!(full_req.output_format, None);
+        assert_eq!(full_req.clip, None);
+        assert_eq!(full_req.output_dir, None);
+        assert_eq!(full_req.route, None);
+        assert_eq!(full_req.cookie_override, None);
     }
 
     #[test]
@@ -3183,6 +3899,7 @@ mod tests {
             .insert_media(&MediaRecord {
                 id: media_id,
                 url: format!("https://example.com/watch?v={media_id}"),
+                external_id: None,
                 title: title.to_owned(),
                 uploader: None,
                 duration_seconds: Some(120),
@@ -3190,6 +3907,7 @@ mod tests {
                 codec: Some("h264".to_owned()),
                 size_bytes: 2048,
                 thumbnail_path: None,
+                chapters: Vec::new(),
                 created_at_ms: 1_700_000_000_000,
             })
             .unwrap();
@@ -3724,6 +4442,193 @@ mod tests {
                 .last_error
                 .as_deref()
                 .is_some_and(|e| e.contains("boom"))
+        );
+    }
+
+    #[test]
+    fn transcript_pagination_paragraphs_chapters_and_flexible_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let ops = make_file_ops(dir.path());
+        let media_id = MediaId::new();
+        let media_file = dir.path().join("demo.mp4");
+        spool_store::durable::write_atomic(&media_file, b"fake-media").unwrap();
+        ops.store
+            .insert_media(&MediaRecord {
+                id: media_id,
+                url: "https://example.com/watch?v=chdemo".to_owned(),
+                external_id: Some("chdemo".to_owned()),
+                title: "Chaptered Talk".to_owned(),
+                uploader: Some("Media Lab".to_owned()),
+                duration_seconds: Some(120),
+                file_path: media_file.display().to_string(),
+                codec: Some("av1".to_owned()),
+                size_bytes: 10,
+                thumbnail_path: None,
+                chapters: vec![
+                    Chapter {
+                        title: "Intro".to_owned(),
+                        start_seconds: 0,
+                        end_seconds: Some(40),
+                    },
+                    Chapter {
+                        title: "Splat Engine".to_owned(),
+                        start_seconds: 40,
+                        end_seconds: Some(120),
+                    },
+                ],
+                created_at_ms: 1_700_000_000_000,
+            })
+            .unwrap();
+        ops.store
+            .upsert_transcript(&TranscriptRecord {
+                media_id,
+                language: "en".to_owned(),
+                plain_text: "Opening words\nMore intro\nNow the splat engine\nClosing notes"
+                    .to_owned(),
+                segments: vec![
+                    TranscriptSegment {
+                        start_ms: 1_000,
+                        end_ms: 10_000,
+                        text: "Opening words".to_owned(),
+                    },
+                    TranscriptSegment {
+                        start_ms: 15_000,
+                        end_ms: 30_000,
+                        text: "More intro".to_owned(),
+                    },
+                    TranscriptSegment {
+                        start_ms: 45_000,
+                        end_ms: 60_000,
+                        text: "Now the splat engine".to_owned(),
+                    },
+                    TranscriptSegment {
+                        start_ms: 90_000,
+                        end_ms: 110_000,
+                        text: "Closing notes".to_owned(),
+                    },
+                ],
+                created_at_ms: 1_700_000_001_000,
+            })
+            .unwrap();
+
+        // Flexible target resolution: external ID, UUID prefix, and URL all resolve.
+        assert_eq!(ops.resolve_media_id("chdemo").unwrap(), media_id);
+        let prefix = &media_id.to_string()[..8];
+        assert_eq!(ops.resolve_media_id(prefix).unwrap(), media_id);
+        assert_eq!(
+            ops.resolve_media_id("https://example.com/watch?v=chdemo")
+                .unwrap(),
+            media_id
+        );
+
+        // Chapter-grouped format renders headings.
+        let ch_out = ops
+            .transcript(&TranscriptRequest {
+                target: "chdemo",
+                language: "en",
+                format: TranscriptFormat::Chapters,
+                max_chars: None,
+                offset_chars: None,
+                after_ms: None,
+                range: None,
+                chapter: None,
+                cookie_override: None,
+                refresh: false,
+                from_audio: false,
+                transcriber: None,
+            })
+            .unwrap();
+        assert!(ch_out.formatted.contains("## [00:00] Intro"));
+        assert!(ch_out.formatted.contains("## [00:40] Splat Engine"));
+
+        // Chapter slicing by title substring and 1-based index.
+        let sliced = ops
+            .transcript(&TranscriptRequest {
+                target: "https://example.com/watch?v=chdemo",
+                language: "en",
+                format: TranscriptFormat::Paragraphs,
+                max_chars: None,
+                offset_chars: None,
+                after_ms: None,
+                range: None,
+                chapter: Some("splat"),
+                cookie_override: None,
+                refresh: false,
+                from_audio: false,
+                transcriber: None,
+            })
+            .unwrap();
+        assert_eq!(
+            sliced.chapter.as_ref().map(|c| c.title.as_str()),
+            Some("Splat Engine")
+        );
+        assert!(sliced.formatted.contains("splat engine"));
+        assert!(!sliced.formatted.contains("Opening words"));
+
+        // Pagination returns continuation cursors and page 2 completes the text.
+        let page1 = ops
+            .transcript(&TranscriptRequest {
+                target: prefix,
+                language: "en",
+                format: TranscriptFormat::Timestamped,
+                max_chars: Some(30),
+                offset_chars: None,
+                after_ms: None,
+                range: None,
+                chapter: None,
+                cookie_override: None,
+                refresh: false,
+                from_audio: false,
+                transcriber: None,
+            })
+            .unwrap();
+        assert!(page1.truncated);
+        let next_off = page1.next_offset_chars.expect("next_offset_chars");
+        assert!(page1.next_from_ms.is_some());
+        let page2 = ops
+            .transcript(&TranscriptRequest {
+                target: prefix,
+                language: "en",
+                format: TranscriptFormat::Timestamped,
+                max_chars: Some(500),
+                offset_chars: Some(next_off),
+                after_ms: None,
+                range: None,
+                chapter: None,
+                cookie_override: None,
+                refresh: false,
+                from_audio: false,
+                transcriber: None,
+            })
+            .unwrap();
+        assert!(!page2.truncated);
+        assert_eq!(page2.next_offset_chars, None);
+        assert!(page2.formatted.contains("Closing notes"));
+
+        // Idempotent grab reuses the existing on-disk download without invoking yt-dlp.
+        let reused = ops
+            .grab(&GrabRequest {
+                url: "https://example.com/watch?v=chdemo",
+                with_transcript: true,
+                ..GrabRequest::default()
+            })
+            .unwrap();
+        assert!(reused.reused);
+        assert_eq!(reused.media.as_ref().map(|m| m.id), Some(media_id));
+        assert_eq!(
+            reused.transcript.as_ref().map(|t| t.language.as_str()),
+            Some("en")
+        );
+
+        // Structured missing-yt-dlp error suggests `spool doctor --update`.
+        let err = ops.require_tool(ToolKind::YtDlp).unwrap_err();
+        let structured = err.to_structured();
+        assert_eq!(structured.code, "tool_unavailable");
+        assert!(
+            structured
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("spool doctor --update"))
         );
     }
 }

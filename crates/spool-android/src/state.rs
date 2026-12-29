@@ -1032,6 +1032,7 @@ impl AppState {
                 quality: Some(self.quality),
                 output_format: Some(self.output_format),
                 auto_transcribe: self.config.auto_transcribe_on_grab,
+                force: false,
             }));
         }
     }
@@ -2630,16 +2631,22 @@ impl AppState {
                                 ThumbnailSource::Media(detail.media.id),
                             );
                         }
-                        let probe_url = detail.media.url.clone();
-                        let should_probe = self.detail_chapters_probed_for != Some(media_id)
-                            && validate_media_url(probe_url.trim()).is_ok();
-                        if should_probe && let Some(backend) = &self.backend {
+                        if detail.media.chapters.is_empty() {
+                            let probe_url = detail.media.url.clone();
+                            let should_probe = self.detail_chapters_probed_for != Some(media_id)
+                                && validate_media_url(probe_url.trim()).is_ok();
+                            if should_probe && let Some(backend) = &self.backend {
+                                self.detail_chapters_probed_for = Some(media_id);
+                                backend.send(BackendCommand::ProbeDetail {
+                                    generation: self.generation,
+                                    media_id,
+                                    url: probe_url,
+                                });
+                            }
+                        } else {
+                            self.store_cached_chapters(media_id, detail.media.chapters.clone());
+                            self.detail_chapters = detail.media.chapters.clone();
                             self.detail_chapters_probed_for = Some(media_id);
-                            backend.send(BackendCommand::ProbeDetail {
-                                generation: self.generation,
-                                media_id,
-                                url: probe_url,
-                            });
                         }
                         let media_clone = detail.media.clone();
                         self.media_detail = Some(detail);

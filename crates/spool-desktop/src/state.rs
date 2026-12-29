@@ -1831,6 +1831,32 @@ impl AppState {
         }
     }
 
+    /// Populates the clip start and end inputs from a selected chapter.
+    pub(crate) fn select_chapter_for_clip(
+        &mut self,
+        start_seconds: u64,
+        end_seconds: Option<u64>,
+        title: &str,
+    ) {
+        let format_ts = |secs: u64| {
+            let h = secs / 3600;
+            let m = (secs % 3600) / 60;
+            let s = secs % 60;
+            if h > 0 {
+                format!("{h}:{m:02}:{s:02}")
+            } else {
+                format!("{m}:{s:02}")
+            }
+        };
+        let end = end_seconds.or_else(|| self.selected_media().and_then(|m| m.duration_seconds));
+        self.clip_from_input = TextEdit::new(format_ts(start_seconds));
+        if let Some(e) = end.filter(|e| *e > start_seconds) {
+            self.clip_to_input = TextEdit::new(format_ts(e));
+        }
+        self.error = None;
+        self.notice = Some(format!("Clip range filled from chapter \"{title}\"."));
+    }
+
     /// Validates the clip timestamp inputs and dispatches clipping for the selected media item.
     pub(crate) fn submit_clip_selected(&mut self) {
         let Some(media_id) = self.selected_media_id else {

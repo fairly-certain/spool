@@ -9,19 +9,21 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use spool_engine::AudioExtractFormat;
 use spool_protocol::{
-    CookieSource, HookId, JobId, JobState, MediaId, OutputFormat, Preset, SubscribeRequest,
-    SubscriptionId, VideoQuality,
+    CookieSource, HookId, JobId, JobState, MediaId, OutputFormat, Preset, StructuredError,
+    SubscribeRequest, SubscriptionId, VideoQuality,
 };
 use spool_store::{EventFilter, SpoolStore};
 use uuid::Uuid;
 
 use crate::events_ipc::{self, DEFAULT_WAIT_SECS, MAX_WAIT_SECS};
-use crate::ops::{GrabRequest, SpoolOps, TranscriptFormat, TranscriptRequest};
+use crate::ops::{GrabRequest, OpsError, SpoolOps, TranscriptFormat, TranscriptRequest};
 
 const MAX_LINE_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_MCP_TRANSCRIPT_MAX_CHARS: usize = 24_000;
 const MAX_MCP_LIMIT: usize = 100;
 const MAX_ACTIVE_WAITS: usize = 8;
+const MAX_INLINE_IMAGES: usize = 4;
+const MAX_INLINE_IMAGE_BYTES: usize = 512 * 1024;
 const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-11-25";
 
@@ -33,11 +35,32 @@ const ERR_INVALID_PARAMS: i32 = -32602;
 enum CallError {
     InvalidParams(String),
     Tool(String),
+    Structured(StructuredError),
 }
 
 impl From<String> for CallError {
     fn from(message: String) -> Self {
         Self::Tool(message)
+    }
+}
+
+impl From<OpsError> for CallError {
+    fn from(err: OpsError) -> Self {
+        Self::Structured(err.to_structured())
+    }
+}
+
+enum ToolSuccess {
+    Json(Value),
+    WithBlocks {
+        payload: Value,
+        extra_blocks: Vec<Value>,
+    },
+}
+
+impl From<Value> for ToolSuccess {
+    fn from(value: Value) -> Self {
+        Self::Json(value)
     }
 }
 
@@ -327,7 +350,7 @@ fn handle_initialize(id: &Value, params: &Value) -> Value {
                 "name": "spool",
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "instructions": "Local-first media grabber, transcript store, and clip engine. Use spool_probe to inspect URLs before grabbing, spool_transcript for cleaned subtitles or audio STT fallback, spool_transcript_ingest to save external transcripts, spool_audio for audio extraction, spool_clip/spool_frames for ffmpeg extraction, spool_queue to inspect jobs, spool_library to search cached transcripts, spool_events/spool_wait/spool_trigger/spool_hooks for reactive event coordination, and spool_doctor to verify tools."
+            "instructions": "Local-first media grabber, transcript store, and clip engine. Use spool_probe for compact metadata/chapters (pass include_formats: true for raw yt-dlp formats), spool_grab (supports single url, batch urls, and include_transcript: true) to download and persist media, spool_transcript (supports paragraphs/chapters formats, chapter slicing, and offset_chars/after_ms pagination) for cleaned subtitles or STT fallback, spool_transcript_ingest to save external transcripts, spool_audio for audio extraction, spool_clip/spool_frames (supports chapters: true, contact_sheet: true, inline_images: true) for ffmpeg extraction, spool_queue to inspect jobs, spool_library to search titles, uploaders, and transcripts, spool_events/spool_wait/spool_trigger/spool_hooks for reactive event coordination, and spool_doctor (update: true installs managed yt-dlp and reports cookie health) to verify tools."
         }),
     )
 }
@@ -363,24 +386,27 @@ fn handle_tools_call(ops: &SpoolOps, id: &Value, params: &Value) -> RequestDispa
                 RequestDispatch::Immediate(jsonrpc_error(id, ERR_INVALID_PARAMS, &message))
             }
             Err(CallError::Tool(message)) => RequestDispatch::Immediate(tool_err(id, &message)),
+            Err(CallError::Structured(err)) => {
+                RequestDispatch::Immediate(tool_err_structured(id, &err))
+            }
         };
     }
 
-    let result = match name {
-        "spool_probe" => call_probe(ops, args),
-        "spool_grab" => call_grab(ops, args),
-        "spool_transcript" => call_transcript(ops, args),
-        "spool_transcript_ingest" => call_transcript_ingest(ops, args),
-        "spool_audio" => call_audio(ops, args),
-        "spool_clip" => call_clip(ops, args),
+    let result: Result<ToolSuccess, CallError> = match name {
+        "spool_probe" => call_probe(ops, args).map(ToolSuccess::from),
+        "spool_grab" => call_grab(ops, args).map(ToolSuccess::from),
+        "spool_transcript" => call_transcript(ops, args).map(ToolSuccess::from),
+        "spool_transcript_ingest" => call_transcript_ingest(ops, args).map(ToolSuccess::from),
+        "spool_audio" => call_audio(ops, args).map(ToolSuccess::from),
+        "spool_clip" => call_clip(ops, args).map(ToolSuccess::from),
         "spool_frames" => call_frames(ops, args),
-        "spool_queue" => call_queue(ops, args),
-        "spool_library" => call_library(ops, args),
-        "spool_subs" => call_subs(ops, args),
-        "spool_events" => call_events(ops, args),
-        "spool_trigger" => call_trigger(ops, args),
-        "spool_hooks" => call_hooks(ops, args),
-        "spool_doctor" => call_doctor(ops, args),
+        "spool_queue" => call_queue(ops, args).map(ToolSuccess::from),
+        "spool_library" => call_library(ops, args).map(ToolSuccess::from),
+        "spool_subs" => call_subs(ops, args).map(ToolSuccess::from),
+        "spool_events" => call_events(ops, args).map(ToolSuccess::from),
+        "spool_trigger" => call_trigger(ops, args).map(ToolSuccess::from),
+        "spool_hooks" => call_hooks(ops, args).map(ToolSuccess::from),
+        "spool_doctor" => call_doctor(ops, args).map(ToolSuccess::from),
         other => {
             return RequestDispatch::Immediate(jsonrpc_error(
                 id,
@@ -391,9 +417,14 @@ fn handle_tools_call(ops: &SpoolOps, id: &Value, params: &Value) -> RequestDispa
     };
 
     RequestDispatch::Immediate(match result {
-        Ok(payload) => tool_ok(id, &payload),
+        Ok(ToolSuccess::Json(payload)) => tool_ok(id, &payload),
+        Ok(ToolSuccess::WithBlocks {
+            payload,
+            extra_blocks,
+        }) => tool_ok_with_blocks(id, &payload, extra_blocks),
         Err(CallError::InvalidParams(message)) => jsonrpc_error(id, ERR_INVALID_PARAMS, &message),
         Err(CallError::Tool(message)) => tool_err(id, &message),
+        Err(CallError::Structured(err)) => tool_err_structured(id, &err),
     })
 }
 
@@ -472,15 +503,50 @@ fn parse_cookie_override(args: &Value) -> Result<Option<CookieSource>, String> {
 fn call_probe(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
     let url = req_str(args, "url")?;
     let route = opt_str(args, "route")?;
+    let include_formats = opt_bool(args, "include_formats")?.unwrap_or(false);
     let cookie_override = parse_cookie_override(args)?;
-    let probe = ops
-        .probe(url, route, cookie_override.as_ref())
-        .map_err(|e| e.to_string())?;
-    Ok(serde_json::to_value(probe).map_err(|e| e.to_string())?)
+    let probe = ops.probe(url, route, cookie_override.as_ref())?;
+    if include_formats {
+        Ok(serde_json::to_value(probe).map_err(|e| e.to_string())?)
+    } else {
+        Ok(serde_json::to_value(probe.to_summary()).map_err(|e| e.to_string())?)
+    }
 }
 
 fn call_grab(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
-    let url = req_str(args, "url")?;
+    let single_url = opt_str(args, "url")?;
+    let batch_urls: Option<Vec<String>> = match args.get("urls") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "urls entries must be non-empty strings".to_owned())?;
+                out.push(s.to_owned());
+            }
+            if out.is_empty() {
+                return Err("urls array must not be empty".to_owned().into());
+            }
+            Some(out)
+        }
+        Some(_) => {
+            return Err("parameter 'urls' must be an array of strings"
+                .to_owned()
+                .into());
+        }
+    };
+    if single_url.is_some() && batch_urls.is_some() {
+        return Err("provide either 'url' or 'urls', not both".to_owned().into());
+    }
+    if single_url.is_none() && batch_urls.is_none() {
+        return Err("missing required parameter 'url' or 'urls'"
+            .to_owned()
+            .into());
+    }
+
     let preset = match opt_str(args, "preset")? {
         Some(raw) => Preset::parse(raw).ok_or_else(|| format!("invalid preset '{raw}'"))?,
         None => Preset::Best,
@@ -509,19 +575,74 @@ fn call_grab(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
     let output_dir = opt_str(args, "output_dir")?.map(Path::new);
     let route = opt_str(args, "route")?;
     let cookie_override = parse_cookie_override(args)?;
-    let outcome = ops
-        .grab(&GrabRequest {
-            url,
+    let include_full_probe = opt_bool(args, "include_full_probe")?.unwrap_or(false);
+    let with_transcript = opt_bool(args, "include_transcript")?.unwrap_or(false);
+    let transcript_language = opt_str(args, "language")?.unwrap_or("en");
+    let force = opt_bool(args, "force")?.unwrap_or(false);
+
+    if let Some(urls) = batch_urls {
+        let concurrency = opt_usize(args, "concurrency")?.unwrap_or(3).min(8);
+        let batch = ops.grab_batch(
+            &urls,
             preset,
             quality,
             output_format,
             clip,
             output_dir,
             route,
-            cookie_override,
-            include_full_probe: true,
-        })
-        .map_err(|e| e.to_string())?;
+            cookie_override.as_ref(),
+            include_full_probe,
+            with_transcript,
+            transcript_language,
+            force,
+            concurrency,
+        )?;
+        let results: Vec<Value> = batch
+            .into_iter()
+            .map(|(url, res)| match res {
+                Ok(outcome) => json!({
+                    "url": url,
+                    "ok": true,
+                    "reused": outcome.reused,
+                    "job": outcome.job,
+                    "media": outcome.media,
+                    "file_path": outcome.file_path,
+                    "probe": outcome.probe,
+                    "probe_summary": outcome.probe_summary,
+                    "transcript": outcome.transcript,
+                    "transcript_error": outcome.transcript_error,
+                }),
+                Err(err) => {
+                    let s = err.to_structured();
+                    json!({
+                        "url": url,
+                        "ok": false,
+                        "code": s.code,
+                        "error": s.error,
+                        "hint": s.hint,
+                        "retryable": s.retryable,
+                    })
+                }
+            })
+            .collect();
+        return Ok(json!({ "results": results }));
+    }
+
+    let url = single_url.ok_or_else(|| "missing required parameter 'url'".to_owned())?;
+    let outcome = ops.grab(&GrabRequest {
+        url,
+        preset,
+        quality,
+        output_format,
+        clip,
+        output_dir,
+        route,
+        cookie_override,
+        include_full_probe,
+        with_transcript,
+        transcript_language,
+        force,
+    })?;
     Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
 }
 
@@ -535,6 +656,14 @@ fn call_transcript(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
         None => TranscriptFormat::Text,
     };
     let max_chars = opt_usize(args, "max_chars")?.or(Some(DEFAULT_MCP_TRANSCRIPT_MAX_CHARS));
+    let offset_chars = opt_u64_any(args, "offset_chars")?
+        .map(|v| {
+            usize::try_from(v).map_err(|_| {
+                CallError::InvalidParams("parameter 'offset_chars' exceeds usize range".to_owned())
+            })
+        })
+        .transpose()?;
+    let after_ms = opt_u64_any(args, "after_ms")?;
     let range = match (opt_str(args, "range_from")?, opt_str(args, "range_to")?) {
         (Some(from), Some(to)) => Some((from, to)),
         (None, None) => None,
@@ -544,23 +673,25 @@ fn call_transcript(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
                 .into());
         }
     };
+    let chapter = opt_str(args, "chapter")?;
     let cookie_override = parse_cookie_override(args)?;
     let refresh = opt_bool(args, "refresh")?.unwrap_or(false);
     let from_audio = opt_bool(args, "from_audio")?.unwrap_or(false);
     let transcriber = opt_str(args, "transcriber")?;
-    let outcome = ops
-        .transcript(&TranscriptRequest {
-            target,
-            language,
-            format,
-            max_chars,
-            range,
-            cookie_override,
-            refresh,
-            from_audio,
-            transcriber,
-        })
-        .map_err(|e| e.to_string())?;
+    let outcome = ops.transcript(&TranscriptRequest {
+        target,
+        language,
+        format,
+        max_chars,
+        offset_chars,
+        after_ms,
+        range,
+        chapter,
+        cookie_override,
+        refresh,
+        from_audio,
+        transcriber,
+    })?;
     let returned_chars = outcome.formatted.chars().count();
     Ok(json!({
         "media_id": outcome.media_id,
@@ -569,26 +700,27 @@ fn call_transcript(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
         "total_chars": outcome.total_chars,
         "returned_chars": returned_chars,
         "truncated": outcome.truncated,
+        "next_offset_chars": outcome.next_offset_chars,
+        "next_from_ms": outcome.next_from_ms,
+        "chapter": outcome.chapter,
         "segment_count": outcome.segments.len(),
         "text": outcome.formatted,
     }))
 }
 
 fn call_transcript_ingest(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
-    let media_id = parse_media_id_arg(args)?;
+    let media_id = resolve_media_id_arg(ops, args)?;
     let content = req_str(args, "content")?;
     let language = opt_str(args, "language")?.unwrap_or("en");
     let source = opt_str(args, "source")?;
-    let outcome = ops
-        .transcript_ingest(
-            media_id,
-            content,
-            language,
-            source,
-            TranscriptFormat::Text,
-            Some(DEFAULT_MCP_TRANSCRIPT_MAX_CHARS),
-        )
-        .map_err(|e| e.to_string())?;
+    let outcome = ops.transcript_ingest(
+        media_id,
+        content,
+        language,
+        source,
+        TranscriptFormat::Text,
+        Some(DEFAULT_MCP_TRANSCRIPT_MAX_CHARS),
+    )?;
     Ok(json!({
         "media_id": outcome.media_id,
         "language": outcome.language,
@@ -596,6 +728,8 @@ fn call_transcript_ingest(ops: &SpoolOps, args: &Value) -> Result<Value, CallErr
         "segment_count": outcome.segments.len(),
         "total_chars": outcome.total_chars,
         "truncated": outcome.truncated,
+        "next_offset_chars": outcome.next_offset_chars,
+        "next_from_ms": outcome.next_from_ms,
         "text": outcome.formatted,
     }))
 }
@@ -610,9 +744,7 @@ fn call_audio(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
     };
     let mono_16k = opt_bool(args, "mono_16k")?.unwrap_or(false);
     let output = opt_str(args, "output")?.map(Path::new);
-    let outcome = ops
-        .extract_audio(target, format, mono_16k, output)
-        .map_err(|e| e.to_string())?;
+    let outcome = ops.extract_audio(target, format, mono_16k, output)?;
     Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
 }
 
@@ -751,7 +883,7 @@ fn call_clip(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
     Ok(serde_json::to_value(clip).map_err(|e| e.to_string())?)
 }
 
-fn call_frames(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
+fn call_frames(ops: &SpoolOps, args: &Value) -> Result<ToolSuccess, CallError> {
     let target = req_str(args, "target")?;
     let every_seconds = opt_u64(args, "every_seconds")?;
     let timestamps = match args.get("timestamps") {
@@ -766,22 +898,57 @@ fn call_frames(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
             .collect::<Result<Vec<_>, _>>()?,
         Some(_) => return Err("timestamps must be an array of strings".to_owned().into()),
     };
+    let chapters = opt_bool(args, "chapters")?.unwrap_or(false);
+    let contact_sheet = opt_bool(args, "contact_sheet")?.unwrap_or(false);
+    let inline_images = opt_bool(args, "inline_images")?.unwrap_or(false);
     let max_frames = opt_usize(args, "max_frames")?.unwrap_or(12);
     let width_u64 = opt_u64(args, "width")?.unwrap_or(1280);
     let width = u32::try_from(width_u64).map_err(|_| "width exceeds u32 range".to_owned())?;
     let output_dir = opt_str(args, "output_dir")?.map(Path::new);
 
-    let outcome = ops
-        .frames(
-            target,
-            every_seconds,
-            &timestamps,
-            max_frames,
-            width,
-            output_dir,
-        )
-        .map_err(|e| e.to_string())?;
-    Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
+    let outcome = ops.frames(
+        target,
+        every_seconds,
+        &timestamps,
+        chapters,
+        contact_sheet,
+        max_frames,
+        width,
+        output_dir,
+    )?;
+
+    let mut extra_blocks = Vec::new();
+    if inline_images {
+        let mut candidate_paths: Vec<&str> = Vec::new();
+        if let Some(ref sheet) = outcome.contact_sheet_path {
+            candidate_paths.push(sheet.as_str());
+        } else {
+            for frame in outcome.frames.iter().take(MAX_INLINE_IMAGES) {
+                candidate_paths.push(frame.path.as_str());
+            }
+        }
+        for path_str in candidate_paths {
+            if let Ok(bytes) = std::fs::read(path_str)
+                && bytes.len() <= MAX_INLINE_IMAGE_BYTES
+            {
+                extra_blocks.push(json!({
+                    "type": "image",
+                    "data": encode_base64(&bytes),
+                    "mimeType": "image/jpeg",
+                }));
+            }
+        }
+    }
+
+    let payload = serde_json::to_value(outcome).map_err(|e| e.to_string())?;
+    if extra_blocks.is_empty() {
+        Ok(ToolSuccess::Json(payload))
+    } else {
+        Ok(ToolSuccess::WithBlocks {
+            payload,
+            extra_blocks,
+        })
+    }
 }
 
 fn call_queue(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
@@ -847,13 +1014,13 @@ fn call_library(ops: &SpoolOps, args: &Value) -> Result<Value, CallError> {
             Ok(serde_json::to_value(hits).map_err(|e| e.to_string())?)
         }
         "show" => {
-            let media_id = parse_media_id_arg(args)?;
-            let outcome = ops.library_show(media_id).map_err(|e| e.to_string())?;
+            let media_id = resolve_media_id_arg(ops, args)?;
+            let outcome = ops.library_show(media_id)?;
             Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
         }
         "rm" => {
-            let media_id = parse_media_id_arg(args)?;
-            let removed = ops.library_rm(media_id).map_err(|e| e.to_string())?;
+            let media_id = resolve_media_id_arg(ops, args)?;
+            let removed = ops.library_rm(media_id)?;
             Ok(json!({ "media_id": media_id, "removed": removed }))
         }
         other => Err(format!(
@@ -993,6 +1160,11 @@ fn parse_media_id_arg(args: &Value) -> Result<MediaId, String> {
     Ok(MediaId(uuid))
 }
 
+fn resolve_media_id_arg(ops: &SpoolOps, args: &Value) -> Result<MediaId, CallError> {
+    let raw = req_str(args, "media_id")?;
+    Ok(ops.resolve_media_id(raw)?)
+}
+
 fn parse_subscription_id_arg(args: &Value) -> Result<SubscriptionId, String> {
     let raw = req_str(args, "subscription_id")?;
     let uuid = Uuid::parse_str(raw).map_err(|_| format!("invalid subscription_id UUID '{raw}'"))?;
@@ -1035,14 +1207,64 @@ fn tool_ok(id: &Value, payload: &Value) -> Value {
     )
 }
 
-fn tool_err(id: &Value, message: &str) -> Value {
+fn tool_ok_with_blocks(id: &Value, payload: &Value, extra_blocks: Vec<Value>) -> Value {
+    let text = serde_json::to_string(payload).unwrap_or_else(|_| payload.to_string());
+    let mut content = Vec::with_capacity(1 + extra_blocks.len());
+    content.push(json!({ "type": "text", "text": text }));
+    content.extend(extra_blocks);
     jsonrpc_ok(
         id,
         &json!({
-            "content": [{ "type": "text", "text": message }],
+            "content": content,
+            "isError": false,
+        }),
+    )
+}
+
+fn tool_err(id: &Value, message: &str) -> Value {
+    let structured = StructuredError {
+        ok: false,
+        code: "tool_error".to_owned(),
+        error: message.to_owned(),
+        hint: None,
+        retryable: None,
+    };
+    tool_err_structured(id, &structured)
+}
+
+fn tool_err_structured(id: &Value, err: &StructuredError) -> Value {
+    let text = serde_json::to_string(err).unwrap_or_else(|_| err.error.clone());
+    jsonrpc_ok(
+        id,
+        &json!({
+            "content": [{ "type": "text", "text": text }],
             "isError": true,
         }),
     )
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(char::from(TABLE[((n >> 18) & 0x3f) as usize]));
+        out.push(char::from(TABLE[((n >> 12) & 0x3f) as usize]));
+        if chunk.len() > 1 {
+            out.push(char::from(TABLE[((n >> 6) & 0x3f) as usize]));
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(char::from(TABLE[(n & 0x3f) as usize]));
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 fn tool_definitions() -> &'static Value {
@@ -1051,11 +1273,12 @@ fn tool_definitions() -> &'static Value {
         json!([
         {
             "name": "spool_probe",
-            "description": "Fetch metadata, chapters, formats, and available subtitle languages for a media URL without downloading it.",
+            "description": "Fetch compact metadata, chapters, resolution/codec summary, and primary subtitle languages for a media URL without downloading it. Set include_formats: true for all raw yt-dlp formats and translated subtitle languages.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "url": { "type": "string", "description": "HTTP(S) media URL to probe." },
+                    "include_formats": { "type": "boolean", "description": "Return all raw yt-dlp format rows and translated subtitle languages instead of a compact summary (default: false)." },
                     "route": { "type": "string", "description": "Optional proxy URL or named route (via SPOOL_ROUTE_<NAME>)." },
                     "cookies_from_browser": {
                         "type": "string",
@@ -1076,11 +1299,17 @@ fn tool_definitions() -> &'static Value {
         },
         {
             "name": "spool_grab",
-            "description": "Queue, probe, download, and persist a media item to the local Spool library.",
+            "description": "Queue, download, and persist one or more media URLs to the local Spool library (with inline chapters, optional transcript caching, and URL deduplication).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "url": { "type": "string", "description": "HTTP(S) media URL to download." },
+                    "url": { "type": "string", "description": "Single HTTP(S) media URL to download." },
+                    "urls": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Multiple HTTP(S) media URLs to download concurrently (mutually exclusive with url)."
+                    },
+                    "concurrency": { "type": "integer", "minimum": 1, "maximum": 8, "description": "Maximum concurrent downloads when urls is set (default: 3)." },
                     "preset": {
                         "type": "string",
                         "enum": ["best", "video1080p", "audio", "subs-only", "clip"],
@@ -1100,6 +1329,10 @@ fn tool_definitions() -> &'static Value {
                     "clip_to": { "type": "string", "description": "Optional end timestamp (SS, MM:SS, or HH:MM:SS)." },
                     "output_dir": { "type": "string", "description": "Optional output directory override." },
                     "route": { "type": "string", "description": "Optional proxy URL or named route (via SPOOL_ROUTE_<NAME>)." },
+                    "include_transcript": { "type": "boolean", "description": "Also fetch and cache subtitles alongside the downloaded media (default: false)." },
+                    "language": { "type": "string", "description": "Preferred subtitle language when include_transcript is true (default: en)." },
+                    "force": { "type": "boolean", "description": "Force a fresh download even when the URL is already present in the library (default: false)." },
+                    "include_full_probe": { "type": "boolean", "description": "Include full raw yt-dlp formats and subtitle languages in the response (default: false)." },
                     "cookies_from_browser": {
                         "type": "string",
                         "description": "Optional browser cookie override: none, brave, chrome, firefox, safari, edge, <browser>:<profile>, or file:<path>. Omit to inherit saved settings."
@@ -1113,26 +1346,28 @@ fn tool_definitions() -> &'static Value {
                         "description": "Optional path to a Netscape cookies.txt file. Omit to inherit saved settings."
                     }
                 },
-                "required": ["url"],
                 "additionalProperties": false
             }
         },
         {
             "name": "spool_transcript",
-            "description": "Load a cleaned transcript from the local store by media_id UUID or fetch subtitles from an HTTP(S) URL.",
+            "description": "Load a cleaned transcript from the local store (by media_id UUID, prefix, external video ID, or indexed URL) or fetch subtitles from an HTTP(S) URL. Supports paragraph/chapter grouping, chapter slicing, and pagination cursors.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target": { "type": "string", "description": "MediaId UUID or HTTP(S) URL." },
+                    "target": { "type": "string", "description": "MediaId UUID, unique UUID prefix, external platform ID, or HTTP(S) URL." },
                     "language": { "type": "string", "description": "Preferred subtitle language code (default: en)." },
                     "format": {
                         "type": "string",
-                        "enum": ["text", "timestamped", "json"],
-                        "description": "Output format (default: text)."
+                        "enum": ["text", "timestamped", "paragraphs", "chapters", "json"],
+                        "description": "Output format (default: text). 'paragraphs' groups short captions into ~25s blocks; 'chapters' adds stored chapter headings."
                     },
-                    "max_chars": { "type": "integer", "minimum": 1, "description": "Optional maximum character budget." },
+                    "max_chars": { "type": "integer", "minimum": 1, "description": "Optional maximum character budget (default: 24000)." },
+                    "offset_chars": { "type": "integer", "minimum": 0, "description": "Character offset for paginating truncated transcripts (pass next_offset_chars from previous response)." },
+                    "after_ms": { "type": "integer", "minimum": 0, "description": "Only include segments starting at or after this millisecond timestamp (pass next_from_ms from previous response)." },
                     "range_from": { "type": "string", "description": "Optional range start timestamp." },
                     "range_to": { "type": "string", "description": "Optional range end timestamp." },
+                    "chapter": { "type": "string", "description": "Optional 1-based chapter index or title substring filter (mutually exclusive with range_from/range_to)." },
                     "cookies_from_browser": {
                         "type": "string",
                         "description": "Optional browser cookie override: none, brave, chrome, firefox, safari, edge, <browser>:<profile>, or file:<path>. Omit to inherit saved settings."
@@ -1168,7 +1403,7 @@ fn tool_definitions() -> &'static Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "media_id": { "type": "string", "description": "Media UUID to attach the transcript to." },
+                    "media_id": { "type": "string", "description": "Media UUID, prefix, external video ID, or URL to attach the transcript to." },
                     "content": { "type": "string", "description": "Raw transcript content (JSON, WebVTT, SRT, or plain text)." },
                     "language": { "type": "string", "description": "Language code (default: en)." },
                     "source": { "type": "string", "description": "Optional producer label (e.g. hex, whisper)." }
@@ -1179,11 +1414,11 @@ fn tool_definitions() -> &'static Value {
         },
         {
             "name": "spool_audio",
-            "description": "Extract an audio track from a saved media item (UUID) or local media file path using ffmpeg.",
+            "description": "Extract an audio track from a saved media item (UUID, prefix, external ID, or URL) or local media file path using ffmpeg.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target": { "type": "string", "description": "MediaId UUID or local media file path." },
+                    "target": { "type": "string", "description": "MediaId UUID, prefix, external ID, URL, or local media file path." },
                     "format": {
                         "type": "string",
                         "enum": ["wav", "m4a", "mp3", "flac"],
@@ -1198,11 +1433,11 @@ fn tool_definitions() -> &'static Value {
         },
         {
             "name": "spool_clip",
-            "description": "Cut a validated timestamp range from a saved media item (UUID) or local file path using ffmpeg.",
+            "description": "Cut a validated timestamp range from a saved media item (UUID, prefix, external ID, or URL) or local file path using ffmpeg.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target": { "type": "string", "description": "MediaId UUID or local media file path." },
+                    "target": { "type": "string", "description": "MediaId UUID, prefix, external ID, URL, or local media file path." },
                     "from": { "type": "string", "description": "Start timestamp (SS, MM:SS, or HH:MM:SS)." },
                     "to": { "type": "string", "description": "End timestamp (SS, MM:SS, or HH:MM:SS)." },
                     "output_path": { "type": "string", "description": "Optional output file path." }
@@ -1213,17 +1448,20 @@ fn tool_definitions() -> &'static Value {
         },
         {
             "name": "spool_frames",
-            "description": "Extract bounded JPEG keyframes from a saved media item (UUID) or local file path using ffmpeg.",
+            "description": "Extract bounded JPEG keyframes with timestamps and chapter labels from a saved media item or local file path using ffmpeg. Optionally stitches a contact sheet or returns inline MCP image blocks.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target": { "type": "string", "description": "MediaId UUID or local media file path." },
+                    "target": { "type": "string", "description": "MediaId UUID, prefix, external ID, URL, or local media file path." },
                     "every_seconds": { "type": "integer", "minimum": 1, "description": "Extract one frame every N seconds." },
                     "timestamps": {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Explicit timestamps (SS, MM:SS, or HH:MM:SS)."
                     },
+                    "chapters": { "type": "boolean", "description": "Extract one representative frame per stored chapter (mutually exclusive with every_seconds/timestamps)." },
+                    "contact_sheet": { "type": "boolean", "description": "Also stitch extracted frames into a single tiled contact-sheet.jpg (default: false)." },
+                    "inline_images": { "type": "boolean", "description": "Include bounded base64 JPEG MCP image blocks (contact sheet or up to 4 frames <= 512 KiB each; default: false)." },
                     "max_frames": { "type": "integer", "minimum": 1, "description": "Maximum number of frames (default: 12)." },
                     "width": { "type": "integer", "minimum": 1, "description": "Maximum frame width in pixels (default: 1280)." },
                     "output_dir": { "type": "string", "description": "Optional output directory for extracted JPEGs." }
@@ -1257,7 +1495,7 @@ fn tool_definitions() -> &'static Value {
         },
         {
             "name": "spool_library",
-            "description": "List, FTS5-search, inspect, or remove saved media items and cached transcripts.",
+            "description": "List, FTS5-search (titles, uploaders, external IDs, and transcripts), inspect, or remove saved media items.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1267,7 +1505,7 @@ fn tool_definitions() -> &'static Value {
                         "description": "Library operation to perform."
                     },
                     "query": { "type": "string", "description": "Search query (required for search)." },
-                    "media_id": { "type": "string", "description": "Media UUID (required for show and rm)." },
+                    "media_id": { "type": "string", "description": "Media UUID, prefix, external video ID, or URL (required for show and rm)." },
                     "limit": { "type": "integer", "minimum": 1, "description": "Maximum items to return (default: 20)." }
                 },
                 "required": ["action"],
@@ -1387,7 +1625,7 @@ fn tool_definitions() -> &'static Value {
         },
         {
             "name": "spool_doctor",
-            "description": "Check yt-dlp, deno, node, ffmpeg, and ffprobe health and optionally update yt-dlp nightly.",
+            "description": "Check yt-dlp, bun, deno, node, ffmpeg, ffprobe, and browser/file cookie health; pass update: true to install or update managed yt-dlp nightly.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1595,6 +1833,7 @@ mod tests {
             .insert_media(&MediaRecord {
                 id: media_id,
                 url: "https://example.com/watch?v=42".to_owned(),
+                external_id: Some("vid42".to_owned()),
                 title: "Rust Async Deep Dive".to_owned(),
                 uploader: Some("Spool Channel".to_owned()),
                 duration_seconds: Some(600),
@@ -1602,6 +1841,7 @@ mod tests {
                 codec: Some("h264".to_owned()),
                 size_bytes: 1024,
                 thumbnail_path: None,
+                chapters: Vec::new(),
                 created_at_ms: 1_700_000_000_000,
             })
             .unwrap();
@@ -1962,6 +2202,7 @@ mod tests {
             .insert_media(&MediaRecord {
                 id: media_id,
                 url: "https://example.com/watch?v=long".to_owned(),
+                external_id: None,
                 title: "Long Video".to_owned(),
                 uploader: None,
                 duration_seconds: Some(1_000),
@@ -1969,6 +2210,7 @@ mod tests {
                 codec: None,
                 size_bytes: 100,
                 thumbnail_path: None,
+                chapters: Vec::new(),
                 created_at_ms: 1_700_000_000_000,
             })
             .unwrap();
@@ -2129,6 +2371,7 @@ mod tests {
             .insert_media(&MediaRecord {
                 id: media_id,
                 url: "https://example.com/watch?v=ingest".to_owned(),
+                external_id: None,
                 title: "Ingest MCP Video".to_owned(),
                 uploader: None,
                 duration_seconds: Some(60),
@@ -2136,6 +2379,7 @@ mod tests {
                 codec: None,
                 size_bytes: 512,
                 thumbnail_path: None,
+                chapters: Vec::new(),
                 created_at_ms: 1_700_000_000_000,
             })
             .unwrap();
@@ -2444,5 +2688,106 @@ mod tests {
             serde_json::from_str(cycle[4]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(list_after.as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn mcp_structured_errors_title_search_pagination_and_doctor_schema() {
+        let ops = make_test_ops();
+        let media_id = MediaId::new();
+        ops.store
+            .insert_media(&MediaRecord {
+                id: media_id,
+                url: "https://example.com/watch?v=u9KNtnCZDMI".to_owned(),
+                external_id: Some("u9KNtnCZDMI".to_owned()),
+                title: "Learning From Failure".to_owned(),
+                uploader: Some("Media Molecule".to_owned()),
+                duration_seconds: Some(1_846),
+                file_path: "/tmp/dreams.webm".to_owned(),
+                codec: Some("av1".to_owned()),
+                size_bytes: 1_024,
+                thumbnail_path: None,
+                chapters: Vec::new(),
+                created_at_ms: 1_700_000_000_000,
+            })
+            .unwrap();
+
+        // Title search matches even before any transcript exists, and flexible external_id works in show.
+        let responses = run_rpc(
+            &ops,
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_library",
+                        "arguments": { "action": "search", "query": "Learning From Failure" }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_library",
+                        "arguments": { "action": "show", "media_id": "u9KNtnCZDMI" }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spool_probe",
+                        "arguments": { "url": "https://example.com/watch?v=missing-tool" }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/list"
+                }),
+            ],
+        );
+
+        let hits: Value = serde_json::from_str(
+            responses[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        assert_eq!(hits[0]["media_id"], media_id.to_string());
+
+        let shown: Value = serde_json::from_str(
+            responses[1]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(shown["media"]["id"], media_id.to_string());
+
+        // Missing yt-dlp returns structured JSON error with remediation hint.
+        assert_eq!(responses[2]["result"]["isError"], true);
+        let probe_err: Value = serde_json::from_str(
+            responses[2]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(probe_err["ok"], false);
+        assert_eq!(probe_err["code"], "tool_unavailable");
+        assert!(
+            probe_err["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("spool doctor --update"))
+        );
+
+        // spool_doctor description mentions bun and cookie health.
+        let tools = responses[3]["result"]["tools"].as_array().unwrap();
+        let doctor_tool = tools.iter().find(|t| t["name"] == "spool_doctor").unwrap();
+        let desc = doctor_tool["description"].as_str().unwrap();
+        assert!(desc.contains("bun"));
+        assert!(desc.contains("cookie"));
     }
 }

@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use rune::{Image, ImageCache};
 use spool_protocol::{
-    BrowserCookies, ClipId, ClipRecord, EventKind, HookId, HookRecord, JobId, JobRecord, JobState,
-    MediaId, MediaRecord, MediaSummaryMeta, OutputFormat, Preset, ProgressEvent, SpoolEvent,
-    ToolKind, ToolStatus, TranscriptRecord, TranscriptSegment, VideoQuality,
+    BrowserCookies, Chapter, ClipId, ClipRecord, EventKind, HookId, HookRecord, JobId, JobRecord,
+    JobState, MediaId, MediaRecord, MediaSummaryMeta, OutputFormat, Preset, ProgressEvent,
+    SpoolEvent, ToolKind, ToolStatus, TranscriptRecord, TranscriptSegment, VideoQuality,
 };
 
 use crate::state::{AppState, MediaDetails, Section};
@@ -254,6 +254,7 @@ pub(crate) fn scene_library_transcript() -> AppState {
         MediaRecord {
             id: first_id,
             url: "https://www.youtube.com/watch?v=spool-demo-1".to_owned(),
+            external_id: Some("spool-demo-1".to_owned()),
             title: "Building Local-First Desktop Tools in Rust".to_owned(),
             uploader: Some("Fairly Certain".to_owned()),
             duration_seconds: Some(1_245),
@@ -261,11 +262,29 @@ pub(crate) fn scene_library_transcript() -> AppState {
             codec: Some("av01".to_owned()),
             size_bytes: 184_549_376,
             thumbnail_path: Some(thumb_1.to_owned()),
+            chapters: vec![
+                Chapter {
+                    title: "Architecture & Crate DAG".to_owned(),
+                    start_seconds: 0,
+                    end_seconds: Some(320),
+                },
+                Chapter {
+                    title: "SQLite WAL & Event Log".to_owned(),
+                    start_seconds: 320,
+                    end_seconds: Some(780),
+                },
+                Chapter {
+                    title: "Native Rune UI".to_owned(),
+                    start_seconds: 780,
+                    end_seconds: Some(1_245),
+                },
+            ],
             created_at_ms: 1_766_690_000_000,
         },
         MediaRecord {
             id: second_id,
             url: "https://www.youtube.com/watch?v=spool-demo-2".to_owned(),
+            external_id: Some("spool-demo-2".to_owned()),
             title: "SQLite WAL and FTS5 for Agent Transcripts".to_owned(),
             uploader: Some("Systems Notes".to_owned()),
             duration_seconds: Some(980),
@@ -273,11 +292,13 @@ pub(crate) fn scene_library_transcript() -> AppState {
             codec: Some("h264".to_owned()),
             size_bytes: 112_197_632,
             thumbnail_path: Some(thumb_2.to_owned()),
+            chapters: Vec::new(),
             created_at_ms: 1_766_680_000_000,
         },
         MediaRecord {
             id: third_id,
             url: "https://www.youtube.com/watch?v=spool-demo-3".to_owned(),
+            external_id: Some("spool-demo-3".to_owned()),
             title: "Zero-Allocation Layout in Native GPU UIs".to_owned(),
             uploader: Some("Rune Graphics".to_owned()),
             duration_seconds: Some(642),
@@ -285,6 +306,7 @@ pub(crate) fn scene_library_transcript() -> AppState {
             codec: Some("vp9".to_owned()),
             size_bytes: 79_691_776,
             thumbnail_path: Some(thumb_3.to_owned()),
+            chapters: Vec::new(),
             created_at_ms: 1_766_670_000_000,
         },
     ];

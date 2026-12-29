@@ -7,16 +7,16 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use spool_protocol::{
-    AgentAuditEntry, BrowserCookies, ClipId, ClipRecord, EventKind, HookId, HookRecord, JobId,
-    JobRecord, JobState, MediaId, MediaRecord, MediaSummaryMeta, OutputFormat, Preset, SpoolEvent,
-    SubscriptionId, SubscriptionRecord, ToolKind, ToolStatus, TranscriptRecord,
+    AgentAuditEntry, BrowserCookies, Chapter, ClipId, ClipRecord, EventKind, HookId, HookRecord,
+    JobId, JobRecord, JobState, MediaId, MediaRecord, MediaSummaryMeta, OutputFormat, Preset,
+    SpoolEvent, SubscriptionId, SubscriptionRecord, ToolKind, ToolStatus, TranscriptRecord,
     TranscriptSearchHit, TranscriptSegment, VideoQuality,
 };
 use thiserror::Error;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 5;
-const USER_SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i64 = 6;
+const USER_SCHEMA_VERSION: i32 = 6;
 const EVENTS_BOOT_EPOCH_KEY: &str = "events.boot_epoch";
 const EVENTS_PURGED_BEFORE_SEQ_KEY: &str = "events.purged_before_seq";
 /// Default age retention bound (in days) for durable events (`0` disables age pruning).
@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE TABLE IF NOT EXISTS media_items (
     id TEXT PRIMARY KEY,
     url TEXT NOT NULL,
+    external_id TEXT,
     title TEXT NOT NULL,
     uploader TEXT,
     duration_seconds INTEGER,
@@ -78,8 +79,35 @@ CREATE TABLE IF NOT EXISTS media_items (
     codec TEXT,
     size_bytes INTEGER NOT NULL,
     thumbnail_path TEXT,
+    chapters_json TEXT,
     created_at_ms INTEGER NOT NULL
 );
+
+CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts5(
+    title,
+    uploader,
+    external_id,
+    content='media_items',
+    content_rowid='rowid',
+    tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS media_ai AFTER INSERT ON media_items BEGIN
+    INSERT INTO media_fts(rowid, title, uploader, external_id)
+    VALUES (new.rowid, new.title, COALESCE(new.uploader, ''), COALESCE(new.external_id, ''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS media_ad AFTER DELETE ON media_items BEGIN
+    INSERT INTO media_fts(media_fts, rowid, title, uploader, external_id)
+    VALUES ('delete', old.rowid, old.title, COALESCE(old.uploader, ''), COALESCE(old.external_id, ''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS media_au AFTER UPDATE ON media_items BEGIN
+    INSERT INTO media_fts(media_fts, rowid, title, uploader, external_id)
+    VALUES ('delete', old.rowid, old.title, COALESCE(old.uploader, ''), COALESCE(old.external_id, ''));
+    INSERT INTO media_fts(rowid, title, uploader, external_id)
+    VALUES (new.rowid, new.title, COALESCE(new.uploader, ''), COALESCE(new.external_id, ''));
+END;
 
 CREATE TABLE IF NOT EXISTS transcripts (
     rowid INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -193,6 +221,7 @@ CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_jobs_state_created ON jobs(state, created_at_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_url ON jobs(url);
 CREATE INDEX IF NOT EXISTS idx_media_url ON media_items(url);
+CREATE INDEX IF NOT EXISTS idx_media_external_id ON media_items(external_id);
 CREATE INDEX IF NOT EXISTS idx_media_created ON media_items(created_at_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_clips_media ON clips(media_id, start_seconds);
 CREATE INDEX IF NOT EXISTS idx_transcripts_media_created ON transcripts(media_id, created_at_ms DESC, rowid DESC);
@@ -271,15 +300,26 @@ impl SpoolStore {
             // SQLite forbids changing journal_mode inside a transaction.
             conn.execute_batch("PRAGMA journal_mode = WAL;")?;
             let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+            // Add any missing columns on existing tables before running SCHEMA_SQL so
+            // indexes and FTS5 triggers referencing new columns succeed on v1..v5 databases.
+            if table_exists(&tx, "jobs")? {
+                ensure_column(&tx, "jobs", "title", "TEXT")?;
+                ensure_column(&tx, "jobs", "uploader", "TEXT")?;
+                ensure_column(&tx, "jobs", "duration_seconds", "INTEGER")?;
+                ensure_column(&tx, "jobs", "thumbnail_path", "TEXT")?;
+                ensure_column(&tx, "jobs", "quality", "TEXT")?;
+                ensure_column(&tx, "jobs", "output_format", "TEXT")?;
+                ensure_column(&tx, "jobs", "cookies", "TEXT")?;
+            }
+            if table_exists(&tx, "media_items")? {
+                ensure_column(&tx, "media_items", "thumbnail_path", "TEXT")?;
+                ensure_column(&tx, "media_items", "external_id", "TEXT")?;
+                ensure_column(&tx, "media_items", "chapters_json", "TEXT")?;
+            }
             tx.execute_batch(SCHEMA_SQL)?;
-            ensure_column(&tx, "jobs", "title", "TEXT")?;
-            ensure_column(&tx, "jobs", "uploader", "TEXT")?;
-            ensure_column(&tx, "jobs", "duration_seconds", "INTEGER")?;
-            ensure_column(&tx, "jobs", "thumbnail_path", "TEXT")?;
-            ensure_column(&tx, "jobs", "quality", "TEXT")?;
-            ensure_column(&tx, "jobs", "output_format", "TEXT")?;
-            ensure_column(&tx, "jobs", "cookies", "TEXT")?;
-            ensure_column(&tx, "media_items", "thumbnail_path", "TEXT")?;
+            if user_version < 6 {
+                tx.execute("INSERT INTO media_fts(media_fts) VALUES('rebuild')", [])?;
+            }
             let now_ms = sql_now_ms(&tx)?;
             let boot_epoch = generate_boot_epoch();
             tx.execute(
@@ -718,17 +758,23 @@ impl SpoolStore {
     /// Inserts a new media item into the library and atomically records a
     /// [`EventKind::MediaAdded`] event.
     pub fn insert_media(&self, media: &MediaRecord) -> Result<(), StoreError> {
+        let chapters_json = if media.chapters.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&media.chapters)?)
+        };
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO media_items (
-                    id, url, title, uploader, duration_seconds, file_path, codec, size_bytes,
-                    thumbnail_path, created_at_ms
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    id, url, external_id, title, uploader, duration_seconds, file_path, codec,
+                    size_bytes, thumbnail_path, chapters_json, created_at_ms
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             )?;
             stmt.execute(params![
                 media.id.to_string(),
                 media.url,
+                media.external_id,
                 media.title,
                 media.uploader,
                 media.duration_seconds.map(u64_to_i64),
@@ -736,6 +782,7 @@ impl SpoolStore {
                 media.codec,
                 u64_to_i64(media.size_bytes),
                 media.thumbnail_path,
+                chapters_json,
                 media.created_at_ms,
             ])?;
             drop(insert_event_tx(
@@ -757,8 +804,8 @@ impl SpoolStore {
     /// Fetches a media item by ID, if it exists.
     pub fn get_media(&self, id: MediaId) -> Result<Option<MediaRecord>, StoreError> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, url, title, uploader, duration_seconds, file_path, codec, size_bytes,
-                    thumbnail_path, created_at_ms
+            "SELECT id, url, external_id, title, uploader, duration_seconds, file_path, codec,
+                    size_bytes, thumbnail_path, chapters_json, created_at_ms
              FROM media_items
              WHERE id = ?1",
         )?;
@@ -769,14 +816,102 @@ impl SpoolStore {
         Ok(row)
     }
 
+    /// Finds the most recent media item matching an exact URL.
+    pub fn find_media_by_url(&self, url: &str) -> Result<Option<MediaRecord>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, url, external_id, title, uploader, duration_seconds, file_path, codec,
+                    size_bytes, thumbnail_path, chapters_json, created_at_ms
+             FROM media_items
+             WHERE url = ?1
+             ORDER BY created_at_ms DESC, rowid DESC
+             LIMIT 1",
+        )?;
+        let row = stmt
+            .query_row([url], read_media_row)
+            .optional()?
+            .transpose()?;
+        Ok(row)
+    }
+
+    /// Finds the most recent media item matching an exact platform external ID (e.g. `YouTube` ID).
+    pub fn find_media_by_external_id(
+        &self,
+        external_id: &str,
+    ) -> Result<Option<MediaRecord>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, url, external_id, title, uploader, duration_seconds, file_path, codec,
+                    size_bytes, thumbnail_path, chapters_json, created_at_ms
+             FROM media_items
+             WHERE external_id = ?1
+             ORDER BY created_at_ms DESC, rowid DESC
+             LIMIT 1",
+        )?;
+        let row = stmt
+            .query_row([external_id], read_media_row)
+            .optional()?
+            .transpose()?;
+        Ok(row)
+    }
+
+    /// Finds up to `limit` media items whose UUID string starts with `prefix` (case-insensitive).
+    pub fn find_media_by_id_prefix(
+        &self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<MediaRecord>, StoreError> {
+        let clean = prefix.trim().to_ascii_lowercase();
+        if clean.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let pattern = format!("{clean}%");
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, url, external_id, title, uploader, duration_seconds, file_path, codec,
+                    size_bytes, thumbnail_path, chapters_json, created_at_ms
+             FROM media_items
+             WHERE LOWER(id) LIKE ?1
+             ORDER BY created_at_ms DESC, rowid DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![pattern, usize_to_i64(limit)], read_media_row)?;
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(row??);
+        }
+        Ok(results)
+    }
+
+    /// Persists chapters (and optional external ID) on an existing media item.
+    ///
+    /// Returns `true` when the row existed and was updated.
+    pub fn update_media_chapters(
+        &self,
+        id: MediaId,
+        external_id: Option<&str>,
+        chapters: &[Chapter],
+    ) -> Result<bool, StoreError> {
+        let chapters_json = if chapters.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(chapters)?)
+        };
+        let mut stmt = self.conn.prepare_cached(
+            "UPDATE media_items
+             SET external_id = COALESCE(?1, external_id),
+                 chapters_json = COALESCE(?2, chapters_json)
+             WHERE id = ?3",
+        )?;
+        let affected = stmt.execute(params![external_id, chapters_json, id.to_string()])?;
+        Ok(affected > 0)
+    }
+
     /// Lists library media items ordered from newest to oldest.
     pub fn list_media(&self, limit: usize) -> Result<Vec<MediaRecord>, StoreError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, url, title, uploader, duration_seconds, file_path, codec, size_bytes,
-                    thumbnail_path, created_at_ms
+            "SELECT id, url, external_id, title, uploader, duration_seconds, file_path, codec,
+                    size_bytes, thumbnail_path, chapters_json, created_at_ms
              FROM media_items
              ORDER BY created_at_ms DESC, rowid DESC
              LIMIT ?1",
@@ -1114,6 +1249,82 @@ impl SpoolStore {
                 title,
                 language,
                 snippet,
+                match_source: Some("transcript".to_owned()),
+            });
+        }
+        Ok(hits)
+    }
+
+    /// Performs a safe, ranked FTS5 search across cached transcripts AND media metadata
+    /// (titles, uploaders, and external video IDs).
+    ///
+    /// Transcript hits appear first with highlighted transcript snippets; matching library items
+    /// not already returned via transcript hits are appended from `media_fts`.
+    pub fn search_library(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<TranscriptSearchHit>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(match_query) = sanitize_fts_query(query) else {
+            return Ok(Vec::new());
+        };
+
+        let mut hits = self.search_transcripts(query, limit)?;
+        if hits.len() >= limit {
+            return Ok(hits);
+        }
+
+        let remaining = limit.saturating_sub(hits.len());
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT m.id, m.title, m.uploader,
+                    snippet(media_fts, -1, '[', ']', '...', 12) AS snippet,
+                    (SELECT t.language FROM transcripts t
+                     WHERE t.media_id = m.id
+                     ORDER BY t.created_at_ms DESC, t.rowid DESC
+                     LIMIT 1) AS lang
+             FROM media_fts
+             JOIN media_items m ON m.rowid = media_fts.rowid
+             WHERE media_fts MATCH ?1
+             ORDER BY bm25(media_fts), m.created_at_ms DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![match_query, usize_to_i64(limit.max(remaining))],
+            |row| {
+                let media_id_raw: String = row.get(0)?;
+                let title: String = row.get(1)?;
+                let uploader: Option<String> = row.get(2)?;
+                let snippet: String = row.get(3)?;
+                let lang: Option<String> = row.get(4)?;
+                Ok((media_id_raw, title, uploader, snippet, lang))
+            },
+        )?;
+        for row in rows {
+            if hits.len() >= limit {
+                break;
+            }
+            let (media_id_raw, title, uploader, snippet, lang) = row?;
+            let media_id = parse_media_id(&media_id_raw)?;
+            if hits.iter().any(|h| h.media_id == media_id) {
+                continue;
+            }
+            let clean_snippet = if snippet.trim().is_empty() {
+                uploader
+                    .as_deref()
+                    .filter(|u| !u.trim().is_empty())
+                    .map_or_else(|| title.clone(), |up| format!("{title} — {up}"))
+            } else {
+                snippet
+            };
+            hits.push(TranscriptSearchHit {
+                media_id,
+                title,
+                language: lang.unwrap_or_default(),
+                snippet: clean_snippet,
+                match_source: Some("metadata".to_owned()),
             });
         }
         Ok(hits)
@@ -1877,6 +2088,15 @@ fn read_media_meta_rows<P: rusqlite::Params>(
     Ok(results)
 }
 
+fn table_exists(conn: &Connection, table: &str) -> Result<bool, StoreError> {
+    let exists: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get(0),
+    )?;
+    Ok(exists != 0)
+}
+
 fn ensure_column(
     conn: &Connection,
     table: &str,
@@ -2066,14 +2286,16 @@ fn read_job_row(row: &Row<'_>) -> rusqlite::Result<Result<JobRecord, StoreError>
 fn read_media_row(row: &Row<'_>) -> rusqlite::Result<Result<MediaRecord, StoreError>> {
     let id_raw: String = row.get(0)?;
     let url: String = row.get(1)?;
-    let title: String = row.get(2)?;
-    let uploader: Option<String> = row.get(3)?;
-    let duration_raw: Option<i64> = row.get(4)?;
-    let file_path: String = row.get(5)?;
-    let codec: Option<String> = row.get(6)?;
-    let size_raw: i64 = row.get(7)?;
-    let thumbnail_path: Option<String> = row.get(8)?;
-    let created_at_ms: i64 = row.get(9)?;
+    let external_id: Option<String> = row.get(2)?;
+    let title: String = row.get(3)?;
+    let uploader: Option<String> = row.get(4)?;
+    let duration_raw: Option<i64> = row.get(5)?;
+    let file_path: String = row.get(6)?;
+    let codec: Option<String> = row.get(7)?;
+    let size_raw: i64 = row.get(8)?;
+    let thumbnail_path: Option<String> = row.get(9)?;
+    let chapters_raw: Option<String> = row.get(10)?;
+    let created_at_ms: i64 = row.get(11)?;
 
     Ok((|| {
         let id = parse_media_id(&id_raw)?;
@@ -2081,9 +2303,14 @@ fn read_media_row(row: &Row<'_>) -> rusqlite::Result<Result<MediaRecord, StoreEr
             .map(|v| i64_to_u64("media_items.duration_seconds", v))
             .transpose()?;
         let size_bytes = i64_to_u64("media_items.size_bytes", size_raw)?;
+        let chapters: Vec<Chapter> = match chapters_raw.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => serde_json::from_str(raw)?,
+            _ => Vec::new(),
+        };
         Ok(MediaRecord {
             id,
             url,
+            external_id,
             title,
             uploader,
             duration_seconds,
@@ -2091,6 +2318,7 @@ fn read_media_row(row: &Row<'_>) -> rusqlite::Result<Result<MediaRecord, StoreEr
             codec,
             size_bytes,
             thumbnail_path,
+            chapters,
             created_at_ms,
         })
     })())
@@ -2236,6 +2464,7 @@ mod tests {
         MediaRecord {
             id: MediaId::new(),
             url: format!("https://example.com/{title}"),
+            external_id: None,
             title: title.to_owned(),
             uploader: Some("Channel".to_owned()),
             duration_seconds: Some(120),
@@ -2243,6 +2472,7 @@ mod tests {
             codec: Some("h264".to_owned()),
             size_bytes: 4096,
             thumbnail_path: None,
+            chapters: Vec::new(),
             created_at_ms,
         }
     }
@@ -3497,8 +3727,8 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(user_version, 5);
-        assert_eq!(store.schema_version().unwrap(), 5);
+        assert_eq!(user_version, USER_SCHEMA_VERSION);
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(store.event_boot_epoch().unwrap(), saved_epoch);
 
         let idx_count: i64 = store
@@ -4037,5 +4267,184 @@ mod tests {
 
         let err = store.get_transcript(media.id, Some("en")).unwrap_err();
         assert!(matches!(err, StoreError::Json(_)));
+    }
+
+    #[test]
+    fn persists_chapters_external_id_and_resolves_flexible_lookups() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let mut media = sample_media("Learning From Failure", 1_000);
+        media.url = "https://www.youtube.com/watch?v=u9KNtnCZDMI".to_owned();
+        media.external_id = Some("u9KNtnCZDMI".to_owned());
+        media.uploader = Some("Media Molecule".to_owned());
+        media.chapters = vec![
+            Chapter {
+                title: "Introduction".to_owned(),
+                start_seconds: 0,
+                end_seconds: Some(90),
+            },
+            Chapter {
+                title: "The Splat Engine".to_owned(),
+                start_seconds: 1310,
+                end_seconds: Some(1470),
+            },
+        ];
+        store.insert_media(&media).unwrap();
+
+        let loaded = store.get_media(media.id).unwrap().unwrap();
+        assert_eq!(loaded.external_id.as_deref(), Some("u9KNtnCZDMI"));
+        assert_eq!(loaded.chapters.len(), 2);
+        assert_eq!(loaded.chapters[1].title, "The Splat Engine");
+
+        assert_eq!(
+            store.find_media_by_url(&media.url).unwrap().map(|m| m.id),
+            Some(media.id)
+        );
+        assert_eq!(
+            store
+                .find_media_by_external_id("u9KNtnCZDMI")
+                .unwrap()
+                .map(|m| m.id),
+            Some(media.id)
+        );
+        let prefix = &media.id.to_string()[..8];
+        let prefixed = store.find_media_by_id_prefix(prefix, 2).unwrap();
+        assert_eq!(prefixed.len(), 1);
+        assert_eq!(prefixed[0].id, media.id);
+
+        // Update chapters on a legacy item without chapters.
+        let legacy = sample_media("Legacy Video", 2_000);
+        store.insert_media(&legacy).unwrap();
+        assert!(
+            store
+                .get_media(legacy.id)
+                .unwrap()
+                .unwrap()
+                .chapters
+                .is_empty()
+        );
+        assert!(
+            store
+                .update_media_chapters(
+                    legacy.id,
+                    Some("legacy123"),
+                    &[Chapter {
+                        title: "Act 1".to_owned(),
+                        start_seconds: 0,
+                        end_seconds: Some(60),
+                    }]
+                )
+                .unwrap()
+        );
+        let updated = store.get_media(legacy.id).unwrap().unwrap();
+        assert_eq!(updated.external_id.as_deref(), Some("legacy123"));
+        assert_eq!(updated.chapters.len(), 1);
+    }
+
+    #[test]
+    fn search_library_matches_titles_uploaders_and_transcripts_without_duplicates() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let mut a = sample_media("Learning From Failure", 1_000);
+        a.uploader = Some("Media Molecule".to_owned());
+        a.external_id = Some("u9KNtnCZDMI".to_owned());
+        store.insert_media(&a).unwrap();
+
+        let mut b = sample_media("Unrelated Title", 2_000);
+        b.uploader = Some("Rust Conf".to_owned());
+        store.insert_media(&b).unwrap();
+        store
+            .upsert_transcript(&TranscriptRecord {
+                media_id: b.id,
+                language: "en".to_owned(),
+                plain_text: "Distance fields and learning from failure in graphics".to_owned(),
+                segments: vec![TranscriptSegment {
+                    start_ms: 0,
+                    end_ms: 3_000,
+                    text: "Distance fields and learning from failure in graphics".to_owned(),
+                }],
+                created_at_ms: 2_100,
+            })
+            .unwrap();
+
+        // Title match works even with no cached transcript.
+        let title_hits = store.search_library("Learning From Failure", 10).unwrap();
+        assert_eq!(title_hits.len(), 2);
+        // Transcript hit first, then metadata hit.
+        assert_eq!(title_hits[0].media_id, b.id);
+        assert_eq!(title_hits[0].match_source.as_deref(), Some("transcript"));
+        assert_eq!(title_hits[1].media_id, a.id);
+        assert_eq!(title_hits[1].match_source.as_deref(), Some("metadata"));
+
+        // Uploader match works.
+        let uploader_hits = store.search_library("Media Molecule", 10).unwrap();
+        assert_eq!(uploader_hits.len(), 1);
+        assert_eq!(uploader_hits[0].media_id, a.id);
+
+        // When both title and transcript match the same item, it appears only once.
+        store
+            .upsert_transcript(&TranscriptRecord {
+                media_id: a.id,
+                language: "en".to_owned(),
+                plain_text: "Welcome to Learning From Failure".to_owned(),
+                segments: vec![TranscriptSegment {
+                    start_ms: 0,
+                    end_ms: 2_000,
+                    text: "Welcome to Learning From Failure".to_owned(),
+                }],
+                created_at_ms: 2_200,
+            })
+            .unwrap();
+        let deduped = store.search_library("Learning From Failure", 10).unwrap();
+        assert_eq!(deduped.len(), 2);
+        let a_count = deduped.iter().filter(|h| h.media_id == a.id).count();
+        assert_eq!(a_count, 1);
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "migration test seeds a legacy v5 SQLite database before reopening via SpoolStore::open"
+    )]
+    fn v5_database_migrates_to_v6_and_rebuilds_media_fts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy-v5.sqlite");
+        let media_id = MediaId::new();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_version (version INTEGER PRIMARY KEY NOT NULL);
+                 INSERT INTO schema_version (version) VALUES (5);
+                 CREATE TABLE jobs (
+                     id TEXT PRIMARY KEY, url TEXT NOT NULL, preset TEXT NOT NULL,
+                     quality TEXT, output_format TEXT, cookies TEXT, state TEXT NOT NULL,
+                     source_agent TEXT, media_id TEXT, output_path TEXT, error TEXT,
+                     title TEXT, uploader TEXT, duration_seconds INTEGER, thumbnail_path TEXT,
+                     created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE media_items (
+                     id TEXT PRIMARY KEY, url TEXT NOT NULL, title TEXT NOT NULL,
+                     uploader TEXT, duration_seconds INTEGER, file_path TEXT NOT NULL,
+                     codec TEXT, size_bytes INTEGER NOT NULL, thumbnail_path TEXT,
+                     created_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE settings (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);
+                 PRAGMA user_version = 5;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO media_items (id, url, title, uploader, duration_seconds, file_path, codec, size_bytes, thumbnail_path, created_at_ms)
+                 VALUES (?1, 'https://example.com/v', 'Old Migrated Title', 'Old Uploader', 60, '/tmp/old.mp4', 'h264', 100, NULL, 1000)",
+                [media_id.to_string()],
+            )
+            .unwrap();
+        }
+
+        let store = SpoolStore::open(&db_path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 6);
+        let hits = store.search_library("Migrated Title", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].media_id, media_id);
+        let loaded = store.get_media(media_id).unwrap().unwrap();
+        assert_eq!(loaded.external_id, None);
+        assert!(loaded.chapters.is_empty());
     }
 }
