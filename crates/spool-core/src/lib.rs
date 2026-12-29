@@ -315,6 +315,61 @@ pub fn classify_ytdlp_error(stderr: &str) -> YtdlpErrorClass {
     YtdlpErrorClass::Other
 }
 
+/// Returns `true` when a `yt-dlp` failure message strongly suggests a stale `yt-dlp` binary or
+/// upstream site extractor breakage (for example `YouTube` HTTP 403, `nsig`/signature/challenge
+/// extraction failures, or missing formats), while excluding offline DNS errors, removed/private
+/// videos, and local cookie-access errors.
+#[must_use]
+pub fn is_ytdlp_stale_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if lower.trim().is_empty() {
+        return false;
+    }
+
+    if matches!(
+        classify_ytdlp_error(message),
+        YtdlpErrorClass::CookieKeychainDenied
+            | YtdlpErrorClass::CookiePermissionDenied
+            | YtdlpErrorClass::CookieDatabaseMissing { .. }
+    ) {
+        return false;
+    }
+
+    let non_stale_markers = [
+        "no address associated with hostname",
+        "errno 7",
+        "temporary failure in name resolution",
+        "name or service not known",
+        "network is unreachable",
+        "connection refused",
+        "timed out",
+        "private video",
+        "this video has been removed",
+        "video unavailable",
+        "account associated with this video has been terminated",
+        "members-only",
+    ];
+    if non_stale_markers.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+
+    let stale_markers = [
+        "http error 403",
+        "403: forbidden",
+        "unable to extract",
+        "nsig extraction failed",
+        "signature extraction failed",
+        "n challenge solving failed",
+        "failed to extract any player response",
+        "requested format is not available",
+        "po token",
+        "sabr",
+        "extractor error",
+        "please report this issue on",
+    ];
+    stale_markers.iter().any(|m| lower.contains(m))
+}
+
 fn extract_ytdlp_extractor_site(stderr: &str) -> Option<String> {
     for line in stderr.lines() {
         let trimmed = line.trim();
@@ -1730,5 +1785,38 @@ example.com\tFALSE\t/\tFALSE\t\tsess\ttemp
             classify_ytdlp_error("ERROR: Video unavailable"),
             YtdlpErrorClass::Other
         );
+    }
+
+    #[test]
+    fn is_ytdlp_stale_error_matches_extractor_and_403_and_excludes_offline_or_removed() {
+        assert!(is_ytdlp_stale_error(
+            "command '/data/data/com.termux/files/usr/bin/yt-dlp' exited with code 1: ERROR: unable to download video data: HTTP Error 403: Forbidden"
+        ));
+        assert!(is_ytdlp_stale_error(
+            "ERROR: [youtube] abc123: nsig extraction failed: Some formats may be missing"
+        ));
+        assert!(is_ytdlp_stale_error(
+            "ERROR: [youtube] abc123: Unable to extract uploader id; please report this issue on https://github.com/yt-dlp/yt-dlp/issues"
+        ));
+        assert!(is_ytdlp_stale_error(
+            "ERROR: [youtube] abc123: Requested format is not available. Use --list-formats"
+        ));
+        assert!(is_ytdlp_stale_error(
+            "WARNING: [youtube] n challenge solving failed"
+        ));
+
+        assert!(!is_ytdlp_stale_error(""));
+        assert!(!is_ytdlp_stale_error(
+            "ERROR: Unable to download webpage: <urlopen error [Errno 7] No address associated with hostname>"
+        ));
+        assert!(!is_ytdlp_stale_error(
+            "ERROR: [youtube] abc123: Private video. Sign in if you've been granted access"
+        ));
+        assert!(!is_ytdlp_stale_error(
+            "ERROR: [youtube] abc123: Video unavailable"
+        ));
+        assert!(!is_ytdlp_stale_error(
+            "ERROR: [Errno 1] Operation not permitted: '/Users/test/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies'"
+        ));
     }
 }

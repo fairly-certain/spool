@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use spool_core::validate_media_url;
+use spool_core::{is_ytdlp_stale_error, validate_media_url};
 use spool_engine::{
     EngineError, IDLE_RELEASE_DURATION, InlineMediaMeta, TermuxWakeLock, ToolDoctor,
 };
@@ -64,8 +64,33 @@ const GRAB_TIMEOUT: Duration = Duration::from_secs(3_600);
 const WAKE_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 const DEFAULT_SOURCE_AGENT: &str = "http-api";
+/// Environment variable override for background `yt-dlp` auto-updates (`0`/`false` disables).
+pub(crate) const AUTO_UPDATE_ENV_VAR: &str = "SPOOL_AUTO_UPDATE_YTDLP";
+const SETTING_YTDLP_AUTO_UPDATE: &str = "yt_dlp.auto_update";
+const SETTING_YTDLP_LAST_UPDATE_ATTEMPT_MS: &str = "yt_dlp.last_update_attempt_ms";
+const SETTING_YTDLP_LAST_UPDATE_OK_MS: &str = "yt_dlp.last_update_ok_ms";
+const AUTO_UPDATE_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
+const AUTO_UPDATE_RETRY_BACKOFF_MS: i64 = 60 * 60 * 1000;
+const AUTO_UPDATE_FAILURE_COOLDOWN_MS: i64 = 15 * 60 * 1000;
+const AUTO_UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(5);
+const AUTO_UPDATE_POLL_INTERVAL: Duration = Duration::from_hours(1);
+
 static NEXT_INFO_DIR: AtomicU64 = AtomicU64::new(0);
 static NEXT_COOKIE_IMPORT_FILE: AtomicU64 = AtomicU64::new(0);
+
+/// Resolves whether background `yt-dlp` auto-updates are enabled via `SPOOL_AUTO_UPDATE_YTDLP`.
+pub(crate) fn resolve_auto_update_enabled() -> bool {
+    std::env::var(AUTO_UPDATE_ENV_VAR)
+        .ok()
+        .is_none_or(|raw| !is_disabled_flag(&raw))
+}
+
+fn is_disabled_flag(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no" | "disabled"
+    )
+}
 
 /// Configuration for starting the HTTP/1.1 API server.
 #[derive(Debug, Clone)]
@@ -74,6 +99,7 @@ pub(crate) struct ServeConfig {
     pub token: Option<String>,
     pub allow_remote: bool,
     pub max_workers: usize,
+    pub auto_update_yt_dlp: bool,
 }
 
 /// Handle to a running background `spool serve` instance with graceful shutdown.
@@ -85,8 +111,10 @@ pub(crate) struct ServerHandle {
     stopped: bool,
     tools_ready: Arc<AtomicBool>,
     queue: Arc<QueueCoordinator>,
+    auto_update_wake: Arc<(Mutex<bool>, Condvar)>,
     accept_thread: Option<JoinHandle<()>>,
     worker_threads: Vec<JoinHandle<()>>,
+    auto_update_thread: Option<JoinHandle<()>>,
 }
 
 impl ServerHandle {
@@ -107,6 +135,7 @@ impl ServerHandle {
         }
         self.stopped = true;
         self.shutdown.store(true, Ordering::SeqCst);
+        notify_auto_update_shutdown(&self.auto_update_wake);
         let drained = self.queue.cancel_all_and_wake();
         if self.accept_thread.is_some() {
             wake_listener(self.local_addr);
@@ -115,6 +144,9 @@ impl ServerHandle {
             drop(handle.join());
         }
         for handle in self.worker_threads.drain(..) {
+            drop(handle.join());
+        }
+        if let Some(handle) = self.auto_update_thread.take() {
             drop(handle.join());
         }
         cancel_pending_jobs(&self.db_path, &drained);
@@ -137,6 +169,18 @@ struct SharedState {
     shutdown: Arc<AtomicBool>,
     queue: Arc<QueueCoordinator>,
     cookies_lock: Mutex<()>,
+    yt_dlp_update_lock: Mutex<()>,
+    auto_update_enabled: bool,
+    auto_update_wake: Arc<(Mutex<bool>, Condvar)>,
+}
+
+fn notify_auto_update_shutdown(wake: &(Mutex<bool>, Condvar)) {
+    let mut stop = wake
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *stop = true;
+    wake.1.notify_all();
 }
 
 #[derive(Debug)]
@@ -684,6 +728,7 @@ pub(crate) fn start_server(
     let shutdown = Arc::new(AtomicBool::new(false));
     let tools_ready = Arc::new(AtomicBool::new(fast_tools_ready));
     let queue = Arc::new(QueueCoordinator::new());
+    let auto_update_wake = Arc::new((Mutex::new(false), Condvar::new()));
     let state = Arc::new(SharedState {
         paths,
         local_addr,
@@ -694,6 +739,9 @@ pub(crate) fn start_server(
         shutdown: Arc::clone(&shutdown),
         queue: Arc::clone(&queue),
         cookies_lock: Mutex::new(()),
+        yt_dlp_update_lock: Mutex::new(()),
+        auto_update_enabled: config.auto_update_yt_dlp,
+        auto_update_wake: Arc::clone(&auto_update_wake),
     });
 
     let mut worker_threads = Vec::with_capacity(max_workers);
@@ -707,6 +755,18 @@ pub(crate) fn start_server(
         )?);
     }
 
+    let auto_update_thread = if config.auto_update_yt_dlp {
+        let update_state = Arc::clone(&state);
+        Some(spawn_named(
+            "spool-serve-autoupdate".to_owned(),
+            move || {
+                auto_update_loop(&update_state);
+            },
+        )?)
+    } else {
+        None
+    };
+
     let accept_state = Arc::clone(&state);
     let accept_thread = spawn_named("spool-serve-accept".to_owned(), move || {
         accept_loop(&listener, &accept_state);
@@ -719,8 +779,10 @@ pub(crate) fn start_server(
         stopped: false,
         tools_ready,
         queue,
+        auto_update_wake,
         accept_thread: Some(accept_thread),
         worker_threads,
+        auto_update_thread,
     })
 }
 
@@ -1256,6 +1318,7 @@ fn handle_shutdown(
     };
     write_json_response(stream, 200, "OK", &payload)?;
     state.shutdown.store(true, Ordering::SeqCst);
+    notify_auto_update_shutdown(&state.auto_update_wake);
     let drained = state.queue.cancel_all_and_wake();
     cancel_pending_jobs(&state.paths.db_path, &drained);
     wake_listener(state.local_addr);
@@ -1293,12 +1356,22 @@ fn handle_doctor(stream: &mut TcpStream, state: &SharedState) -> Result<(), Http
 }
 
 fn handle_doctor_update(stream: &mut TcpStream, state: &SharedState) -> Result<(), HttpError> {
+    let update_guard = state
+        .yt_dlp_update_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let ops = open_ops(state)?;
+    let attempt_ts = now_ms();
+    record_ytdlp_update_attempt(&ops.store, attempt_ts);
     let outcome = ops.doctor(true).map_err(ops_err_to_http)?;
     let all_available = !outcome.tools.is_empty() && outcome.tools.iter().all(|t| t.available);
     state.tools_ready.store(all_available, Ordering::Relaxed);
-    drop(stream.set_write_timeout(Some(FILE_WRITE_TIMEOUT)));
     let update_ok = outcome.update.as_ref().is_none_or(|u| u.ok);
+    if update_ok {
+        record_ytdlp_update_ok(&ops.store, now_ms());
+    }
+    drop(update_guard);
+    drop(stream.set_write_timeout(Some(FILE_WRITE_TIMEOUT)));
     let payload = ApiDoctorUpdateResponse {
         ok: update_ok,
         message: outcome.update.as_ref().and_then(|u| u.output.clone()),
@@ -1309,6 +1382,236 @@ fn handle_doctor_update(stream: &mut TcpStream, state: &SharedState) -> Result<(
         },
     };
     write_json_response(stream, 200, "OK", &payload)
+}
+
+fn read_setting_i64(store: &SpoolStore, key: &str) -> Option<i64> {
+    store
+        .get_setting(key)
+        .ok()
+        .flatten()
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+}
+
+fn is_auto_update_setting_enabled(store: &SpoolStore) -> bool {
+    store
+        .get_setting(SETTING_YTDLP_AUTO_UPDATE)
+        .ok()
+        .flatten()
+        .is_none_or(|raw| !is_disabled_flag(&raw))
+}
+
+fn record_ytdlp_update_attempt(store: &SpoolStore, ts_ms: i64) {
+    drop(store.set_setting(
+        SETTING_YTDLP_LAST_UPDATE_ATTEMPT_MS,
+        &ts_ms.to_string(),
+        ts_ms,
+    ));
+}
+
+fn record_ytdlp_update_ok(store: &SpoolStore, ts_ms: i64) {
+    drop(store.set_setting(SETTING_YTDLP_LAST_UPDATE_OK_MS, &ts_ms.to_string(), ts_ms));
+}
+
+/// Pure policy check deciding whether a background periodic `yt-dlp` freshness update should run.
+const fn should_run_periodic_ytdlp_update(
+    now_ms: i64,
+    last_ok_ms: Option<i64>,
+    last_attempt_ms: Option<i64>,
+    active_jobs: usize,
+) -> bool {
+    if active_jobs > 0 {
+        return false;
+    }
+    if let Some(ok_ms) = last_ok_ms
+        && now_ms.saturating_sub(ok_ms) < AUTO_UPDATE_INTERVAL_MS
+    {
+        return false;
+    }
+    if let Some(attempt_ms) = last_attempt_ms
+        && now_ms.saturating_sub(attempt_ms) < AUTO_UPDATE_RETRY_BACKOFF_MS
+    {
+        return false;
+    }
+    true
+}
+
+/// Pure policy check deciding whether a failed grab should trigger an automatic `yt-dlp` update
+/// and single retry.
+fn should_auto_update_after_failure(
+    now_ms: i64,
+    last_attempt_ms: Option<i64>,
+    error_msg: &str,
+) -> bool {
+    if !is_ytdlp_stale_error(error_msg) {
+        return false;
+    }
+    if let Some(attempt_ms) = last_attempt_ms
+        && now_ms.saturating_sub(attempt_ms) < AUTO_UPDATE_FAILURE_COOLDOWN_MS
+    {
+        return false;
+    }
+    true
+}
+
+fn auto_update_loop(state: &SharedState) {
+    if wait_or_shutdown(&state.auto_update_wake, AUTO_UPDATE_INITIAL_DELAY) {
+        return;
+    }
+    loop {
+        if state.shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        maybe_run_periodic_ytdlp_update(state);
+        if wait_or_shutdown(&state.auto_update_wake, AUTO_UPDATE_POLL_INTERVAL) {
+            return;
+        }
+    }
+}
+
+fn wait_or_shutdown(wake: &(Mutex<bool>, Condvar), duration: Duration) -> bool {
+    let guard = wake
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *guard {
+        return true;
+    }
+    let (guard, _) = wake
+        .1
+        .wait_timeout(guard, duration)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard
+}
+
+fn maybe_run_periodic_ytdlp_update(state: &SharedState) {
+    if !state.auto_update_enabled || state.shutdown.load(Ordering::SeqCst) {
+        return;
+    }
+    let Ok(store) = SpoolStore::open(&state.paths.db_path) else {
+        return;
+    };
+    if !is_auto_update_setting_enabled(&store) {
+        return;
+    }
+    let last_ok = read_setting_i64(&store, SETTING_YTDLP_LAST_UPDATE_OK_MS);
+    let last_attempt = read_setting_i64(&store, SETTING_YTDLP_LAST_UPDATE_ATTEMPT_MS);
+    if !should_run_periodic_ytdlp_update(
+        now_ms(),
+        last_ok,
+        last_attempt,
+        state.queue.active_count(),
+    ) {
+        return;
+    }
+    drop(store);
+
+    let Ok(_guard) = state.yt_dlp_update_lock.try_lock() else {
+        return;
+    };
+    if state.shutdown.load(Ordering::SeqCst) || state.queue.active_count() > 0 {
+        return;
+    }
+    let Ok(ops_store) = SpoolStore::open(&state.paths.db_path) else {
+        return;
+    };
+    if !is_auto_update_setting_enabled(&ops_store) {
+        return;
+    }
+    let last_ok = read_setting_i64(&ops_store, SETTING_YTDLP_LAST_UPDATE_OK_MS);
+    let last_attempt = read_setting_i64(&ops_store, SETTING_YTDLP_LAST_UPDATE_ATTEMPT_MS);
+    if !should_run_periodic_ytdlp_update(
+        now_ms(),
+        last_ok,
+        last_attempt,
+        state.queue.active_count(),
+    ) {
+        return;
+    }
+    record_ytdlp_update_attempt(&ops_store, now_ms());
+    let ops = SpoolOps::new(
+        ops_store,
+        ToolDoctor::standard(),
+        state.paths.clone(),
+        Some(state.source_agent.clone()),
+    );
+    match ops.doctor(true) {
+        Ok(outcome) => {
+            let all_available =
+                !outcome.tools.is_empty() && outcome.tools.iter().all(|t| t.available);
+            state.tools_ready.store(all_available, Ordering::Relaxed);
+            if outcome.update.as_ref().is_none_or(|u| u.ok) {
+                record_ytdlp_update_ok(&ops.store, now_ms());
+                eprintln!("spool serve: auto-updated yt-dlp cleanly (tools_ready={all_available})");
+            } else if let Some(err) = outcome.update.as_ref().and_then(|u| u.error.as_deref()) {
+                eprintln!("spool serve: background yt-dlp auto-update failed: {err}");
+            }
+        }
+        Err(err) => {
+            eprintln!("spool serve: background yt-dlp auto-update skipped: {err}");
+        }
+    }
+}
+
+/// Attempts a cooldown-guarded `yt-dlp` update after a stale/403 extractor error.
+/// Returns `Some(fresh_yt_dlp_path)` when an update succeeded (or a sibling worker just completed
+/// one within the cooldown window) so the caller may perform a single retry.
+fn maybe_auto_update_after_grab_failure(
+    state: &SharedState,
+    store: &SpoolStore,
+    error_msg: &str,
+    cancel: &AtomicBool,
+) -> Option<PathBuf> {
+    if !state.auto_update_enabled
+        || state.shutdown.load(Ordering::SeqCst)
+        || cancel.load(Ordering::Acquire)
+        || !is_auto_update_setting_enabled(store)
+        || !is_ytdlp_stale_error(error_msg)
+    {
+        return None;
+    }
+
+    let _guard = state
+        .yt_dlp_update_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.shutdown.load(Ordering::SeqCst) || cancel.load(Ordering::Acquire) {
+        return None;
+    }
+
+    let ts = now_ms();
+    let last_ok = read_setting_i64(store, SETTING_YTDLP_LAST_UPDATE_OK_MS);
+    let last_attempt = read_setting_i64(store, SETTING_YTDLP_LAST_UPDATE_ATTEMPT_MS);
+
+    if !should_auto_update_after_failure(ts, last_attempt, error_msg) {
+        // If a sibling worker updated yt-dlp cleanly moments ago, still allow one retry with
+        // the newly installed binary.
+        if let Some(ok_ms) = last_ok
+            && ts.saturating_sub(ok_ms) < AUTO_UPDATE_FAILURE_COOLDOWN_MS
+        {
+            return ToolDoctor::standard().resolve_binary(ToolKind::YtDlp);
+        }
+        return None;
+    }
+
+    record_ytdlp_update_attempt(store, ts);
+    let doctor = ToolDoctor::standard();
+    match doctor.update_yt_dlp() {
+        Ok(msg) => {
+            let report = doctor.probe_all();
+            let all_ready = report.all_available();
+            state.tools_ready.store(all_ready, Ordering::Relaxed);
+            drop(store.record_tool_statuses(&report.tools));
+            record_ytdlp_update_ok(store, now_ms());
+            eprintln!(
+                "spool serve: auto-updated yt-dlp after extractor error ({msg}); retrying job once"
+            );
+            doctor.resolve_binary(ToolKind::YtDlp)
+        }
+        Err(err) => {
+            eprintln!("spool serve: auto-update after extractor error failed: {err}");
+            None
+        }
+    }
 }
 
 fn cookie_report_to_response(report: &CookieHealthReport) -> ApiCookieStatusResponse {
@@ -2922,60 +3225,71 @@ fn run_grab_job(state: &SharedState, job_id: JobId, cancel: &AtomicBool) {
         resolve_job_cookies(&store, &state.paths.data_dir, job.cookies);
 
     let mut entered_downloading = false;
-    let grab_res = crate::ops::run_with_cookie_retry(
-        &store,
-        url.as_str(),
-        &effective_cookie_source,
-        effective_policy,
-        &auth_domains,
-        |cookies| {
-            spool_engine::grab_url_single_pass_with_cookie_source(
-                &yt_dlp,
-                job_id,
-                &url,
-                job.preset,
-                job.quality,
-                job.output_format,
-                &state.paths.library_dir,
-                None,
-                js_runtime
-                    .as_ref()
-                    .map(|(tool, path)| (*tool, path.as_path())),
-                ffmpeg_path.as_deref(),
-                None,
-                cookies,
-                Some(info_dir.path()),
-                GRAB_TIMEOUT,
-                Some(cancel),
-                |event| state.queue.update_progress(event),
-                |meta: InlineMediaMeta| {
-                    drop(store.update_job_metadata(
-                        job_id,
-                        meta.title.as_deref(),
-                        meta.uploader.as_deref(),
-                        meta.duration_seconds,
-                        None,
-                        now_ms(),
-                    ));
-                    if !entered_downloading
-                        && store
-                            .transition_job(
-                                job_id,
-                                JobState::Downloading,
-                                None,
-                                None,
-                                None,
-                                now_ms(),
-                            )
-                            .is_ok()
-                    {
-                        entered_downloading = true;
-                        notify_desktop(&state.paths);
-                    }
-                },
-            )
-        },
-    );
+    let mut run_grab = |yt_dlp_bin: &Path| {
+        crate::ops::run_with_cookie_retry(
+            &store,
+            url.as_str(),
+            &effective_cookie_source,
+            effective_policy,
+            &auth_domains,
+            |cookies| {
+                spool_engine::grab_url_single_pass_with_cookie_source(
+                    yt_dlp_bin,
+                    job_id,
+                    &url,
+                    job.preset,
+                    job.quality,
+                    job.output_format,
+                    &state.paths.library_dir,
+                    None,
+                    js_runtime
+                        .as_ref()
+                        .map(|(tool, path)| (*tool, path.as_path())),
+                    ffmpeg_path.as_deref(),
+                    None,
+                    cookies,
+                    Some(info_dir.path()),
+                    GRAB_TIMEOUT,
+                    Some(cancel),
+                    |event| state.queue.update_progress(event),
+                    |meta: InlineMediaMeta| {
+                        drop(store.update_job_metadata(
+                            job_id,
+                            meta.title.as_deref(),
+                            meta.uploader.as_deref(),
+                            meta.duration_seconds,
+                            None,
+                            now_ms(),
+                        ));
+                        if !entered_downloading
+                            && store
+                                .transition_job(
+                                    job_id,
+                                    JobState::Downloading,
+                                    None,
+                                    None,
+                                    None,
+                                    now_ms(),
+                                )
+                                .is_ok()
+                        {
+                            entered_downloading = true;
+                            notify_desktop(&state.paths);
+                        }
+                    },
+                )
+            },
+        )
+    };
+
+    let mut grab_res = run_grab(&yt_dlp);
+    if let Err(ref err) = grab_res
+        && !matches!(err, EngineError::Cancelled { .. })
+        && let Some(fresh_yt_dlp) =
+            maybe_auto_update_after_grab_failure(state, &store, &err.to_string(), cancel)
+    {
+        grab_res = run_grab(&fresh_yt_dlp);
+    }
 
     let outcome = match grab_res {
         Ok(res) => res,
@@ -3156,6 +3470,7 @@ mod tests {
                     token: token.map(str::to_owned),
                     allow_remote: false,
                     max_workers: 1,
+                    auto_update_yt_dlp: false,
                 },
             )
             .unwrap();
@@ -4464,6 +4779,9 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             queue: Arc::new(QueueCoordinator::new()),
             cookies_lock: Mutex::new(()),
+            yt_dlp_update_lock: Mutex::new(()),
+            auto_update_enabled: false,
+            auto_update_wake: Arc::new((Mutex::new(false), Condvar::new())),
         };
         let sink = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(sink.local_addr().unwrap()).unwrap();
@@ -4495,6 +4813,123 @@ mod tests {
         assert_eq!(err.status, 403);
         assert_eq!(err.code, "forbidden");
         drop(client);
+    }
+
+    #[test]
+    fn periodic_and_failure_auto_update_policies_enforce_cooldowns_and_idle_guard() {
+        let now = 10_000_000_000_i64;
+
+        // Fresh install with no prior updates and no active jobs is eligible.
+        assert!(should_run_periodic_ytdlp_update(now, None, None, 0));
+        // Never swap yt-dlp while downloads are active.
+        assert!(!should_run_periodic_ytdlp_update(now, None, None, 1));
+        // Respect 24h freshness interval after a successful update.
+        assert!(!should_run_periodic_ytdlp_update(
+            now,
+            Some(now - AUTO_UPDATE_INTERVAL_MS + 1_000),
+            None,
+            0
+        ));
+        assert!(should_run_periodic_ytdlp_update(
+            now,
+            Some(now - AUTO_UPDATE_INTERVAL_MS),
+            None,
+            0
+        ));
+        // Respect 1h backoff after a failed update attempt.
+        assert!(!should_run_periodic_ytdlp_update(
+            now,
+            None,
+            Some(now - AUTO_UPDATE_RETRY_BACKOFF_MS + 1_000),
+            0
+        ));
+        assert!(should_run_periodic_ytdlp_update(
+            now,
+            None,
+            Some(now - AUTO_UPDATE_RETRY_BACKOFF_MS),
+            0
+        ));
+
+        // Failure auto-update triggers for stale/403 errors outside the 15m cooldown.
+        assert!(should_auto_update_after_failure(
+            now,
+            None,
+            "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+        ));
+        assert!(!should_auto_update_after_failure(
+            now,
+            Some(now - AUTO_UPDATE_FAILURE_COOLDOWN_MS + 1_000),
+            "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+        ));
+        assert!(should_auto_update_after_failure(
+            now,
+            Some(now - AUTO_UPDATE_FAILURE_COOLDOWN_MS),
+            "ERROR: [youtube] xyz: nsig extraction failed"
+        ));
+        // Never trigger on DNS/offline or deleted videos.
+        assert!(!should_auto_update_after_failure(
+            now,
+            None,
+            "ERROR: <urlopen error [Errno 7] No address associated with hostname>"
+        ));
+        assert!(!should_auto_update_after_failure(
+            now,
+            None,
+            "ERROR: [youtube] xyz: Private video"
+        ));
+    }
+
+    #[test]
+    fn auto_update_setting_defaults_enabled_and_honours_opt_out() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        assert!(is_auto_update_setting_enabled(&store));
+
+        store
+            .set_setting(SETTING_YTDLP_AUTO_UPDATE, "false", 1)
+            .unwrap();
+        assert!(!is_auto_update_setting_enabled(&store));
+
+        store
+            .set_setting(SETTING_YTDLP_AUTO_UPDATE, "0", 2)
+            .unwrap();
+        assert!(!is_auto_update_setting_enabled(&store));
+
+        store
+            .set_setting(SETTING_YTDLP_AUTO_UPDATE, "true", 3)
+            .unwrap();
+        assert!(is_auto_update_setting_enabled(&store));
+    }
+
+    #[test]
+    fn auto_update_thread_shuts_down_promptly_on_server_stop() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let library_dir = temp.path().join("library");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&library_dir).unwrap();
+        let paths = SpoolPaths {
+            db_path: data_dir.join("spool.sqlite"),
+            data_dir,
+            library_dir,
+        };
+        let handle = start_server(
+            paths,
+            Some("test-agent".to_owned()),
+            &ServeConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                token: None,
+                allow_remote: false,
+                max_workers: 1,
+                auto_update_yt_dlp: true,
+            },
+        )
+        .unwrap();
+        let started = now_instant();
+        handle.stop();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "auto-update thread should wake immediately on shutdown, not block for initial delay"
+        );
     }
 
     trait StatusBodyExt {

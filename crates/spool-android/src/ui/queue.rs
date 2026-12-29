@@ -702,15 +702,34 @@ fn job_card(
             ),
         );
     } else if is_retryable_job(job.state) {
-        card = card.child(
-            row().w_full().justify_end().child(
-                Button::new("Retry")
-                    .variant(ButtonVariant::Neutral)
-                    .on_press(move |s: &mut AppState| s.retry_job(job_id))
-                    .build(p.k)
-                    .key(format!("job-retry-{job_id}")),
-            ),
+        let stale_ytdlp_error = job.state == JobState::Failed
+            && job
+                .error
+                .as_deref()
+                .is_some_and(spool_core::is_ytdlp_stale_error);
+        let mut actions = row().w_full().flex_wrap().justify_end().gap(METRICS.gap_sm);
+        if stale_ytdlp_error {
+            actions = actions.child(
+                Button::new(if state.doctor_update_busy {
+                    "Updating yt-dlp..."
+                } else {
+                    "Update yt-dlp & Retry"
+                })
+                .variant(ButtonVariant::Contrast)
+                .disabled(state.doctor_update_busy)
+                .on_press(move |s: &mut AppState| s.update_doctor_and_retry(job_id))
+                .build(p.k)
+                .key(format!("job-update-retry-{job_id}")),
+            );
+        }
+        actions = actions.child(
+            Button::new("Retry")
+                .variant(ButtonVariant::Neutral)
+                .on_press(move |s: &mut AppState| s.retry_job(job_id))
+                .build(p.k)
+                .key(format!("job-retry-{job_id}")),
         );
+        card = card.child(actions);
     }
 
     card

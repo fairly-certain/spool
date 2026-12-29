@@ -3339,3 +3339,53 @@ fn wave3c_ui_views_render_cleanly_in_dark_and_light() {
         queue_rt.frame(0.0);
     }
 }
+
+#[test]
+fn update_doctor_and_retry_queues_retry_only_on_success_and_clears_on_switch() {
+    let job_id = JobId::new();
+    let mut state = AppState::from_config(SandboxConfig::default());
+
+    // Recording pending retry when update succeeds.
+    state.pending_retry_after_update = Some(job_id);
+    state.doctor_update_busy = true;
+    state.apply_event(BackendEvent::DoctorUpdateFinished(Ok(
+        ApiDoctorUpdateResponse {
+            ok: true,
+            message: Some("Updated to nightly".to_owned()),
+            error: None,
+            doctor: ApiDoctorResponse {
+                all_available: true,
+                tools: Vec::new(),
+            },
+        },
+    )));
+    assert!(!state.doctor_update_busy);
+    assert!(state.pending_retry_after_update.is_none());
+    assert_eq!(
+        state.notice.as_deref(),
+        Some("yt-dlp updated. Job queued for retry.")
+    );
+
+    // Failed update clears pending retry and reports error without retrying.
+    state.pending_retry_after_update = Some(job_id);
+    state.doctor_update_busy = true;
+    state.apply_event(BackendEvent::DoctorUpdateFinished(Ok(
+        ApiDoctorUpdateResponse {
+            ok: false,
+            message: None,
+            error: Some("network unreachable".to_owned()),
+            doctor: ApiDoctorResponse {
+                all_available: false,
+                tools: Vec::new(),
+            },
+        },
+    )));
+    assert!(!state.doctor_update_busy);
+    assert!(state.pending_retry_after_update.is_none());
+    assert_eq!(state.error.as_deref(), Some("network unreachable"));
+
+    // Sandbox switch clears pending retry.
+    state.pending_retry_after_update = Some(job_id);
+    state.connect_to_profile(LOCAL_PROFILE_ID);
+    assert!(state.pending_retry_after_update.is_none());
+}

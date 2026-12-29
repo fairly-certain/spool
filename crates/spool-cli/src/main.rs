@@ -2038,6 +2038,7 @@ fn dispatch(cli: &Cli, ops: &SpoolOps) -> Result<ExitCode, OpsError> {
                     token: resolved_token,
                     allow_remote: *allow_remote,
                     max_workers: *max_workers,
+                    auto_update_yt_dlp: serve::resolve_auto_update_enabled(),
                 },
             )?;
             Ok(ExitCode::SUCCESS)

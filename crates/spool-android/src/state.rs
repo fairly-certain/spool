@@ -171,6 +171,7 @@ pub(crate) struct AppState {
     pub(crate) grab_busy: bool,
     pub(crate) doctor_busy: bool,
     pub(crate) doctor_update_busy: bool,
+    pub(crate) pending_retry_after_update: Option<JobId>,
     pub(crate) transcript_busy: bool,
     pub(crate) clip_busy: bool,
     pub(crate) delete_busy: bool,
@@ -284,6 +285,7 @@ impl Default for AppState {
             grab_busy: false,
             doctor_busy: false,
             doctor_update_busy: false,
+            pending_retry_after_update: None,
             transcript_busy: false,
             clip_busy: false,
             delete_busy: false,
@@ -1950,6 +1952,7 @@ impl AppState {
         self.submitted_grab_url = None;
         self.doctor_busy = false;
         self.doctor_update_busy = false;
+        self.pending_retry_after_update = None;
         self.shutdown_busy = false;
         self.cookies_input = TextEdit::default().secure();
         self.cookies_status = None;
@@ -2048,6 +2051,22 @@ impl AppState {
         self.notice = Some("Updating yt-dlp in sandbox...".to_owned());
         self.doctor_update_busy = true;
         backend.send(BackendCommand::UpdateDoctor);
+    }
+
+    /// Updates `yt-dlp` in the active sandbox and automatically retries `job_id` once the update
+    /// succeeds.
+    pub(crate) fn update_doctor_and_retry(&mut self, job_id: JobId) {
+        let Some(backend) = &self.backend else {
+            self.error = Some("Sandbox connection is not active.".to_owned());
+            return;
+        };
+        self.pending_retry_after_update = Some(job_id);
+        self.error = None;
+        self.notice = Some("Updating yt-dlp and retrying job...".to_owned());
+        if !self.doctor_update_busy {
+            self.doctor_update_busy = true;
+            backend.send(BackendCommand::UpdateDoctor);
+        }
     }
 
     /// Handles Android Back / `Key::Escape` before exiting the activity.
@@ -2249,6 +2268,7 @@ impl AppState {
             }
             BackendEvent::DoctorUpdateFinished(res) => {
                 self.doctor_update_busy = false;
+                let retry_after = self.pending_retry_after_update.take();
                 match res {
                     Ok(resp) => {
                         let tools_ready = resp.doctor.all_available;
@@ -2264,8 +2284,15 @@ impl AppState {
                         }
                         if resp.ok {
                             self.error = None;
-                            self.notice =
-                                Some(resp.message.unwrap_or_else(|| "yt-dlp updated.".to_owned()));
+                            if let Some(job_id) = retry_after {
+                                self.retry_job(job_id);
+                                self.notice =
+                                    Some("yt-dlp updated. Job queued for retry.".to_owned());
+                            } else {
+                                self.notice = Some(
+                                    resp.message.unwrap_or_else(|| "yt-dlp updated.".to_owned()),
+                                );
+                            }
                         } else {
                             self.notice = None;
                             self.error = Some(
