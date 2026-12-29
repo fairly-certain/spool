@@ -1,6 +1,6 @@
 # Spool — Local-first, agent-native media grabber, transcript store, and clip engine (Fairly Certain).
 
-.PHONY: run build fmt fmt-fix clippy test pins path-deps tokens boundaries hygiene scripts-test ast-grep ruff shellcheck deny planted hooks check snap snap-all install-cli install install-app install-release install-dev install-dev-app clean
+.PHONY: run build fmt fmt-fix clippy test pins path-deps tokens boundaries hygiene scripts-test ast-grep ruff shellcheck deny planted hooks check snap snap-all install-cli install install-app install-release install-dev install-dev-app android-apk android-release-arm64 android-loop clean
 
 UNAME_S := $(shell uname -s)
 CARGO ?= cargo
@@ -31,6 +31,8 @@ SCENE ?= queue-active
 THEME ?= dark
 SNAP_OUT ?= /tmp/spool-$(SCENE)-$(THEME).png
 INSTALL_DIR ?= /Applications
+ANDROID_ABI ?= x86_64
+ANDROID_PROFILE ?= fast-release
 
 # In CI (CI=1 or CI=true), missing optional linters are a hard error.
 # Locally they warn and skip so contributors without every binary can still run `make check`.
@@ -161,6 +163,59 @@ ifeq ($(UNAME_S),Linux)
 else
 	bash scripts/install-macos.sh --profile dev --app-only --dir "$(INSTALL_DIR)" --open
 endif
+
+android-apk:
+	bash scripts/build-android.sh --abi "$(ANDROID_ABI)" --profile "$(ANDROID_PROFILE)"
+
+android-release-arm64:
+	@set -eu; \
+	sdk="$${ANDROID_HOME:-$${ANDROID_SDK_ROOT:-}}"; \
+	if [ -z "$$sdk" ]; then \
+		for cand in "$$HOME/Library/Android/sdk" "/opt/android-sdk" "$$HOME/Android/Sdk"; do \
+			if [ -d "$$cand" ]; then sdk="$$cand"; break; fi; \
+		done; \
+	fi; \
+	ndk="$${ANDROID_NDK_LATEST_HOME:-$${ANDROID_NDK_HOME:-}}"; \
+	if [ -z "$$ndk" ] && [ -n "$$sdk" ] && [ -d "$$sdk/ndk" ]; then \
+		ndk="$$(find "$$sdk/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1)"; \
+	fi; \
+	if [ -z "$$ndk" ] || [ ! -d "$$ndk" ]; then \
+		echo "error: Android NDK not found (set ANDROID_NDK_LATEST_HOME or ANDROID_NDK_HOME)" >&2; \
+		exit 1; \
+	fi; \
+	ndk_bin=""; \
+	for host in linux-x86_64 darwin-x86_64 darwin-aarch64; do \
+		if [ -d "$$ndk/toolchains/llvm/prebuilt/$$host/bin" ]; then \
+			ndk_bin="$$ndk/toolchains/llvm/prebuilt/$$host/bin"; \
+			break; \
+		fi; \
+	done; \
+	if [ -z "$$ndk_bin" ]; then \
+		echo "error: Android NDK LLVM prebuilt bin not found under $$ndk/toolchains/llvm/prebuilt" >&2; \
+		exit 1; \
+	fi; \
+	min_api="$${MIN_API:-26}"; \
+	cc="$$ndk_bin/aarch64-linux-android$${min_api}-clang"; \
+	if [ ! -x "$$cc" ]; then \
+		for cand in "$$ndk_bin"/aarch64-linux-android*-clang; do \
+			if [ -x "$$cand" ]; then cc="$$cand"; break; fi; \
+		done; \
+	fi; \
+	if [ ! -x "$$cc" ]; then \
+		echo "error: Android NDK clang not found for arm64-v8a in $$ndk_bin" >&2; \
+		exit 1; \
+	fi; \
+	ar="$$ndk_bin/llvm-ar"; \
+	CC_aarch64_linux_android="$$cc" \
+	AR_aarch64_linux_android="$$ar" \
+	CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$$cc" \
+		$(DIST_CARGO_ENV) $(CARGO) build --release --locked -p spool-cli --target aarch64-linux-android; \
+	target_dir="$${CARGO_TARGET_DIR:-target}"; \
+	cli_bin="$$target_dir/aarch64-linux-android/release/spool"; \
+	$(DIST_CARGO_ENV) bash scripts/build-android.sh --abi arm64-v8a --profile release --bundle-spool-cli "$$cli_bin"
+
+android-loop:
+	bash scripts/android-loop.sh --abi "$(ANDROID_ABI)" --profile "$(ANDROID_PROFILE)"$(if $(ANDROID_SERIAL), --serial "$(ANDROID_SERIAL)",)$(if $(ANDROID_SCREENSHOT), --screenshot "$(ANDROID_SCREENSHOT)",)
 
 clean:
 	$(CARGO) clean
