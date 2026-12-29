@@ -1,6 +1,6 @@
 # Spool — Local-first, agent-native media grabber, transcript store, and clip engine (Fairly Certain).
 
-.PHONY: run build fmt fmt-fix clippy test pins path-deps tokens boundaries hygiene scripts-test ast-grep ruff shellcheck deny planted hooks check snap snap-all install-cli install install-dev clean
+.PHONY: run build fmt fmt-fix clippy test pins path-deps tokens boundaries hygiene scripts-test ast-grep ruff shellcheck deny planted hooks check snap snap-all install-cli install install-app install-release install-dev install-dev-app clean
 
 UNAME_S := $(shell uname -s)
 CARGO ?= cargo
@@ -9,7 +9,7 @@ DIST_CARGO_ENV := env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR
 # Auto-wire Ohm's shared build directory and bundled wild linker on Linux x86_64 ONLY for pure
 # local development goals. Stock Rust, release/install, clean, and mixed invocations stay isolated
 # from Ohm env vars.
-OHM_DEV_GOALS := run build fmt fmt-fix clippy test pins path-deps tokens boundaries hygiene scripts-test ast-grep ruff shellcheck deny planted check snap snap-all
+OHM_DEV_GOALS := run build fmt fmt-fix clippy test pins path-deps tokens boundaries hygiene scripts-test ast-grep ruff shellcheck deny planted check snap snap-all install-dev install-dev-app
 ifeq ($(RUSTUP_TOOLCHAIN),ohm)
 ifneq ($(strip $(MAKECMDGOALS)),)
 ifeq ($(filter-out $(OHM_DEV_GOALS),$(MAKECMDGOALS)),)
@@ -129,6 +129,20 @@ install-cli:
 
 install:
 ifeq ($(UNAME_S),Linux)
+	$(DIST_CARGO_ENV) bash scripts/install-linux.sh --profile fast-release
+else
+	$(DIST_CARGO_ENV) bash scripts/install-macos.sh --profile fast-release --dir "$(INSTALL_DIR)" --open
+endif
+
+install-app:
+ifeq ($(UNAME_S),Linux)
+	$(DIST_CARGO_ENV) bash scripts/install-linux.sh --profile fast-release --app-only
+else
+	$(DIST_CARGO_ENV) bash scripts/install-macos.sh --profile fast-release --app-only --dir "$(INSTALL_DIR)" --open
+endif
+
+install-release:
+ifeq ($(UNAME_S),Linux)
 	$(DIST_CARGO_ENV) bash scripts/install-linux.sh --profile release
 else
 	$(DIST_CARGO_ENV) bash scripts/install-macos.sh --profile release --dir "$(INSTALL_DIR)" --open
@@ -136,9 +150,16 @@ endif
 
 install-dev:
 ifeq ($(UNAME_S),Linux)
-	$(DIST_CARGO_ENV) bash scripts/install-linux.sh --profile dev
+	bash scripts/install-linux.sh --profile dev
 else
-	$(DIST_CARGO_ENV) bash scripts/install-macos.sh --profile dev --dir "$(INSTALL_DIR)" --open
+	bash scripts/install-macos.sh --profile dev --dir "$(INSTALL_DIR)" --open
+endif
+
+install-dev-app:
+ifeq ($(UNAME_S),Linux)
+	bash scripts/install-linux.sh --profile dev --app-only
+else
+	bash scripts/install-macos.sh --profile dev --app-only --dir "$(INSTALL_DIR)" --open
 endif
 
 clean:

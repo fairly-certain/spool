@@ -2,7 +2,7 @@
 # Build and install Spool (`spool-desktop` and `spool` CLI) on Linux.
 #
 # Usage:
-#   scripts/install-linux.sh [--profile release|dev]
+#   scripts/install-linux.sh [--profile fast-release|release|dev] [--app-only]
 
 set -euo pipefail
 
@@ -15,11 +15,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_DIR/target}"
 
-PROFILE="${PROFILE:-release}"
+PROFILE="${PROFILE:-fast-release}"
 APP_ID="dev.fairlycertain.spool"
 BIN_NAME="spool-desktop"
 CLI_PKG="spool-cli"
 CLI_BIN="spool"
+APP_ONLY=0
 BIN_DIR="${HOME}/.local/bin"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 ICON_SRC="$REPO_DIR/assets/icons/png/icon_256.png"
@@ -38,6 +39,10 @@ while [[ $# -gt 0 ]]; do
       PROFILE="$2"
       shift 2
       ;;
+    --app-only)
+      APP_ONLY=1
+      shift
+      ;;
     -h|--help)
       sed -n '2,5p' "${BASH_SOURCE[0]}"
       exit 0
@@ -50,6 +55,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$PROFILE" in
+  fast-release)
+    CARGO_PROFILE="fast-release"
+    TARGET_SUBDIR="fast-release"
+    ;;
   release)
     CARGO_PROFILE="release"
     TARGET_SUBDIR="release"
@@ -59,7 +68,7 @@ case "$PROFILE" in
     TARGET_SUBDIR="debug"
     ;;
   *)
-    echo "Unsupported profile: $PROFILE (use release or dev)" >&2
+    echo "Unsupported profile: $PROFILE (use fast-release, release, or dev)" >&2
     exit 2
     ;;
 esac
@@ -78,13 +87,22 @@ print(version.strip())
 PY
 )"
 
-echo "Building $BIN_NAME and $CLI_BIN CLI ($PROFILE, v$VERSION)..."
-# Build separately so `spool` CLI does not unify GUI features with `spool-desktop`.
+BUILD_PKGS=(-p "$BIN_NAME")
+if [[ "$APP_ONLY" -eq 0 ]]; then
+  BUILD_PKGS+=(-p "$CLI_PKG")
+  echo "Building $BIN_NAME and $CLI_BIN CLI ($PROFILE, v$VERSION)..."
+else
+  echo "Building $BIN_NAME ($PROFILE, v$VERSION)..."
+fi
+
 # Cargo looks for its config from the current folder, not from --manifest-path, so pass it.
-env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
-  cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p "$BIN_NAME" --profile "$CARGO_PROFILE"
-env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
-  cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p "$CLI_PKG" --profile "$CARGO_PROFILE"
+# Keep Ohm active for `dev` installs; strip Ohm env vars for `fast-release` and `release`.
+if [[ "$CARGO_PROFILE" == "dev" ]]; then
+  cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" "${BUILD_PKGS[@]}" --profile "$CARGO_PROFILE"
+else
+  env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
+    cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" "${BUILD_PKGS[@]}" --profile "$CARGO_PROFILE"
+fi
 
 BIN_PATH="$TARGET_DIR/$TARGET_SUBDIR/$BIN_NAME"
 CLI_BIN_PATH="$TARGET_DIR/$TARGET_SUBDIR/$CLI_BIN"
@@ -92,7 +110,7 @@ if [[ ! -x "$BIN_PATH" ]]; then
   echo "Expected binary at $BIN_PATH" >&2
   exit 1
 fi
-if [[ ! -x "$CLI_BIN_PATH" ]]; then
+if [[ "$APP_ONLY" -eq 0 && ! -x "$CLI_BIN_PATH" ]]; then
   echo "Expected CLI binary at $CLI_BIN_PATH" >&2
   exit 1
 fi
@@ -112,10 +130,12 @@ install -m 755 "$BIN_PATH" "$BIN_TMP"
 mv -f "$BIN_TMP" "$BIN_DIR/$BIN_NAME"
 BIN_TMP=""
 
-CLI_TMP="$BIN_DIR/.${CLI_BIN}.new.$$"
-install -m 755 "$CLI_BIN_PATH" "$CLI_TMP"
-mv -f "$CLI_TMP" "$BIN_DIR/$CLI_BIN"
-CLI_TMP=""
+if [[ "$APP_ONLY" -eq 0 ]]; then
+  CLI_TMP="$BIN_DIR/.${CLI_BIN}.new.$$"
+  install -m 755 "$CLI_BIN_PATH" "$CLI_TMP"
+  mv -f "$CLI_TMP" "$BIN_DIR/$CLI_BIN"
+  CLI_TMP=""
+fi
 
 if [[ -f "$ICON_SRC" ]]; then
   mkdir -p "$ICON_DIR"

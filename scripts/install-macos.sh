@@ -2,7 +2,7 @@
 # Build, bundle, sign, and install Spool.app and the spool CLI on macOS.
 #
 # Usage:
-#   scripts/install-macos.sh [--profile release|dev] [--dir /Applications] [--open]
+#   scripts/install-macos.sh [--profile fast-release|release|dev] [--dir /Applications] [--app-only] [--open]
 #
 # Re-run at any time to replace /Applications/Spool.app atomically (if Spool is currently
 # running, it is quit cleanly before swapping and relaunched afterward).
@@ -17,7 +17,7 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-PROFILE="${PROFILE:-release}"
+PROFILE="${PROFILE:-fast-release}"
 INSTALL_DIR="${INSTALL_DIR:-/Applications}"
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_DIR/target}"
 APP_NAME="Spool.app"
@@ -28,6 +28,7 @@ BUNDLE_NAME="Spool"
 BUNDLE_ID="${BUNDLE_ID:-dev.fairlycertain.spool}"
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
 OPEN_AFTER=0
+APP_ONLY=0
 
 detect_codesign_identity() {
   local identities pattern found
@@ -64,6 +65,10 @@ while [[ $# -gt 0 ]]; do
       INSTALL_DIR="$2"
       shift 2
       ;;
+    --app-only)
+      APP_ONLY=1
+      shift
+      ;;
     --open)
       OPEN_AFTER=1
       shift
@@ -80,6 +85,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$PROFILE" in
+  fast-release)
+    CARGO_PROFILE="fast-release"
+    TARGET_SUBDIR="fast-release"
+    ;;
   release)
     CARGO_PROFILE="release"
     TARGET_SUBDIR="release"
@@ -89,7 +98,7 @@ case "$PROFILE" in
     TARGET_SUBDIR="debug"
     ;;
   *)
-    echo "Unsupported profile: $PROFILE (use release or dev)" >&2
+    echo "Unsupported profile: $PROFILE (use fast-release, release, or dev)" >&2
     exit 2
     ;;
 esac
@@ -118,13 +127,22 @@ if ! [[ "$BUILD_NUMBER" =~ ^[0-9]+$ ]] || [[ "$BUILD_NUMBER" -lt 1 ]]; then
   BUILD_NUMBER=1
 fi
 
-echo "Building $BIN_NAME and $CLI_BIN CLI ($PROFILE, v$VERSION build $BUILD_NUMBER, $GIT_SHA)..."
-# Build separately so `spool` CLI does not unify GUI features with `spool-desktop`.
+BUILD_PKGS=(-p "$BIN_NAME")
+if [[ "$APP_ONLY" -eq 0 ]]; then
+  BUILD_PKGS+=(-p "$CLI_PKG")
+  echo "Building $BIN_NAME and $CLI_BIN CLI ($PROFILE, v$VERSION build $BUILD_NUMBER, $GIT_SHA)..."
+else
+  echo "Building $BIN_NAME ($PROFILE, v$VERSION build $BUILD_NUMBER, $GIT_SHA)..."
+fi
+
 # Cargo looks for its config from the current folder, not from --manifest-path, so pass it.
-env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
-  cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p "$BIN_NAME" --profile "$CARGO_PROFILE"
-env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
-  cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p "$CLI_PKG" --profile "$CARGO_PROFILE"
+# Keep Ohm active for `dev` installs; strip Ohm env vars for `fast-release` and `release`.
+if [[ "$CARGO_PROFILE" == "dev" ]]; then
+  cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" "${BUILD_PKGS[@]}" --profile "$CARGO_PROFILE"
+else
+  env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
+    cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" "${BUILD_PKGS[@]}" --profile "$CARGO_PROFILE"
+fi
 
 BIN_PATH="$TARGET_DIR/$TARGET_SUBDIR/$BIN_NAME"
 CLI_BIN_PATH="$TARGET_DIR/$TARGET_SUBDIR/$CLI_BIN"
@@ -132,7 +150,7 @@ if [[ ! -x "$BIN_PATH" ]]; then
   echo "Expected binary at $BIN_PATH" >&2
   exit 1
 fi
-if [[ ! -x "$CLI_BIN_PATH" ]]; then
+if [[ "$APP_ONLY" -eq 0 && ! -x "$CLI_BIN_PATH" ]]; then
   echo "Expected CLI binary at $CLI_BIN_PATH" >&2
   exit 1
 fi
@@ -272,11 +290,13 @@ fi
 touch "$DEST_APP"
 
 CLI_DIR="$HOME/.local/bin"
-mkdir -p "$CLI_DIR"
-CLI_TMP="$CLI_DIR/.${CLI_BIN}.new.$$"
-install -m 755 "$CLI_BIN_PATH" "$CLI_TMP"
-mv -f "$CLI_TMP" "$CLI_DIR/$CLI_BIN"
-CLI_TMP=""
+if [[ "$APP_ONLY" -eq 0 ]]; then
+  mkdir -p "$CLI_DIR"
+  CLI_TMP="$CLI_DIR/.${CLI_BIN}.new.$$"
+  install -m 755 "$CLI_BIN_PATH" "$CLI_TMP"
+  mv -f "$CLI_TMP" "$CLI_DIR/$CLI_BIN"
+  CLI_TMP=""
+fi
 
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 if [[ -x "$LSREGISTER" ]]; then
@@ -286,10 +306,16 @@ if command -v mdimport >/dev/null 2>&1; then
   mdimport "$DEST_APP" >/dev/null 2>&1 || true
 fi
 
-if [[ "$CODESIGN_IDENTITY" == "-" ]]; then
-  echo "Installed $DEST_APP and $CLI_DIR/$CLI_BIN ($PROFILE, v$VERSION build $BUILD_NUMBER, $GIT_SHA, ad-hoc signed)."
+if [[ "$APP_ONLY" -eq 0 ]]; then
+  INSTALLED_DESC="$DEST_APP and $CLI_DIR/$CLI_BIN"
 else
-  echo "Installed $DEST_APP and $CLI_DIR/$CLI_BIN ($PROFILE, v$VERSION build $BUILD_NUMBER, $GIT_SHA, signed with '$CODESIGN_IDENTITY')."
+  INSTALLED_DESC="$DEST_APP"
+fi
+
+if [[ "$CODESIGN_IDENTITY" == "-" ]]; then
+  echo "Installed $INSTALLED_DESC ($PROFILE, v$VERSION build $BUILD_NUMBER, $GIT_SHA, ad-hoc signed)."
+else
+  echo "Installed $INSTALLED_DESC ($PROFILE, v$VERSION build $BUILD_NUMBER, $GIT_SHA, signed with '$CODESIGN_IDENTITY')."
 fi
 
 if [[ "$OPEN_AFTER" -eq 1 ]]; then
