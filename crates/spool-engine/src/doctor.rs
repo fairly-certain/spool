@@ -336,12 +336,26 @@ impl ToolDoctor {
             max_stderr_bytes: UPDATE_MAX_OUTPUT_BYTES,
         };
 
-        let output = run_command(&spec, None)?;
-        let message = output.stdout.trim();
-        if message.is_empty() {
-            Ok(output.stderr.trim().to_owned())
-        } else {
-            Ok(message.to_owned())
+        match run_command(&spec, None) {
+            Ok(output) => {
+                let message = output.stdout.trim();
+                if message.is_empty() {
+                    Ok(output.stderr.trim().to_owned())
+                } else {
+                    Ok(message.to_owned())
+                }
+            }
+            Err(err) if is_externally_managed_update_error(&err) => {
+                let Some(bin_dir) = default_spool_bin_dir() else {
+                    return Err(err);
+                };
+                let installed = self.install_yt_dlp(&bin_dir)?;
+                Ok(format!(
+                    "Installed Spool-managed yt-dlp nightly at {}",
+                    installed.display()
+                ))
+            }
+            Err(err) => Err(err),
         }
     }
 
@@ -601,6 +615,20 @@ fn set_executable_mode(path: &Path) -> Result<(), EngineError> {
         context: format!("setting executable mode on '{}'", path.display()),
         detail: err.to_string(),
     })
+}
+
+fn is_externally_managed_update_error(err: &EngineError) -> bool {
+    let EngineError::ProcessFailed {
+        exit_code, stderr, ..
+    } = err
+    else {
+        return false;
+    };
+    let lower = stderr.to_ascii_lowercase();
+    *exit_code == 100
+        && (lower.contains("installed yt-dlp with")
+            || lower.contains("wheel from pypi")
+            || lower.contains("package manager"))
 }
 
 fn validate_install_path(path: &Path, label: &str) -> Result<(), EngineError> {
@@ -1237,5 +1265,29 @@ mod tests {
             doctor.resolve_binary(ToolKind::Node),
             Some(shims.join("node"))
         );
+    }
+
+    #[test]
+    fn externally_managed_update_error_detects_pip_and_package_managers() {
+        let pip_err = EngineError::ProcessFailed {
+            program: PathBuf::from("/data/data/com.termux/files/usr/bin/yt-dlp"),
+            exit_code: 100,
+            stderr: "ERROR: You installed yt-dlp with pip or using the wheel from PyPi; Use that to update\n".to_owned(),
+        };
+        assert!(is_externally_managed_update_error(&pip_err));
+
+        let brew_err = EngineError::ProcessFailed {
+            program: PathBuf::from("/opt/homebrew/bin/yt-dlp"),
+            exit_code: 100,
+            stderr: "ERROR: You installed yt-dlp with a package manager (Homebrew)\n".to_owned(),
+        };
+        assert!(is_externally_managed_update_error(&brew_err));
+
+        let other_err = EngineError::ProcessFailed {
+            program: PathBuf::from("yt-dlp"),
+            exit_code: 1,
+            stderr: "network timeout\n".to_owned(),
+        };
+        assert!(!is_externally_managed_update_error(&other_err));
     }
 }
