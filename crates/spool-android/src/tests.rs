@@ -1099,6 +1099,7 @@ fn termux_setup_command_upgrades_before_installing_packages() {
     assert!(cmd.contains("DEBIAN_FRONTEND=noninteractive"));
     assert!(cmd.contains("DPkg::Lock::Timeout=15"));
     assert!(cmd.contains("--force-confold"));
+    assert!(cmd.contains("yt-dlp-ejs"));
     assert!(cmd.contains("command -v spool"));
     assert!(
         cmd.contains("exec spool serve --bind 127.0.0.1:7780"),

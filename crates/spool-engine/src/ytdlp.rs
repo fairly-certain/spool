@@ -459,6 +459,8 @@ pub fn build_grab_args_full(
     if let Some((tool, path)) = js_runtime {
         args.push("--js-runtimes".to_owned());
         args.push(format!("{}:{}", tool.binary_name(), path.display()));
+        args.push("--remote-components".to_owned());
+        args.push("ejs:github".to_owned());
     }
 
     args.extend(build_format_args(preset, quality, output_format));
@@ -506,6 +508,8 @@ pub fn build_grab_args_with_js_runtime(
     if let Some((tool, path)) = js_runtime {
         args.push("--js-runtimes".to_owned());
         args.push(format!("{}:{}", tool.binary_name(), path.display()));
+        args.push("--remote-components".to_owned());
+        args.push("ejs:github".to_owned());
     }
 
     args.extend(build_format_args(preset, None, None));
@@ -653,6 +657,8 @@ pub fn build_subtitle_args_with_js_runtime(
     if let Some((tool, path)) = js_runtime {
         args.push("--js-runtimes".to_owned());
         args.push(format!("{}:{}", tool.binary_name(), path.display()));
+        args.push("--remote-components".to_owned());
+        args.push("ejs:github".to_owned());
     }
 
     args.push("-o".to_owned());
@@ -930,10 +936,14 @@ fn probe_url_with_cookie_source_and_js_runtime(
             .iter()
             .rposition(|arg| arg == "--")
             .unwrap_or(args.len());
-        args.insert(insert_at, "--js-runtimes".to_owned());
-        args.insert(
-            insert_at + 1,
-            format!("{}:{}", tool.binary_name(), path.display()),
+        args.splice(
+            insert_at..insert_at,
+            [
+                "--js-runtimes".to_owned(),
+                format!("{}:{}", tool.binary_name(), path.display()),
+                "--remote-components".to_owned(),
+                "ejs:github".to_owned(),
+            ],
         );
     }
     let spec = CommandSpec {
@@ -1929,6 +1939,8 @@ mod tests {
                 "--no-warnings",
                 "--js-runtimes",
                 "deno:/opt/homebrew/bin/deno",
+                "--remote-components",
+                "ejs:github",
                 "-o",
                 "/tmp/work/%(id)s.%(ext)s",
                 "--",

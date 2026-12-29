@@ -33,7 +33,7 @@ pub(crate) const TERMUX_SETUP_COMMAND: &str = concat!(
     "pkg update -y && ",
     "pkg upgrade -y -o DPkg::Lock::Timeout=15 -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" && ",
     "pkg install -y -o DPkg::Lock::Timeout=15 -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" python ffmpeg deno && ",
-    "pip install -U yt-dlp && ",
+    "pip install -U yt-dlp yt-dlp-ejs && ",
     "(test -f /sdcard/Download/spool && cp /sdcard/Download/spool \"$PREFIX/bin/spool\" && chmod +x \"$PREFIX/bin/spool\" || true) && ",
     "(command -v spool >/dev/null 2>&1 || { echo 'spool binary not found in $PREFIX/bin; run termux-setup-storage if it is in /sdcard/Download/spool' >&2; exit 1; }) && ",
     "termux-reload-settings && ",
