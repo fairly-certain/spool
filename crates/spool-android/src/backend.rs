@@ -7,14 +7,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rune::Waker;
 use spool_protocol::{
     ApiClearQueueResponse, ApiClipRequest, ApiClipResponse, ApiDoctorResponse,
     ApiDoctorUpdateResponse, ApiGrabRequest, ApiHealthResponse, ApiLibraryResponse,
-    ApiMediaDetailResponse, ApiQueueResponse, ApiTranscriptRequest, ApiTranscriptResponse, ClipId,
-    JobId, JobRecord, JobState, MediaId,
+    ApiMediaDetailResponse, ApiQueueResponse, ApiShutdownResponse, ApiTranscriptRequest,
+    ApiTranscriptResponse, ClipId, JobId, JobRecord, JobState, MediaId,
 };
 
 use crate::client::{ClientError, SpoolClient};
@@ -22,12 +22,14 @@ use crate::config::{
     MAX_EXPORTED_FILES, SandboxConfig, build_export_path, cleanup_stale_export_temps,
     prune_export_dir, save_config,
 };
+use crate::host::{HostStatus, host_status_stamp, load_host_status};
 
 const QUEUE_LIMIT: usize = 100;
 const LIBRARY_LIMIT: usize = 100;
 const POLL_ACTIVE: Duration = Duration::from_secs(2);
 const POLL_OFFLINE: Duration = Duration::from_secs(5);
 const POLL_IDLE: Duration = Duration::from_secs(8);
+const POLL_HOST_STATUS: Duration = Duration::from_millis(500);
 
 type SharedWaker = Arc<Mutex<Option<Waker>>>;
 
@@ -68,6 +70,7 @@ pub(crate) enum BackendCommand {
         title: String,
         file_path: String,
     },
+    ShutdownSandbox,
     Shutdown,
 }
 
@@ -112,6 +115,8 @@ pub(crate) enum BackendEvent {
         title: String,
         result: Result<PathBuf, String>,
     },
+    SandboxShutdownFinished(Result<ApiShutdownResponse, String>),
+    HostStatusUpdated(HostStatus),
     ConfigPersistError(String),
 }
 
@@ -142,6 +147,7 @@ impl BackendHandle {
         initial_config: SandboxConfig,
         config_path: Option<PathBuf>,
         export_dir: Option<PathBuf>,
+        host_status_path: Option<PathBuf>,
         initial_generation: u64,
     ) -> Result<Self, String> {
         let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -157,6 +163,7 @@ impl BackendHandle {
                 let paths = WorkerPaths {
                     config_path: config_path.as_deref(),
                     export_dir: export_dir.as_deref(),
+                    host_status_path: host_status_path.as_deref(),
                 };
                 worker_loop(
                     &initial_config,
@@ -232,6 +239,7 @@ struct WorkerState {
     client: Result<SpoolClient, ClientError>,
     last_query: Option<String>,
     last_media_count: Option<usize>,
+    last_host_stamp: Option<(Option<SystemTime>, u64)>,
     has_active_jobs: bool,
     connected: bool,
 }
@@ -243,8 +251,35 @@ impl WorkerState {
             client: SpoolClient::new(config),
             last_query: None,
             last_media_count: None,
+            last_host_stamp: None,
             has_active_jobs: false,
             connected: false,
+        }
+    }
+
+    fn poll_host_status(
+        &mut self,
+        host_status_path: Option<&Path>,
+        evt_tx: &Sender<BackendMessage>,
+        waker: &SharedWaker,
+    ) {
+        let Some(path) = host_status_path else {
+            return;
+        };
+        let Some(stamp) = host_status_stamp(path) else {
+            return;
+        };
+        if self.last_host_stamp == Some(stamp) {
+            return;
+        }
+        if let Some(status) = load_host_status(path) {
+            self.last_host_stamp = Some(stamp);
+            emit(
+                evt_tx,
+                waker,
+                self.generation,
+                BackendEvent::HostStatusUpdated(status),
+            );
         }
     }
 
@@ -407,6 +442,7 @@ fn monotonic_now() -> Instant {
 struct WorkerPaths<'a> {
     config_path: Option<&'a Path>,
     export_dir: Option<&'a Path>,
+    host_status_path: Option<&'a Path>,
 }
 
 fn worker_loop(
@@ -424,28 +460,42 @@ fn worker_loop(
     }
     let mut pending: VecDeque<BackendCommand> = VecDeque::new();
     if !shutdown.load(Ordering::Acquire) {
+        state.poll_host_status(paths.host_status_path, evt_tx, waker);
         state.refresh_all(true, evt_tx, waker);
     }
     let mut next_poll_at = monotonic_now() + state.poll_interval();
+    let mut next_host_poll_at = monotonic_now() + POLL_HOST_STATUS;
 
     while !shutdown.load(Ordering::Acquire) {
         if pending.is_empty() {
             let now = monotonic_now();
-            let wait = next_poll_at.saturating_duration_since(now);
+            let wake_at = if paths.host_status_path.is_some() {
+                next_poll_at.min(next_host_poll_at)
+            } else {
+                next_poll_at
+            };
+            let wait = wake_at.saturating_duration_since(now);
             match cmd_rx.recv_timeout(wait) {
                 Ok(BackendCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {
                     if shutdown.load(Ordering::Acquire) {
                         break;
                     }
-                    if state.connected {
-                        if state.refresh_health(evt_tx, waker) {
-                            state.refresh_queue(evt_tx, waker);
-                        }
-                    } else {
-                        state.refresh_all(true, evt_tx, waker);
+                    let tick_now = monotonic_now();
+                    if paths.host_status_path.is_some() && tick_now >= next_host_poll_at {
+                        state.poll_host_status(paths.host_status_path, evt_tx, waker);
+                        next_host_poll_at = tick_now + POLL_HOST_STATUS;
                     }
-                    next_poll_at = monotonic_now() + state.poll_interval();
+                    if tick_now >= next_poll_at {
+                        if state.connected {
+                            if state.refresh_health(evt_tx, waker) {
+                                state.refresh_queue(evt_tx, waker);
+                            }
+                        } else {
+                            state.refresh_all(true, evt_tx, waker);
+                        }
+                        next_poll_at = monotonic_now() + state.poll_interval();
+                    }
                     continue;
                 }
                 Ok(cmd) => pending.push_back(cmd),
@@ -475,8 +525,13 @@ fn worker_loop(
             break;
         }
         handle_command(&mut state, paths, cmd, evt_tx, waker);
-        if monotonic_now() >= next_poll_at {
-            next_poll_at = monotonic_now() + state.poll_interval();
+        let after = monotonic_now();
+        if paths.host_status_path.is_some() && after >= next_host_poll_at {
+            state.poll_host_status(paths.host_status_path, evt_tx, waker);
+            next_host_poll_at = after + POLL_HOST_STATUS;
+        }
+        if after >= next_poll_at {
+            next_poll_at = after + state.poll_interval();
         }
     }
 }
@@ -720,6 +775,22 @@ fn handle_command(
                 waker,
                 state.generation,
                 BackendEvent::ExportFinished { title, result },
+            );
+        }
+        BackendCommand::ShutdownSandbox => {
+            let res = match &state.client {
+                Ok(client) => client.shutdown().map_err(|e| e.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            if res.is_ok() {
+                state.connected = false;
+                state.has_active_jobs = false;
+            }
+            emit(
+                evt_tx,
+                waker,
+                state.generation,
+                BackendEvent::SandboxShutdownFinished(res),
             );
         }
         BackendCommand::Shutdown => {}

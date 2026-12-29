@@ -12,8 +12,8 @@ use serde::de::DeserializeOwned;
 use spool_protocol::{
     ApiClearQueueResponse, ApiClipRequest, ApiClipResponse, ApiDoctorResponse,
     ApiDoctorUpdateResponse, ApiErrorBody, ApiGrabRequest, ApiHealthResponse, ApiJobResponse,
-    ApiLibraryResponse, ApiMediaDetailResponse, ApiQueueResponse, ApiTranscriptRequest,
-    ApiTranscriptResponse, ClipId, JobId, MediaId,
+    ApiLibraryResponse, ApiMediaDetailResponse, ApiQueueResponse, ApiShutdownResponse,
+    ApiTranscriptRequest, ApiTranscriptResponse, ClipId, JobId, MediaId,
 };
 
 use crate::config::{SandboxConfig, normalize_endpoint, normalize_token};
@@ -135,6 +135,12 @@ impl SpoolClient {
     /// Calls `GET /v1/health`.
     pub(crate) fn health(&self) -> Result<ApiHealthResponse, ClientError> {
         self.get_json("/v1/health")
+    }
+
+    /// Calls `POST /v1/shutdown`.
+    pub(crate) fn shutdown(&self) -> Result<ApiShutdownResponse, ClientError> {
+        let req = self.request(Method::Post, "/v1/shutdown");
+        Self::send_json(&self.fast, &req)
     }
 
     /// Calls `GET /v1/doctor`.

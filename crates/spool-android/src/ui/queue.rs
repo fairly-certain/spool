@@ -4,12 +4,10 @@ use rune::{El, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, TextInput};
 use spool_protocol::{JobRecord, JobState, OutputFormat, ProgressEvent, VideoQuality};
 
-use crate::config::{
-    DEFAULT_ENDPOINT, TERMUX_OPEN_ACTION_URL, TERMUX_SETUP_COMMAND, TERMUX_START_ACTION_URL,
-};
+use crate::config::{DEFAULT_ENDPOINT, TERMUX_BATTERY_ACTION_URL, TERMUX_START_ACTION_URL};
 use crate::state::{
-    AppState, ConnectionState, Tab, is_active_job, is_retryable_job, job_count_label,
-    job_display_title,
+    AppState, ConnectionState, Tab, is_active_job, is_dns_background_error, is_retryable_job,
+    job_count_label, job_display_title,
 };
 use crate::theme::{METRICS, Paint};
 use crate::ui::{
@@ -78,7 +76,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
     if matches!(state.connection, ConnectionState::Offline { .. })
         && state.config.endpoint_url == DEFAULT_ENDPOINT
     {
-        content = content.child(local_sandbox_onboarding_card(p));
+        content = content.child(waking_local_sandbox_card(p));
     } else if matches!(
         state.connection,
         ConnectionState::Connected {
@@ -108,8 +106,18 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 ),
         );
     } else {
+        let battery_restricted = state.config.endpoint_url == DEFAULT_ENDPOINT
+            && state
+                .host_status
+                .as_ref()
+                .is_some_and(|h| !h.termux_battery_unrestricted);
         for job in &state.jobs {
-            content = content.child(job_card(job, state.progress.get(&job.id), p));
+            content = content.child(job_card(
+                job,
+                state.progress.get(&job.id),
+                battery_restricted,
+                p,
+            ));
         }
     }
 
@@ -123,10 +131,10 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .child(scroll_pane("queue-scroll-area", "queue-scroll", content, p))
 }
 
-fn local_sandbox_onboarding_card(p: Paint) -> El {
+fn waking_local_sandbox_card(p: Paint) -> El {
     let info = p.info_colors();
     col()
-        .key("queue-termux-onboarding")
+        .key("queue-waking-card")
         .w_full()
         .padding(METRICS.pad_card)
         .gap(METRICS.gap_sm)
@@ -134,27 +142,15 @@ fn local_sandbox_onboarding_card(p: Paint) -> El {
         .fill(info.bg)
         .border(METRICS.border_w, info.border)
         .child(
-            text("Run Spool on this phone")
+            text("Waking local sandbox...")
                 .font(p.card_title())
                 .color(info.fg),
         )
         .child(
-            text("Tap Start Local Sandbox to launch Spool in Termux. First time? Copy the one-time setup command, open Termux, and paste it once.")
+            text("Tap Start Local Sandbox if Termux is not running yet.")
                 .font(p.caption())
                 .color(info.fg)
                 .wrap(),
-        )
-        .child(
-            Button::new("Start Local Sandbox")
-                .variant(ButtonVariant::Contrast)
-                .on_press(|s: &mut AppState, tx: &mut Tx| {
-                    drop(tx.open_url(TERMUX_START_ACTION_URL));
-                    s.error = None;
-                    s.notice = Some("Starting local Spool sandbox in Termux...".to_owned());
-                })
-                .build(p.k)
-                .w_full()
-                .key("queue-start-termux"),
         )
         .child(
             row()
@@ -162,29 +158,24 @@ fn local_sandbox_onboarding_card(p: Paint) -> El {
                 .flex_wrap()
                 .gap(METRICS.gap_sm)
                 .child(
-                    Button::new("Copy Setup Command")
-                        .variant(ButtonVariant::Neutral)
-                        .icon(&icons::COPY)
+                    Button::new("Start Local Sandbox")
+                        .variant(ButtonVariant::Contrast)
                         .on_press(|s: &mut AppState, tx: &mut Tx| {
-                            tx.copy(TERMUX_SETUP_COMMAND.to_owned());
+                            drop(tx.open_url(TERMUX_START_ACTION_URL));
                             s.error = None;
-                            s.notice = Some(
-                                "Setup command copied. Open Termux, paste, and press Enter once."
-                                    .to_owned(),
-                            );
+                            s.notice = Some("Starting local Spool sandbox in Termux...".to_owned());
                         })
                         .build(p.k)
-                        .key("queue-copy-termux-setup"),
+                        .grow(1.0)
+                        .key("queue-start-termux"),
                 )
                 .child(
-                    Button::new("Open Termux")
+                    Button::new("Open Sandbox")
                         .variant(ButtonVariant::Neutral)
-                        .on_press(|s: &mut AppState, tx: &mut Tx| {
-                            drop(tx.open_url(TERMUX_OPEN_ACTION_URL));
-                            s.notice = Some("Opening Termux...".to_owned());
-                        })
+                        .on_press(|s: &mut AppState| s.set_tab(Tab::Sandbox))
                         .build(p.k)
-                        .key("queue-open-termux"),
+                        .grow(1.0)
+                        .key("queue-open-sandbox-offline"),
                 ),
         )
 }
@@ -293,7 +284,12 @@ fn grab_card(state: &AppState, p: Paint) -> El {
         )
 }
 
-fn job_card(job: &JobRecord, progress: Option<&ProgressEvent>, p: Paint) -> El {
+fn job_card(
+    job: &JobRecord,
+    progress: Option<&ProgressEvent>,
+    battery_restricted: bool,
+    p: Paint,
+) -> El {
     let state_colors = match job.state {
         JobState::Completed => p.success_colors(),
         JobState::Downloading | JobState::Probing | JobState::PostProcessing => p.info_colors(),
@@ -387,6 +383,35 @@ fn job_card(job: &JobRecord, progress: Option<&ProgressEvent>, p: Paint) -> El {
                 .border(METRICS.border_w, danger.border)
                 .child(text(err).font(p.caption()).color(danger.fg).wrap()),
         );
+        if battery_restricted && is_dns_background_error(err) {
+            let warning = p.warning_colors();
+            card = card.child(
+                col()
+                    .key(format!("queue-job-battery-hint-{job_id}"))
+                    .w_full()
+                    .padding(METRICS.pad_sm)
+                    .gap(METRICS.gap_sm)
+                    .radius(METRICS.radius_sm)
+                    .fill(warning.bg)
+                    .border(METRICS.border_w, warning.border)
+                    .child(
+                        text("Android may have paused Termux background networking. Set Termux battery usage to Unrestricted.")
+                            .font(p.caption())
+                            .color(warning.fg)
+                            .wrap(),
+                    )
+                    .child(
+                        Button::new("Open Termux Battery Settings")
+                            .variant(ButtonVariant::Neutral)
+                            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                                drop(tx.open_url(TERMUX_BATTERY_ACTION_URL));
+                                s.notice = Some("Opening Termux battery settings...".to_owned());
+                            })
+                            .build(p.k)
+                            .key(format!("queue-job-battery-btn-{job_id}")),
+                    ),
+            );
+        }
     }
 
     if is_active_job(job.state) {

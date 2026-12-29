@@ -2,6 +2,7 @@
 
 mod icons;
 mod library;
+mod onboarding;
 mod queue;
 mod sandbox;
 
@@ -20,12 +21,6 @@ pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
     let bottom_inset = safe_bottom.max(cx.keyboard_inset());
 
-    let content = match state.tab {
-        Tab::Queue => queue::view(state, p),
-        Tab::Library => library::view(state, p),
-        Tab::Sandbox => sandbox::view(state, p),
-    };
-
     let mut shell = col()
         .key("android-root")
         .w_full()
@@ -38,6 +33,28 @@ pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .pl(safe_left)
         .fill(p.bg_base());
 
+    if state.should_show_onboarding() {
+        if let Some(notice) = &state.notice {
+            shell = shell.child(banner(notice, false, p));
+        }
+        shell = shell.child(
+            col()
+                .key("onboarding-body")
+                .grow(1.0)
+                .w_full()
+                .min_w(0.0)
+                .min_h(0.0)
+                .child(onboarding::view(state, p)),
+        );
+        return rune_kit::root(shell, Vec::new()).on_key_preview(handle_back_key);
+    }
+
+    let content = match state.tab {
+        Tab::Queue => queue::view(state, p),
+        Tab::Library => library::view(state, p),
+        Tab::Sandbox => sandbox::view(state, p),
+    };
+
     if let Some(err) = &state.error {
         shell = shell.child(banner(err, true, p));
     } else if let Some(notice) = &state.notice {
@@ -47,6 +64,7 @@ pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     shell = shell
         .child(
             col()
+                .key("shell-body")
                 .grow(1.0)
                 .w_full()
                 .min_w(0.0)

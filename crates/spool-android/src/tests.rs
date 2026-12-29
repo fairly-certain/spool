@@ -7,22 +7,29 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::backend::BackendEvent;
 use crate::client::{ClientError, SpoolClient, percent_encode_query_value};
 use crate::config::{
     AppearanceMode, DEFAULT_ENDPOINT, EMULATOR_ENDPOINT, SandboxConfig, build_export_path,
     cleanup_stale_export_temps, extract_shared_url, load_config, normalize_endpoint,
     prune_export_dir, save_config,
 };
+use crate::host::{
+    BOOTSTRAP_STEPS, BootstrapStatus, BootstrapStepState, ExternalAppsStatus, HostStatus,
+    OnboardingStage, ToolProbeState, ToolProbeSummary, derive_onboarding_stage, load_host_status,
+};
 use crate::state::{AppState, ConnectionState, Tab, job_count_label};
 use crate::theme::METRICS;
 use crate::ui;
-use rune::{Env, Key, KeyEvent, Mods, Runtime, SharedContent};
+use rune::{
+    Env, Haptic, HapticOutcome, ImpactStrength, Key, KeyEvent, Mods, Runtime, SharedContent,
+};
 use spool_protocol::{
-    ApiClearQueueResponse, ApiDoctorResponse, ApiDoctorUpdateResponse, ApiErrorBody,
-    ApiGrabRequest, ApiHealthResponse, ApiJobResponse, ApiLibraryResponse, ApiMediaDetailResponse,
-    ApiQueueResponse, BrowserCookies, ClipId, ClipRecord, JobId, JobRecord, JobState, MediaId,
-    MediaRecord, MediaSummaryMeta, OutputFormat, Preset, ProgressEvent, ToolKind, ToolStatus,
-    TranscriptRecord, TranscriptSegment, VideoQuality,
+    ApiClearQueueResponse, ApiClipResponse, ApiDoctorResponse, ApiDoctorUpdateResponse,
+    ApiErrorBody, ApiGrabRequest, ApiHealthResponse, ApiJobResponse, ApiLibraryResponse,
+    ApiMediaDetailResponse, ApiQueueResponse, ApiShutdownResponse, BrowserCookies, ClipId,
+    ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord, MediaSummaryMeta, OutputFormat,
+    Preset, ProgressEvent, ToolKind, ToolStatus, TranscriptRecord, TranscriptSegment, VideoQuality,
 };
 
 struct TempTestDir(PathBuf);
@@ -335,6 +342,8 @@ fn endpoint_validation_and_config_atomic_round_trip() {
         endpoint_url: "http://10.0.2.2:7780".to_owned(),
         bearer_token: Some("secret-token".to_owned()),
         appearance: AppearanceMode::Dark,
+        local_setup_completed: true,
+        manual_termux_mode: true,
     };
     save_config(&path, &saved).expect("save config");
     assert_eq!(load_config(&path), saved);
@@ -419,6 +428,7 @@ fn http_client_health_auth_queue_grab_search_and_error_decoding() {
         endpoint_url: base_url,
         bearer_token: Some("tok-123".to_owned()),
         appearance: AppearanceMode::System,
+        ..SandboxConfig::default()
     })
     .expect("build client");
 
@@ -475,6 +485,7 @@ fn http_client_rejects_https_endpoint_cleanly() {
         endpoint_url: "https://example.com:7780".to_owned(),
         bearer_token: None,
         appearance: AppearanceMode::System,
+        ..SandboxConfig::default()
     })
     .expect_err("reject https");
     assert!(matches!(err, ClientError::InvalidConfig(_)));
@@ -592,6 +603,7 @@ fn ui_grab_submission_and_share_prefill() {
             endpoint_url: base_url,
             bearer_token: None,
             appearance: AppearanceMode::System,
+            ..SandboxConfig::default()
         },
     )
     .expect("save config");
@@ -756,6 +768,8 @@ fn appearance_mode_config_round_trip_and_backwards_compat() {
         endpoint_url: DEFAULT_ENDPOINT.to_owned(),
         bearer_token: None,
         appearance: AppearanceMode::Light,
+        local_setup_completed: false,
+        manual_termux_mode: false,
     };
     save_config(&cfg_path, &light).expect("save light config");
     let raw = std::fs::read_to_string(&cfg_path).expect("read config json");
@@ -885,6 +899,7 @@ fn http_client_update_doctor_retry_clear_and_streaming_downloads() {
         endpoint_url: base_url,
         bearer_token: Some("tok-phase2".to_owned()),
         appearance: AppearanceMode::System,
+        ..SandboxConfig::default()
     })
     .expect("build client");
 
@@ -1108,5 +1123,589 @@ fn termux_setup_command_upgrades_before_installing_packages() {
     assert!(
         !cmd.contains("nohup "),
         "nohup orphans spool serve after Termux closes, causing Android 15/16 APP_BACKGROUND network blocks"
+    );
+    assert!(
+        !cmd.contains("termux-wake-lock"),
+        "spool serve owns TermuxWakeLock exclusively; shell setup must not leak a wake lock"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixture file creation in TempTestDir"
+)]
+fn host_status_json_round_trip_and_backwards_compat_defaults() {
+    let dir = TempTestDir::new("host-status");
+    let partial_path = dir.path().join("partial.json");
+    std::fs::write(&partial_path, r#"{"termux_installed":true}"#).expect("write partial");
+    let partial = load_host_status(&partial_path).expect("parse partial host_status");
+    assert!(partial.termux_installed);
+    assert!(!partial.termux_has_run_command);
+    assert_eq!(partial.external_apps_status, ExternalAppsStatus::Unknown);
+    assert_eq!(partial.probe_tools.spool, ToolProbeState::Unknown);
+    assert!(!partial.bootstrap.running);
+
+    let full = HostStatus {
+        updated_at_ms: 1_700_000_123_000,
+        termux_installed: true,
+        termux_has_run_command: true,
+        termux_version_name: Some("0.118.1".to_owned()),
+        termux_permission_granted: true,
+        termux_permission_denied: false,
+        termux_battery_unrestricted: true,
+        local_port_listening: true,
+        external_apps_status: ExternalAppsStatus::Enabled,
+        probe_tools: ToolProbeSummary {
+            spool: ToolProbeState::Ok,
+            python: ToolProbeState::Ok,
+            ffmpeg: ToolProbeState::Ok,
+            deno: ToolProbeState::Missing,
+            yt_dlp: ToolProbeState::Broken,
+            spool_version: Some("0.1.0".to_owned()),
+        },
+        bundled_spool_cli_available: true,
+        bundled_spool_cli_sha256: Some("abc123".to_owned()),
+        bootstrap: BootstrapStatus {
+            running: true,
+            current_step: "media_tools".to_owned(),
+            completed_steps: vec!["preflight".to_owned(), "upgrade_termux".to_owned()],
+            failed_step: None,
+            last_error: None,
+        },
+    };
+    let full_path = dir.path().join("full.json");
+    std::fs::write(
+        &full_path,
+        serde_json::to_vec(&full).expect("encode host status"),
+    )
+    .expect("write full");
+    assert_eq!(load_host_status(&full_path), Some(full));
+}
+
+#[test]
+fn onboarding_stage_transitions_and_gated_ui() {
+    let config = SandboxConfig::default();
+    let offline = ConnectionState::Offline {
+        message: "Connection refused".to_owned(),
+    };
+
+    // 1. Missing Termux.
+    let missing = HostStatus::default();
+    assert_eq!(
+        derive_onboarding_stage(&missing, &config, &offline, false),
+        OnboardingStage::InstallTermux
+    );
+
+    // 2. Play Store Termux without RunCommandService.
+    let play_store = HostStatus {
+        termux_installed: true,
+        termux_has_run_command: false,
+        ..HostStatus::default()
+    };
+    assert_eq!(
+        derive_onboarding_stage(&play_store, &config, &offline, false),
+        OnboardingStage::InstallTermux
+    );
+    let mut state = AppState::from_config(config.clone());
+    state.host_status = Some(play_store);
+    state.connection = offline.clone();
+    assert!(state.should_show_onboarding());
+    let mut rt = Runtime::new(
+        state,
+        ui::view,
+        (METRICS.phone_w, METRICS.phone_h),
+        Env::new(true, 3.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("onboarding-screen").is_some());
+    assert!(rt.find("bottom-nav").is_none());
+    assert!(rt.find("error-banner").is_none());
+    assert!(rt.find("onboarding-manual-mode").is_some());
+
+    // Tapping manual mode moves Play Store Termux past InstallTermux to BatteryUnrestricted.
+    let (mx, my) = rt.find("onboarding-manual-mode").expect("manual mode btn");
+    rt.pointer_down(mx, my);
+    rt.pointer_up(mx, my);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.config.manual_termux_mode);
+    assert_eq!(
+        rt.state.onboarding_stage(),
+        OnboardingStage::BatteryUnrestricted
+    );
+    assert!(rt.find("onboarding-stage-battery").is_some());
+
+    // Skipping battery in manual mode jumps straight to InstallSandbox manual setup.
+    let (sx, sy) = rt
+        .find("onboarding-skip-battery")
+        .expect("skip battery btn");
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.onboarding_stage(), OnboardingStage::InstallSandbox);
+    assert!(rt.find("onboarding-copy-manual-setup").is_some());
+
+    // 3. Automatic mode: Permission denied -> Unlock -> 6-step resumable bootstrap.
+    let perm_denied = HostStatus {
+        termux_installed: true,
+        termux_has_run_command: true,
+        termux_battery_unrestricted: true,
+        termux_permission_granted: false,
+        termux_permission_denied: true,
+        ..HostStatus::default()
+    };
+    assert_eq!(
+        derive_onboarding_stage(&perm_denied, &config, &offline, false),
+        OnboardingStage::GrantPermission
+    );
+    let mut perm_state = AppState::from_config(config.clone());
+    perm_state.host_status = Some(perm_denied);
+    let mut rt_perm = Runtime::new(
+        perm_state,
+        ui::view,
+        (METRICS.phone_w, METRICS.phone_h),
+        Env::new(true, 3.0),
+    );
+    rt_perm.frame(0.0);
+    assert!(rt_perm.find("onboarding-permission-denied-note").is_some());
+    assert!(rt_perm.find("onboarding-open-settings").is_some());
+
+    // 4. Unlock Termux.
+    let locked = HostStatus {
+        termux_installed: true,
+        termux_has_run_command: true,
+        termux_battery_unrestricted: true,
+        termux_permission_granted: true,
+        external_apps_status: ExternalAppsStatus::Blocked,
+        ..HostStatus::default()
+    };
+    assert_eq!(
+        derive_onboarding_stage(&locked, &config, &offline, false),
+        OnboardingStage::UnlockTermux
+    );
+
+    // 5. 6-step resumable bootstrap with failed step retry.
+    let bootstrap_failed = HostStatus {
+        termux_installed: true,
+        termux_has_run_command: true,
+        termux_battery_unrestricted: true,
+        termux_permission_granted: true,
+        external_apps_status: ExternalAppsStatus::Enabled,
+        bootstrap: BootstrapStatus {
+            running: false,
+            current_step: "media_tools".to_owned(),
+            completed_steps: vec!["preflight".to_owned(), "upgrade_termux".to_owned()],
+            failed_step: Some("media_tools".to_owned()),
+            last_error: Some("pkg install failed".to_owned()),
+        },
+        ..HostStatus::default()
+    };
+    assert_eq!(
+        derive_onboarding_stage(&bootstrap_failed, &config, &offline, false),
+        OnboardingStage::InstallSandbox
+    );
+    assert_eq!(
+        bootstrap_failed.bootstrap.step_state(BOOTSTRAP_STEPS[0]),
+        BootstrapStepState::Done
+    );
+    assert_eq!(
+        bootstrap_failed.bootstrap.step_state(BOOTSTRAP_STEPS[2]),
+        BootstrapStepState::Failed
+    );
+    assert_eq!(
+        bootstrap_failed.bootstrap.failed_step_label(),
+        Some("Media tools")
+    );
+    // Verify exact Kotlin TermuxHostStatus.kt wire step IDs match all 6 steps.
+    let kotlin_done = BootstrapStatus {
+        running: false,
+        current_step: "done".to_owned(),
+        completed_steps: vec![
+            "preflight".to_owned(),
+            "upgrade".to_owned(),
+            "media_tools".to_owned(),
+            "yt_dlp".to_owned(),
+            "spool_binary".to_owned(),
+            "start_server".to_owned(),
+        ],
+        failed_step: None,
+        last_error: None,
+    };
+    for &step in BOOTSTRAP_STEPS {
+        assert_eq!(
+            kotlin_done.step_state(step),
+            BootstrapStepState::Done,
+            "step {} must match Kotlin wire ID",
+            step.key
+        );
+    }
+    let mut bs_state = AppState::from_config(config);
+    bs_state.host_status = Some(bootstrap_failed);
+    let mut rt_bs = Runtime::new(
+        bs_state,
+        ui::view,
+        (METRICS.phone_w, METRICS.phone_h),
+        Env::new(true, 3.0),
+    );
+    rt_bs.frame(0.0);
+    assert!(rt_bs.find("onboarding-bootstrap-error").is_some());
+    assert!(rt_bs.find("onboarding-bootstrap-button").is_some());
+
+    // 6. Remote endpoint skips onboarding.
+    let remote = SandboxConfig {
+        endpoint_url: EMULATOR_ENDPOINT.to_owned(),
+        ..SandboxConfig::default()
+    };
+    assert_eq!(
+        derive_onboarding_stage(&missing, &remote, &offline, false),
+        OnboardingStage::Complete
+    );
+
+    // Clicking "Connect to a remote Spool host instead" exits onboarding to Sandbox.
+    let (rx, ry) = rt_bs.find("onboarding-remote-instead").expect("remote btn");
+    rt_bs.pointer_down(rx, ry);
+    rt_bs.pointer_up(rx, ry);
+    rt_bs.frame(1.0 / 60.0);
+    assert_eq!(rt_bs.state.tab, Tab::Sandbox);
+    assert!(!rt_bs.state.should_show_onboarding());
+    assert!(rt_bs.find("sandbox-screen").is_some());
+    assert!(rt_bs.find("onboarding-screen").is_none());
+
+    // Reopening and closing the setup guide keeps onboarding dismissed.
+    rt_bs.update(|s, _| s.open_setup_guide());
+    rt_bs.frame(1.0 / 60.0);
+    assert!(rt_bs.find("onboarding-screen").is_some());
+    rt_bs.update(|s, _| s.close_setup_guide());
+    rt_bs.frame(1.0 / 60.0);
+    assert!(rt_bs.find("sandbox-screen").is_some());
+    assert!(rt_bs.find("onboarding-screen").is_none());
+}
+
+#[test]
+fn local_setup_completed_auto_persists_and_skips_onboarding_on_offline_restart() {
+    // HealthUpdated alone must enter Queue immediately without persisting local_setup_completed.
+    let mut health_only = AppState::from_config(SandboxConfig {
+        endpoint_url: DEFAULT_ENDPOINT.to_owned(),
+        ..SandboxConfig::default()
+    });
+    health_only.host_status = Some(HostStatus::default());
+    health_only.apply_event(BackendEvent::HealthUpdated(Ok(ApiHealthResponse {
+        status: "ok".to_owned(),
+        version: "0.1.0".to_owned(),
+        api_version: 1,
+        tools_ready: true,
+        active_jobs: 0,
+        media_count: 0,
+    })));
+    assert!(!health_only.config.local_setup_completed);
+    assert!(!health_only.should_show_onboarding());
+
+    let dir = TempTestDir::new("auto-complete");
+    let cfg_path = dir.path().join("cfg.json");
+    let host_path = dir.path().join("host_status.json");
+    let (base_url, _captured, _server) = spawn_mock_server(vec![
+        MockReply::json(
+            200,
+            "OK",
+            serde_json::to_string(&ApiHealthResponse {
+                status: "ok".to_owned(),
+                version: "0.1.0".to_owned(),
+                api_version: 1,
+                tools_ready: true,
+                active_jobs: 0,
+                media_count: 0,
+            })
+            .expect("health"),
+        ),
+        MockReply::json(
+            200,
+            "OK",
+            serde_json::to_string(&ApiQueueResponse {
+                jobs: Vec::new(),
+                progress: Vec::new(),
+            })
+            .expect("queue"),
+        ),
+        MockReply::json(
+            200,
+            "OK",
+            serde_json::to_string(&ApiLibraryResponse {
+                media: Vec::new(),
+                summaries: Vec::new(),
+            })
+            .expect("lib"),
+        ),
+        MockReply::json(
+            200,
+            "OK",
+            serde_json::to_string(&ApiDoctorResponse {
+                all_available: true,
+                tools: Vec::new(),
+            })
+            .expect("doctor"),
+        ),
+    ]);
+
+    // Verify auto-persist logic on default endpoint after full doctor check returns all_available.
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    save_config(
+        &cfg_path,
+        &SandboxConfig {
+            endpoint_url: base_url,
+            ..SandboxConfig::default()
+        },
+    )
+    .expect("save cfg");
+    let mut state = AppState::new_with_all_paths(Some(cfg_path.clone()), None, Some(host_path));
+    state.set_waker(Arc::new(move || {
+        wake_tx.send(()).ok();
+    }));
+    // Simulate default endpoint so auto-persist fires once verified doctor completes.
+    state.config.endpoint_url = DEFAULT_ENDPOINT.to_owned();
+    let mut tx = rune::Tx::default();
+    for _ in 0..16 {
+        state.poll_backend(0.0, &mut tx);
+        if state.doctor.is_some() && state.config.local_setup_completed {
+            break;
+        }
+        wake_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("doctor wakeup");
+    }
+    assert!(state.doctor.is_some());
+    assert!(state.config.local_setup_completed);
+
+    // Reload from disk (waiting briefly for async SaveConfig on the worker thread).
+    let mut reloaded = load_config(&cfg_path);
+    for _ in 0..50 {
+        if reloaded.local_setup_completed {
+            break;
+        }
+        if wake_rx.recv_timeout(Duration::from_millis(20))
+            == Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        {
+            break;
+        }
+        reloaded = load_config(&cfg_path);
+    }
+    assert!(
+        reloaded.local_setup_completed,
+        "local_setup_completed must persist to disk after verified doctor check"
+    );
+
+    // On subsequent offline restart with host_status present and default endpoint, onboarding is
+    // skipped and Queue shows the calm waking card instead of the full setup wizard.
+    let mut offline_config = reloaded;
+    offline_config.endpoint_url = DEFAULT_ENDPOINT.to_owned();
+    let mut offline_state = AppState::from_config(offline_config);
+    offline_state.host_status = Some(HostStatus::default());
+    offline_state.connection = ConnectionState::Offline {
+        message: "Connection refused".to_owned(),
+    };
+    assert!(!offline_state.should_show_onboarding());
+
+    let mut rt = Runtime::new(
+        offline_state,
+        ui::view,
+        (METRICS.phone_w, METRICS.phone_h),
+        Env::new(true, 3.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("queue-screen").is_some());
+    assert!(rt.find("onboarding-screen").is_none());
+    assert!(rt.find("queue-waking-card").is_some());
+    assert!(rt.find("queue-start-termux").is_some());
+}
+
+#[test]
+fn remote_endpoint_hides_stop_local_sandbox_and_ignores_shutdown() {
+    let mut remote_state = AppState::from_config(SandboxConfig {
+        endpoint_url: "http://100.64.0.10:7780".to_owned(),
+        ..SandboxConfig::default()
+    });
+    remote_state.tab = Tab::Sandbox;
+    remote_state.connection = ConnectionState::Connected {
+        version: "0.1.0".to_owned(),
+        tools_ready: true,
+        active_jobs: 0,
+        media_count: 0,
+    };
+    assert!(!remote_state.is_local_endpoint());
+
+    // Calling shutdown_sandbox() on a remote endpoint must be a no-op.
+    remote_state.shutdown_sandbox();
+    assert!(!remote_state.shutdown_busy);
+    assert!(remote_state.error.is_none());
+    assert!(remote_state.notice.is_none());
+
+    let mut rt = Runtime::new(
+        remote_state,
+        ui::view,
+        (METRICS.phone_w, METRICS.phone_h),
+        Env::new(true, 3.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("sandbox-stop-local").is_none());
+
+    // Loopback aliases remain recognised as local.
+    for local_url in [
+        DEFAULT_ENDPOINT,
+        "http://localhost:7780",
+        "http://[::1]:7780",
+    ] {
+        let s = AppState::from_config(SandboxConfig {
+            endpoint_url: local_url.to_owned(),
+            ..SandboxConfig::default()
+        });
+        assert!(
+            s.is_local_endpoint(),
+            "{local_url} must be treated as local"
+        );
+    }
+}
+
+#[test]
+fn http_client_shutdown_endpoint() {
+    let shutdown_resp = ApiShutdownResponse {
+        ok: true,
+        message: "Spool server shutting down.".to_owned(),
+    };
+    let (base_url, captured, server) = spawn_mock_server(vec![MockReply::json(
+        200,
+        "OK",
+        serde_json::to_string(&shutdown_resp).expect("shutdown json"),
+    )]);
+
+    let client = SpoolClient::new(&SandboxConfig {
+        endpoint_url: base_url,
+        bearer_token: Some("tok-stop".to_owned()),
+        ..SandboxConfig::default()
+    })
+    .expect("build client");
+    assert_eq!(client.shutdown().expect("shutdown"), shutdown_resp);
+    server.join().expect("server thread");
+
+    let reqs = captured.lock().expect("lock captured");
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].request_line, "POST /v1/shutdown HTTP/1.1");
+    assert_eq!(
+        find_header(&reqs[0], "authorization"),
+        Some("Bearer tok-stop")
+    );
+}
+
+#[test]
+fn ui_dns_error_job_card_shows_battery_hint_and_haptics_emit() {
+    let job_id = JobId::new();
+    let mut failed_job = sample_job(job_id, JobState::Failed, Some("Podcast"));
+    failed_job.error = Some("[Errno 7] No address associated with hostname".to_owned());
+
+    let mut state = AppState::from_config(SandboxConfig {
+        endpoint_url: DEFAULT_ENDPOINT.to_owned(),
+        local_setup_completed: true,
+        ..SandboxConfig::default()
+    });
+    state.host_status = Some(HostStatus {
+        termux_battery_unrestricted: false,
+        ..HostStatus::default()
+    });
+    state.connection = ConnectionState::Connected {
+        version: "0.1.0".to_owned(),
+        tools_ready: true,
+        active_jobs: 0,
+        media_count: 0,
+    };
+    state.jobs = vec![failed_job];
+
+    let mut rt = Runtime::new(
+        state,
+        ui::view,
+        (METRICS.phone_w, METRICS.phone_h),
+        Env::new(true, 3.0),
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.find(&format!("queue-job-battery-hint-{job_id}"))
+            .is_some()
+    );
+    assert!(
+        rt.find(&format!("queue-job-battery-btn-{job_id}"))
+            .is_some()
+    );
+
+    // Switching tabs emits Selection haptic when poll_backend flushes to Rune Tx.
+    let (sx, sy) = rt.find("tab-sandbox").expect("sandbox tab");
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.tab, Tab::Sandbox);
+    assert!(rt.find("sandbox-stop-local").is_some());
+    assert!(rt.find("sandbox-open-setup-guide").is_some());
+    assert!(rt.find("sandbox-termux-battery-row").is_some());
+    rt.update(|s, tx| {
+        s.poll_backend(0.0, tx);
+    });
+    assert_eq!(rt.take_haptics(), vec![Haptic::Selection]);
+
+    // Advance past Rune's 30 ms same-kind haptic cooldown before verifying preset Selection.
+    rt.frame(0.05);
+    rt.state.apply_emulator_preset();
+    rt.update(|s, tx| {
+        s.poll_backend(0.05, tx);
+    });
+    assert_eq!(rt.take_haptics(), vec![Haptic::Selection]);
+
+    // Successful Grab emits Impact(Light).
+    let active_id = JobId::new();
+    rt.state
+        .apply_event(BackendEvent::GrabFinished(Ok(sample_job(
+            active_id,
+            JobState::Queued,
+            Some("New Grab"),
+        ))));
+    rt.update(|s, tx| {
+        s.poll_backend(0.0, tx);
+    });
+    assert_eq!(
+        rt.take_haptics(),
+        vec![Haptic::Impact(ImpactStrength::Light)]
+    );
+
+    // Transitioning an active job to Completed emits Notify(Success).
+    rt.state
+        .apply_event(BackendEvent::QueueUpdated(Ok(ApiQueueResponse {
+            jobs: vec![sample_job(active_id, JobState::Completed, Some("New Grab"))],
+            progress: Vec::new(),
+        })));
+    rt.update(|s, tx| {
+        s.poll_backend(0.0, tx);
+    });
+    assert_eq!(
+        rt.take_haptics(),
+        vec![Haptic::Notify(HapticOutcome::Success)]
+    );
+
+    // Advance past Rune's 30 ms same-kind haptic cooldown before verifying Clip Notify(Success).
+    rt.frame(0.10);
+    let media_id = MediaId::new();
+    rt.state.apply_event(BackendEvent::ClipFinished {
+        media_id,
+        result: Ok(ApiClipResponse {
+            clip: ClipRecord {
+                id: ClipId::new(),
+                media_id,
+                start_seconds: 0,
+                end_seconds: 10,
+                file_path: "/sandbox/clip.mp4".to_owned(),
+                created_at_ms: 1_700_000_020_000,
+            },
+        }),
+    });
+    rt.update(|s, tx| {
+        s.poll_backend(0.0, tx);
+    });
+    assert_eq!(
+        rt.take_haptics(),
+        vec![Haptic::Notify(HapticOutcome::Success)]
     );
 }

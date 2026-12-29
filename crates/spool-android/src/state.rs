@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use rune::{Share, SharedContent, TextEdit, Tx, Waker};
+use rune::{Haptic, HapticOutcome, ImpactStrength, Share, SharedContent, TextEdit, Tx, Waker};
 use spool_core::validate_media_url;
 use spool_protocol::{
     ApiClipRequest, ApiDoctorResponse, ApiGrabRequest, ApiMediaDetailResponse, ClipId, JobId,
@@ -15,6 +15,10 @@ use crate::backend::{BackendCommand, BackendEvent, BackendHandle};
 use crate::config::{
     AppearanceMode, DEFAULT_ENDPOINT, EMULATOR_ENDPOINT, SandboxConfig, default_config_path,
     default_export_dir, extract_shared_url, load_config, normalize_endpoint, normalize_token,
+};
+use crate::host::{
+    HostStatus, OnboardingStage, default_host_status_path, derive_active_termux_stage,
+    derive_onboarding_stage, load_host_status,
 };
 
 /// Active bottom navigation tab.
@@ -70,9 +74,15 @@ pub(crate) struct AppState {
     pub(crate) transcript_busy: bool,
     pub(crate) clip_busy: bool,
     pub(crate) export_busy: bool,
+    pub(crate) shutdown_busy: bool,
+    pub(crate) host_status: Option<HostStatus>,
+    pub(crate) force_onboarding: bool,
+    pub(crate) onboarding_dismissed: bool,
+    pub(crate) battery_step_skipped: bool,
     pub(crate) pending_share_file: Option<(String, PathBuf)>,
     pub(crate) notice: Option<String>,
     pub(crate) error: Option<String>,
+    pending_haptic: Option<Haptic>,
     generation: u64,
     submitted_grab_url: Option<String>,
     backend: Option<BackendHandle>,
@@ -106,9 +116,15 @@ impl Default for AppState {
             transcript_busy: false,
             clip_busy: false,
             export_busy: false,
+            shutdown_busy: false,
+            host_status: None,
+            force_onboarding: false,
+            onboarding_dismissed: false,
+            battery_step_skipped: false,
             pending_share_file: None,
             notice: None,
             error: None,
+            pending_haptic: None,
             config,
             generation: 1,
             submitted_grab_url: None,
@@ -121,24 +137,37 @@ impl AppState {
     /// Creates live state backed by persisted config and the background HTTP worker.
     #[must_use]
     pub(crate) fn new_live() -> Self {
-        Self::new_with_config_path(default_config_path())
+        Self::new_with_all_paths(
+            default_config_path(),
+            default_export_dir(),
+            default_host_status_path(),
+        )
     }
 
     /// Creates live state reading/writing config at `config_path`.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new_with_config_path(config_path: Option<PathBuf>) -> Self {
-        Self::new_with_paths(config_path, default_export_dir())
+        Self::new_with_all_paths(config_path, default_export_dir(), None)
     }
 
-    /// Creates live state with explicit config path and export directory.
+    /// Creates live state with explicit config, export, and `host_status.json` paths.
     #[must_use]
-    pub(crate) fn new_with_paths(
+    pub(crate) fn new_with_all_paths(
         config_path: Option<PathBuf>,
         export_dir: Option<PathBuf>,
+        host_status_path: Option<PathBuf>,
     ) -> Self {
         let config = config_path.as_deref().map_or_default(load_config);
         let mut state = Self::from_config(config.clone());
-        match BackendHandle::spawn(config, config_path, export_dir, state.generation) {
+        state.host_status = host_status_path.as_deref().and_then(load_host_status);
+        match BackendHandle::spawn(
+            config,
+            config_path,
+            export_dir,
+            host_status_path,
+            state.generation,
+        ) {
             Ok(handle) => {
                 state.backend = Some(handle);
             }
@@ -171,7 +200,138 @@ impl AppState {
         }
     }
 
+    /// Returns `true` when the app should gate behind the staged local setup wizard.
+    #[must_use]
+    pub(crate) fn should_show_onboarding(&self) -> bool {
+        if self.force_onboarding {
+            return true;
+        }
+        if self.onboarding_dismissed {
+            return false;
+        }
+        self.host_status.is_some()
+            && self.is_default_endpoint()
+            && !self.config.local_setup_completed
+            && !matches!(
+                self.connection,
+                ConnectionState::Connected {
+                    tools_ready: true,
+                    ..
+                }
+            )
+    }
+
+    /// Returns the active onboarding stage for the staged setup wizard.
+    #[must_use]
+    pub(crate) fn onboarding_stage(&self) -> OnboardingStage {
+        let Some(host) = &self.host_status else {
+            return if self.force_onboarding {
+                OnboardingStage::InstallTermux
+            } else {
+                OnboardingStage::Complete
+            };
+        };
+        if self.force_onboarding {
+            return derive_active_termux_stage(host, &self.config, self.battery_step_skipped);
+        }
+        derive_onboarding_stage(
+            host,
+            &self.config,
+            &self.connection,
+            self.battery_step_skipped,
+        )
+    }
+
+    pub(crate) fn open_setup_guide(&mut self) {
+        self.force_onboarding = true;
+        self.onboarding_dismissed = false;
+        self.error = None;
+        self.notice = None;
+    }
+
+    pub(crate) const fn close_setup_guide(&mut self) {
+        self.force_onboarding = false;
+        self.onboarding_dismissed = true;
+    }
+
+    pub(crate) const fn skip_battery_step(&mut self) {
+        self.battery_step_skipped = true;
+    }
+
+    pub(crate) fn enable_manual_termux_mode(&mut self) {
+        self.config.manual_termux_mode = true;
+        self.notice = Some("Manual Termux mode enabled.".to_owned());
+        self.persist_config();
+    }
+
+    pub(crate) fn disable_manual_termux_mode(&mut self) {
+        self.config.manual_termux_mode = false;
+        self.notice = Some("Switched to automatic GitHub / F-Droid Termux mode.".to_owned());
+        self.persist_config();
+    }
+
+    pub(crate) fn switch_to_remote_setup(&mut self) {
+        self.onboarding_dismissed = true;
+        self.force_onboarding = false;
+        self.tab = Tab::Sandbox;
+        self.selected_media_id = None;
+        self.error = None;
+        self.notice = None;
+    }
+
+    /// Returns `true` when the configured endpoint targets this device's loopback interface.
+    #[must_use]
+    pub(crate) fn is_local_endpoint(&self) -> bool {
+        if self.is_default_endpoint() {
+            return true;
+        }
+        let Ok(parsed) = url::Url::parse(&self.config.endpoint_url) else {
+            return false;
+        };
+        parsed.host_str().is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+        })
+    }
+
+    pub(crate) fn shutdown_sandbox(&mut self) {
+        if self.shutdown_busy || !self.is_local_endpoint() {
+            return;
+        }
+        let Some(backend) = &self.backend else {
+            self.error = Some("Sandbox connection is not active.".to_owned());
+            return;
+        };
+        self.error = None;
+        self.notice = Some("Stopping local sandbox...".to_owned());
+        self.shutdown_busy = true;
+        backend.send(BackendCommand::ShutdownSandbox);
+    }
+
+    fn is_default_endpoint(&self) -> bool {
+        self.config.endpoint_url == DEFAULT_ENDPOINT
+    }
+
+    fn persist_config(&self) {
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::SaveConfig(self.config.clone()));
+        }
+    }
+
+    fn mark_local_setup_completed(&mut self) {
+        if self.is_default_endpoint() && !self.config.local_setup_completed {
+            self.config.local_setup_completed = true;
+            self.persist_config();
+        }
+    }
+
+    const fn queue_haptic(&mut self, haptic: Haptic) {
+        self.pending_haptic = Some(haptic);
+    }
+
     pub(crate) fn set_tab(&mut self, tab: Tab) {
+        if tab != self.tab {
+            self.queue_haptic(Haptic::Selection);
+        }
         let entering_library = matches!(tab, Tab::Library) && !matches!(self.tab, Tab::Library);
         self.tab = tab;
         if !matches!(tab, Tab::Library) {
@@ -431,6 +591,7 @@ impl AppState {
     }
 
     pub(crate) fn apply_sandbox_preset(&mut self, endpoint: &str) {
+        self.queue_haptic(Haptic::Selection);
         self.endpoint_input = TextEdit::new(endpoint);
         self.error = None;
         self.notice = Some("Preset filled. Tap Save & Connect to apply.".to_owned());
@@ -465,6 +626,8 @@ impl AppState {
             endpoint_url,
             bearer_token,
             appearance: self.config.appearance,
+            local_setup_completed: self.config.local_setup_completed,
+            manual_termux_mode: self.config.manual_termux_mode,
         };
         self.generation = self.generation.wrapping_add(1);
         self.config = next.clone();
@@ -485,6 +648,7 @@ impl AppState {
         self.transcript_busy = false;
         self.clip_busy = false;
         self.export_busy = false;
+        self.shutdown_busy = false;
         self.pending_share_file = None;
         self.error = None;
         self.notice = Some(format!("Connecting to {}...", next.endpoint_url));
@@ -523,6 +687,10 @@ impl AppState {
 
     /// Handles Android Back / `Key::Escape` before exiting the activity.
     pub(crate) fn handle_back(&mut self) -> bool {
+        if self.force_onboarding {
+            self.close_setup_guide();
+            return true;
+        }
         if self.tab == Tab::Library && self.selected_media_id.is_some() {
             self.close_media_detail();
             return true;
@@ -553,6 +721,10 @@ impl AppState {
                 }
             }
         }
+        if let Some(haptic) = self.pending_haptic.take() {
+            tx.haptic(haptic);
+            changed = true;
+        }
         if let Some((title, path)) = self.pending_share_file.take() {
             let payload = Share::new().title(title).file(path);
             tx.share(
@@ -569,7 +741,7 @@ impl AppState {
         changed
     }
 
-    fn apply_event(&mut self, event: BackendEvent) {
+    pub(crate) fn apply_event(&mut self, event: BackendEvent) {
         match event {
             BackendEvent::HealthUpdated(res) => match res {
                 Ok(h) => {
@@ -596,6 +768,9 @@ impl AppState {
                         {
                             *ready = tools_ready;
                         }
+                        if tools_ready {
+                            self.mark_local_setup_completed();
+                        }
                     }
                     Err(msg) => {
                         self.error = Some(format!("Tool check failed: {msg}"));
@@ -613,6 +788,9 @@ impl AppState {
                         } = &mut self.connection
                         {
                             *ready = tools_ready;
+                        }
+                        if tools_ready {
+                            self.mark_local_setup_completed();
                         }
                         if resp.ok {
                             self.error = None;
@@ -635,6 +813,16 @@ impl AppState {
             }
             BackendEvent::QueueUpdated(res) => match res {
                 Ok(queue) => {
+                    let newly_completed = queue.jobs.iter().any(|next| {
+                        next.state == JobState::Completed
+                            && self
+                                .jobs
+                                .iter()
+                                .any(|prev| prev.id == next.id && is_active_job(prev.state))
+                    });
+                    if newly_completed {
+                        self.queue_haptic(Haptic::Notify(HapticOutcome::Success));
+                    }
                     self.jobs = queue.jobs;
                     self.progress = queue.progress.into_iter().map(|p| (p.job_id, p)).collect();
                 }
@@ -656,6 +844,7 @@ impl AppState {
                 let submitted = self.submitted_grab_url.take();
                 match res {
                     Ok(job) => {
+                        self.queue_haptic(Haptic::Impact(ImpactStrength::Light));
                         if submitted
                             .as_deref()
                             .is_some_and(|s| s == self.grab_url.text.trim())
@@ -754,6 +943,7 @@ impl AppState {
                 self.clip_busy = false;
                 match result {
                     Ok(resp) => {
+                        self.queue_haptic(Haptic::Notify(HapticOutcome::Success));
                         if self.selected_media_id == Some(media_id)
                             && let Some(detail) = &mut self.media_detail
                         {
@@ -781,6 +971,25 @@ impl AppState {
                         self.error = Some(format!("Download failed: {msg}"));
                     }
                 }
+            }
+            BackendEvent::SandboxShutdownFinished(res) => {
+                self.shutdown_busy = false;
+                match res {
+                    Ok(resp) => {
+                        self.connection = ConnectionState::Offline {
+                            message: resp.message.clone(),
+                        };
+                        self.error = None;
+                        self.notice = Some(resp.message);
+                    }
+                    Err(msg) => {
+                        self.notice = None;
+                        self.error = Some(format!("Stop sandbox failed: {msg}"));
+                    }
+                }
+            }
+            BackendEvent::HostStatusUpdated(status) => {
+                self.host_status = Some(status);
             }
             BackendEvent::ConfigPersistError(msg) => {
                 self.error = Some(format!("Could not save settings: {msg}"));
@@ -814,6 +1023,12 @@ pub(crate) fn job_display_title(job: &JobRecord) -> &str {
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .unwrap_or(&job.url)
+}
+
+pub(crate) fn is_dns_background_error(err: &str) -> bool {
+    err.contains("No address associated with hostname")
+        || err.contains("Errno 7")
+        || err.contains("Temporary failure in name resolution")
 }
 
 fn trimmed_non_empty(raw: &str) -> Option<String> {

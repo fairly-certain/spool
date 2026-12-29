@@ -5,8 +5,10 @@ use rune_kit::{Button, ButtonVariant, Divider, TextInput};
 use spool_protocol::ToolStatus;
 
 use crate::config::{
-    AppearanceMode, TERMUX_OPEN_ACTION_URL, TERMUX_SETUP_COMMAND, TERMUX_START_ACTION_URL,
+    AppearanceMode, TERMUX_BATTERY_ACTION_URL, TERMUX_OPEN_ACTION_URL, TERMUX_SETUP_COMMAND,
+    TERMUX_START_ACTION_URL,
 };
+use crate::host::HostStatus;
 use crate::state::{AppState, ConnectionState};
 use crate::theme::{METRICS, Paint};
 use crate::ui::{chip_button, icons, scroll_pane, status_pill};
@@ -122,7 +124,7 @@ fn status_banner(conn: &ConnectionState, p: Paint) -> El {
 }
 
 fn connection_form(state: &AppState, p: Paint) -> El {
-    col()
+    let card = col()
         .w_full()
         .padding(METRICS.pad_card)
         .gap(METRICS.gap_md)
@@ -234,7 +236,26 @@ fn connection_form(state: &AppState, p: Paint) -> El {
                             .h(METRICS.touch_h),
                         ),
                 ),
+        );
+
+    if state.is_local_endpoint() && matches!(state.connection, ConnectionState::Connected { .. }) {
+        card.child(
+            Button::new(if state.shutdown_busy {
+                "Stopping..."
+            } else {
+                "Stop Local Sandbox"
+            })
+            .variant(ButtonVariant::Neutral)
+            .disabled(state.shutdown_busy)
+            .on_press(AppState::shutdown_sandbox)
+            .build(p.k)
+            .key("sandbox-stop-local")
+            .w_full()
+            .h(METRICS.touch_h),
         )
+    } else {
+        card
+    }
 }
 
 fn appearance_card(active: AppearanceMode, p: Paint) -> El {
@@ -267,6 +288,10 @@ fn tool_health_section(state: &AppState, p: Paint) -> El {
             .color(p.text()),
     );
 
+    if let Some(host) = &state.host_status {
+        section = section.child(termux_battery_row(host, p));
+    }
+
     if let Some(doctor) = &state.doctor {
         for tool in &doctor.tools {
             section = section.child(tool_row(tool, p));
@@ -280,6 +305,64 @@ fn tool_health_section(state: &AppState, p: Paint) -> El {
     }
 
     section
+}
+
+fn termux_battery_row(host: &HostStatus, p: Paint) -> El {
+    let unrestricted = host.termux_battery_unrestricted;
+    let colors = if unrestricted {
+        p.success_colors()
+    } else {
+        p.warning_colors()
+    };
+    let label = if unrestricted {
+        "Unrestricted"
+    } else {
+        "Restricted"
+    };
+
+    let mut card = col()
+        .key("sandbox-termux-battery-row")
+        .w_full()
+        .padding(METRICS.pad_card)
+        .gap(METRICS.gap_sm)
+        .radius(METRICS.radius_md)
+        .fill(p.bg_card())
+        .border(METRICS.border_w, p.border())
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(METRICS.gap_sm)
+                .child(
+                    el().size(METRICS.dot_size, METRICS.dot_size)
+                        .radius(METRICS.radius_pill)
+                        .fill(colors.icon),
+                )
+                .child(
+                    text("Termux Battery")
+                        .font(p.card_title())
+                        .color(p.text())
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(status_pill(label, colors, p)),
+        );
+
+    if !unrestricted {
+        card = card.child(
+            Button::new("Open Termux Battery Settings")
+                .variant(ButtonVariant::Neutral)
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    drop(tx.open_url(TERMUX_BATTERY_ACTION_URL));
+                    s.notice = Some("Opening Termux battery settings...".to_owned());
+                })
+                .build(p.k)
+                .w_full()
+                .key("sandbox-battery-settings"),
+        );
+    }
+
+    card
 }
 
 fn tool_row(tool: &ToolStatus, p: Paint) -> El {
@@ -401,6 +484,13 @@ fn setup_hint_card(p: Paint) -> El {
                         })
                         .build(p.k)
                         .key("sandbox-open-termux"),
+                )
+                .child(
+                    Button::new("Open Setup Guide")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(AppState::open_setup_guide)
+                        .build(p.k)
+                        .key("sandbox-open-setup-guide"),
                 ),
         )
         .child(

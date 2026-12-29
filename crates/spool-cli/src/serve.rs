@@ -3,24 +3,26 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use spool_core::validate_media_url;
-use spool_engine::{EngineError, InlineMediaMeta, ToolDoctor};
+use spool_engine::{
+    EngineError, IDLE_RELEASE_DURATION, InlineMediaMeta, TermuxWakeLock, ToolDoctor,
+};
 use spool_protocol::{
     ApiClearQueueResponse, ApiClipRequest, ApiClipResponse, ApiDoctorResponse,
     ApiDoctorUpdateResponse, ApiErrorBody, ApiEventsResponse, ApiGrabRequest, ApiHealthResponse,
     ApiJobResponse, ApiLibraryResponse, ApiMediaDetailResponse, ApiProbeRequest, ApiQueueResponse,
-    ApiTranscriptRequest, ApiTranscriptResponse, BrowserCookies, ClipId, ClipRecord,
-    HTTP_API_VERSION, JobId, JobRecord, JobState, MediaId, MediaProbe, MediaRecord, Preset,
-    ProgressEvent, ToolKind, TranscriptRecord,
+    ApiShutdownResponse, ApiTranscriptRequest, ApiTranscriptResponse, BrowserCookies, ClipId,
+    ClipRecord, HTTP_API_VERSION, JobId, JobRecord, JobState, MediaId, MediaProbe, MediaRecord,
+    Preset, ProgressEvent, ToolKind, TranscriptRecord,
 };
 use spool_store::{EventFilter, SpoolStore, StoreError};
 use uuid::Uuid;
@@ -73,6 +75,7 @@ pub(crate) struct ServerHandle {
     local_addr: SocketAddr,
     db_path: PathBuf,
     shutdown: Arc<AtomicBool>,
+    stopped: bool,
     tools_ready: Arc<AtomicBool>,
     queue: Arc<QueueCoordinator>,
     accept_thread: Option<JoinHandle<()>>,
@@ -92,32 +95,22 @@ impl ServerHandle {
     }
 
     fn shutdown_inner(&mut self) {
-        if self.shutdown.swap(true, Ordering::SeqCst) {
+        if self.stopped {
             return;
         }
+        self.stopped = true;
+        self.shutdown.store(true, Ordering::SeqCst);
         let drained = self.queue.cancel_all_and_wake();
-        wake_listener(self.local_addr);
+        if self.accept_thread.is_some() {
+            wake_listener(self.local_addr);
+        }
         if let Some(handle) = self.accept_thread.take() {
             drop(handle.join());
         }
         for handle in self.worker_threads.drain(..) {
             drop(handle.join());
         }
-        if !drained.is_empty()
-            && let Ok(store) = SpoolStore::open(&self.db_path)
-        {
-            let ts = now_ms();
-            for job_id in drained {
-                drop(store.transition_job(
-                    job_id,
-                    JobState::Cancelled,
-                    None,
-                    None,
-                    Some("server shut down before job started"),
-                    ts,
-                ));
-            }
-        }
+        cancel_pending_jobs(&self.db_path, &drained);
     }
 }
 
@@ -129,6 +122,7 @@ impl Drop for ServerHandle {
 
 struct SharedState {
     paths: SpoolPaths,
+    local_addr: SocketAddr,
     source_agent: String,
     token: Option<String>,
     tools_ready: Arc<AtomicBool>,
@@ -140,6 +134,7 @@ struct SharedState {
 #[derive(Debug)]
 struct QueueCoordinator {
     inner: Mutex<QueueInner>,
+    wake_lock: Mutex<TermuxWakeLock>,
     condvar: Condvar,
 }
 
@@ -148,7 +143,41 @@ struct QueueInner {
     pending: VecDeque<JobId>,
     active_cancels: HashMap<JobId, Arc<AtomicBool>>,
     progress: HashMap<JobId, ProgressEvent>,
+    wake_idle_deadline: Option<Instant>,
     closed: bool,
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(serve): monotonic clock feeding TermuxWakeLock idle-release deadlines"
+)]
+fn now_instant() -> Instant {
+    Instant::now()
+}
+
+fn lock_queue_inner(mutex: &Mutex<QueueInner>) -> std::sync::MutexGuard<'_, QueueInner> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn cancel_pending_jobs(db_path: &Path, drained: &[JobId]) {
+    if drained.is_empty() {
+        return;
+    }
+    if let Ok(store) = SpoolStore::open(db_path) {
+        let ts = now_ms();
+        for &job_id in drained {
+            drop(store.transition_job(
+                job_id,
+                JobState::Cancelled,
+                None,
+                None,
+                Some("server shut down before job started"),
+                ts,
+            ));
+        }
+    }
 }
 
 impl QueueCoordinator {
@@ -158,55 +187,77 @@ impl QueueCoordinator {
                 pending: VecDeque::new(),
                 active_cancels: HashMap::new(),
                 progress: HashMap::new(),
+                wake_idle_deadline: None,
                 closed: false,
             }),
+            wake_lock: Mutex::new(TermuxWakeLock::new()),
             condvar: Condvar::new(),
         }
     }
 
-    fn is_tracked(&self, job_id: JobId) -> bool {
-        let inner = self
-            .inner
+    fn sync_wake_lock(&self, now: Instant) {
+        let mut wl = self
+            .wake_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (active_or_pending, closed) = {
+            let inner = lock_queue_inner(&self.inner);
+            (
+                inner.pending.len() + inner.active_cancels.len(),
+                inner.closed,
+            )
+        };
+        let prev_idle = wl.idle_since();
+        if closed {
+            wl.release();
+        } else {
+            wl.on_activity_changed(active_or_pending, now);
+        }
+        let next_idle = wl.idle_since();
+        let next_deadline = next_idle.and_then(|since| since.checked_add(IDLE_RELEASE_DURATION));
+        {
+            let mut inner = lock_queue_inner(&self.inner);
+            inner.wake_idle_deadline = next_deadline;
+        }
+        drop(wl);
+        if prev_idle != next_idle {
+            self.condvar.notify_one();
+        }
+    }
+
+    fn is_tracked(&self, job_id: JobId) -> bool {
+        let inner = lock_queue_inner(&self.inner);
         inner.pending.iter().any(|id| *id == job_id) || inner.active_cancels.contains_key(&job_id)
     }
 
     fn enqueue(&self, job_id: JobId) -> Result<(), &'static str> {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if inner.closed {
-            return Err("server is shutting down");
-        }
-        if inner.pending.iter().any(|id| *id == job_id)
-            || inner.active_cancels.contains_key(&job_id)
         {
-            return Err("job is already active or pending");
+            let mut inner = lock_queue_inner(&self.inner);
+            if inner.closed {
+                return Err("server is shutting down");
+            }
+            if inner.pending.iter().any(|id| *id == job_id)
+                || inner.active_cancels.contains_key(&job_id)
+            {
+                return Err("job is already active or pending");
+            }
+            if inner.pending.len() >= MAX_PENDING_GRABS {
+                return Err("grab queue is full");
+            }
+            inner.pending.push_back(job_id);
         }
-        if inner.pending.len() >= MAX_PENDING_GRABS {
-            return Err("grab queue is full");
-        }
-        inner.pending.push_back(job_id);
-        drop(inner);
         self.condvar.notify_one();
+        self.sync_wake_lock(now_instant());
         Ok(())
     }
 
     fn has_capacity(&self) -> bool {
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inner = lock_queue_inner(&self.inner);
         !inner.closed && inner.pending.len() < MAX_PENDING_GRABS
     }
 
     fn pop_next(&self) -> Option<(JobId, Arc<AtomicBool>)> {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = lock_queue_inner(&self.inner);
         loop {
             if inner.closed {
                 return None;
@@ -216,75 +267,90 @@ impl QueueCoordinator {
                 inner.active_cancels.insert(job_id, Arc::clone(&cancel));
                 return Some((job_id, cancel));
             }
-            inner = self
-                .condvar
-                .wait(inner)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let idle_deadline = if inner.active_cancels.is_empty() {
+                inner.wake_idle_deadline
+            } else {
+                None
+            };
+            if let Some(deadline) = idle_deadline {
+                let now = now_instant();
+                if now >= deadline {
+                    drop(inner);
+                    self.sync_wake_lock(now);
+                    inner = lock_queue_inner(&self.inner);
+                    continue;
+                }
+                let (next, _) = self
+                    .condvar
+                    .wait_timeout(inner, deadline.saturating_duration_since(now))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                inner = next;
+            } else {
+                inner = self
+                    .condvar
+                    .wait(inner)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
         }
     }
 
     fn finish_active(&self, job_id: JobId) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.active_cancels.remove(&job_id);
-        inner.progress.remove(&job_id);
+        {
+            let mut inner = lock_queue_inner(&self.inner);
+            inner.active_cancels.remove(&job_id);
+            inner.progress.remove(&job_id);
+        }
+        self.sync_wake_lock(now_instant());
     }
 
     fn update_progress(&self, event: ProgressEvent) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = lock_queue_inner(&self.inner);
         inner.progress.insert(event.job_id, event);
     }
 
     fn active_count(&self) -> usize {
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inner = lock_queue_inner(&self.inner);
         inner.active_cancels.len()
     }
 
     fn progress_snapshot(&self) -> Vec<ProgressEvent> {
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inner = lock_queue_inner(&self.inner);
         inner.progress.values().cloned().collect()
     }
 
     /// Removes `job_id` from pending queue or signals its active cancel flag.
     fn request_cancel(&self, job_id: JobId) -> CancelTarget {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(pos) = inner.pending.iter().position(|id| *id == job_id) {
-            inner.pending.remove(pos);
-            return CancelTarget::RemovedPending;
+        let target = {
+            let mut inner = lock_queue_inner(&self.inner);
+            if let Some(pos) = inner.pending.iter().position(|id| *id == job_id) {
+                inner.pending.remove(pos);
+                CancelTarget::RemovedPending
+            } else if let Some(flag) = inner.active_cancels.get(&job_id) {
+                flag.store(true, Ordering::SeqCst);
+                CancelTarget::SignalledActive
+            } else {
+                CancelTarget::NotTracked
+            }
+        };
+        if matches!(target, CancelTarget::RemovedPending) {
+            self.sync_wake_lock(now_instant());
         }
-        if let Some(flag) = inner.active_cancels.get(&job_id) {
-            flag.store(true, Ordering::SeqCst);
-            return CancelTarget::SignalledActive;
-        }
-        CancelTarget::NotTracked
+        target
     }
 
     fn cancel_all_and_wake(&self) -> Vec<JobId> {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.closed = true;
-        let drained: Vec<JobId> = inner.pending.drain(..).collect();
-        for flag in inner.active_cancels.values() {
-            flag.store(true, Ordering::SeqCst);
-        }
-        drop(inner);
+        let drained = {
+            let mut inner = lock_queue_inner(&self.inner);
+            inner.closed = true;
+            inner.wake_idle_deadline = None;
+            let drained: Vec<JobId> = inner.pending.drain(..).collect();
+            for flag in inner.active_cancels.values() {
+                flag.store(true, Ordering::SeqCst);
+            }
+            drained
+        };
         self.condvar.notify_all();
+        self.sync_wake_lock(now_instant());
         drained
     }
 }
@@ -470,6 +536,11 @@ pub(crate) fn validate_bind_config(
     Ok(normalized)
 }
 
+/// Ensures unauthenticated `POST /v1/shutdown` requests originate from loopback.
+pub(crate) const fn is_shutdown_peer_allowed(peer_ip: IpAddr, has_token: bool) -> bool {
+    has_token || peer_ip.to_canonical().is_loopback()
+}
+
 /// Starts the HTTP/1.1 API server and background grab worker pool, returning a joinable handle.
 pub(crate) fn start_server(
     paths: SpoolPaths,
@@ -508,6 +579,7 @@ pub(crate) fn start_server(
     let queue = Arc::new(QueueCoordinator::new());
     let state = Arc::new(SharedState {
         paths,
+        local_addr,
         source_agent,
         token,
         tools_ready: Arc::clone(&tools_ready),
@@ -536,6 +608,7 @@ pub(crate) fn start_server(
         local_addr,
         db_path,
         shutdown,
+        stopped: false,
         tools_ready,
         queue,
         accept_thread: Some(accept_thread),
@@ -598,7 +671,7 @@ fn wake_listener(addr: SocketAddr) {
 fn accept_loop(listener: &TcpListener, state: &Arc<SharedState>) {
     let mut conn_handles: Vec<JoinHandle<()>> = Vec::new();
     while !state.shutdown.load(Ordering::SeqCst) {
-        let Ok((mut stream, _peer)) = listener.accept() else {
+        let Ok((mut stream, peer)) = listener.accept() else {
             continue;
         };
         if state.shutdown.load(Ordering::SeqCst) {
@@ -618,7 +691,7 @@ fn accept_loop(listener: &TcpListener, state: &Arc<SharedState>) {
             let _guard = InFlightGuard {
                 counter: &conn_state.in_flight,
             };
-            handle_connection(&mut stream, &conn_state);
+            handle_connection(&mut stream, peer, &conn_state);
         }) {
             Ok(handle) => conn_handles.push(handle),
             Err(err) => {
@@ -663,7 +736,7 @@ fn try_acquire_conn_slot(counter: &AtomicUsize) -> bool {
     }
 }
 
-fn handle_connection(stream: &mut TcpStream, state: &SharedState) {
+fn handle_connection(stream: &mut TcpStream, peer: SocketAddr, state: &SharedState) {
     drop(stream.set_read_timeout(Some(JSON_IO_TIMEOUT)));
     drop(stream.set_write_timeout(Some(JSON_IO_TIMEOUT)));
 
@@ -676,7 +749,7 @@ fn handle_connection(stream: &mut TcpStream, state: &SharedState) {
     };
 
     let suppress_body = request.method == "HEAD";
-    if let Err(err) = route_request(stream, &request, state) {
+    if let Err(err) = route_request(stream, &request, peer, state) {
         drop(write_error_response(stream, &err, suppress_body));
     }
 }
@@ -872,6 +945,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 fn route_request(
     stream: &mut TcpStream,
     req: &ParsedRequest,
+    peer: SocketAddr,
     state: &SharedState,
 ) -> Result<(), HttpError> {
     let path = req.path.as_str();
@@ -887,6 +961,7 @@ fn route_request(
         ("POST", "/v1/probe") => handle_probe(stream, req, state),
         ("GET", "/v1/library") => handle_library_list(stream, req, state),
         ("GET", "/v1/events") => handle_events(stream, req, state),
+        ("POST", "/v1/shutdown") => handle_shutdown(stream, peer, state),
         _ => {
             if let Some(rest) = path.strip_prefix("/v1/queue/") {
                 if let Some(job_id_raw) = rest.strip_suffix("/cancel")
@@ -991,6 +1066,28 @@ fn parse_clip_id_param(raw: &str) -> Result<ClipId, HttpError> {
     let uuid = Uuid::parse_str(raw.trim())
         .map_err(|_| HttpError::bad_request(format!("invalid clip_id UUID '{raw}'")))?;
     Ok(ClipId(uuid))
+}
+
+fn handle_shutdown(
+    stream: &mut TcpStream,
+    peer: SocketAddr,
+    state: &SharedState,
+) -> Result<(), HttpError> {
+    if !is_shutdown_peer_allowed(peer.ip(), state.token.is_some()) {
+        return Err(HttpError::forbidden(
+            "POST /v1/shutdown requires bearer authentication from non-loopback addresses",
+        ));
+    }
+    let payload = ApiShutdownResponse {
+        ok: true,
+        message: "Shutting down spool serve.".to_owned(),
+    };
+    write_json_response(stream, 200, "OK", &payload)?;
+    state.shutdown.store(true, Ordering::SeqCst);
+    let drained = state.queue.cancel_all_and_wake();
+    cancel_pending_jobs(&state.paths.db_path, &drained);
+    wake_listener(state.local_addr);
+    Ok(())
 }
 
 fn handle_health(stream: &mut TcpStream, state: &SharedState) -> Result<(), HttpError> {
@@ -1738,6 +1835,7 @@ fn worker_loop(state: &SharedState) {
             job_id,
         };
         if state.shutdown.load(Ordering::SeqCst) {
+            cancel_pending_jobs(&state.paths.db_path, &[job_id]);
             break;
         }
         run_grab_job(state, job_id, &cancel);
@@ -2115,6 +2213,108 @@ mod tests {
             thumbnail_path: None,
             created_at_ms: now_ms(),
         }
+    }
+
+    #[test]
+    fn shutdown_peer_guard_blocks_non_loopback_without_token() {
+        let v4_loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let v6_loopback: IpAddr = "::1".parse().unwrap();
+        let v4_mapped_loopback: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        let v4_remote: IpAddr = "192.168.1.42".parse().unwrap();
+        let v6_remote: IpAddr = "2001:db8::1".parse().unwrap();
+        let v4_mapped_remote: IpAddr = "::ffff:10.0.0.5".parse().unwrap();
+
+        assert!(is_shutdown_peer_allowed(v4_loopback, false));
+        assert!(is_shutdown_peer_allowed(v6_loopback, false));
+        assert!(is_shutdown_peer_allowed(v4_mapped_loopback, false));
+        assert!(!is_shutdown_peer_allowed(v4_remote, false));
+        assert!(!is_shutdown_peer_allowed(v6_remote, false));
+        assert!(!is_shutdown_peer_allowed(v4_mapped_remote, false));
+
+        assert!(is_shutdown_peer_allowed(v4_remote, true));
+        assert!(is_shutdown_peer_allowed(v6_remote, true));
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test polls server accept thread termination with a bounded timeout"
+    )]
+    fn shutdown_endpoint_stops_loopback_server_cleanly() {
+        let server = TestServer::start(None);
+        let (status, body) = server.post_json("/v1/shutdown", "", None);
+        assert_eq!(status, 200);
+        let resp: ApiShutdownResponse = serde_json::from_slice(&body).unwrap();
+        assert!(resp.ok);
+        assert!(!resp.message.is_empty());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if server
+                .handle
+                .accept_thread
+                .as_ref()
+                .is_some_and(JoinHandle::is_finished)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            server
+                .handle
+                .accept_thread
+                .as_ref()
+                .is_some_and(JoinHandle::is_finished),
+            "accept thread should exit promptly after POST /v1/shutdown"
+        );
+        server.handle.stop();
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test polls server accept thread termination with a bounded timeout"
+    )]
+    fn shutdown_endpoint_requires_bearer_token_when_configured() {
+        let server = TestServer::start(Some("shutdown-secret"));
+
+        let (status, body) = server.post_json("/v1/shutdown", "", None);
+        assert_eq!(status, 401);
+        let err: ApiErrorBody = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err.code, "unauthorized");
+        assert!(!server.handle.shutdown.load(Ordering::SeqCst));
+
+        // Server remains alive after unauthorized shutdown attempt.
+        let (health_status, _body) = server.get("/v1/health", Some("shutdown-secret"));
+        assert_eq!(health_status, 200);
+
+        let (status, body) = server.post_json("/v1/shutdown", "", Some("shutdown-secret"));
+        assert_eq!(status, 200);
+        let resp: ApiShutdownResponse = serde_json::from_slice(&body).unwrap();
+        assert!(resp.ok);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if server
+                .handle
+                .accept_thread
+                .as_ref()
+                .is_some_and(JoinHandle::is_finished)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            server
+                .handle
+                .accept_thread
+                .as_ref()
+                .is_some_and(JoinHandle::is_finished),
+            "accept thread should exit promptly after authenticated POST /v1/shutdown"
+        );
+        server.handle.stop();
     }
 
     #[test]

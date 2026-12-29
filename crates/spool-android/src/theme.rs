@@ -29,6 +29,7 @@ pub(crate) struct Metrics {
     pub(crate) nav_h: f32,
     pub(crate) nav_pad_y: f32,
     pub(crate) dot_size: f32,
+    pub(crate) step_badge_size: f32,
     pub(crate) progress_h: f32,
     pub(crate) border_w: f32,
     pub(crate) radius_sm: f32,
@@ -59,6 +60,7 @@ pub(crate) const METRICS: Metrics = Metrics {
     nav_h: 60.0,
     nav_pad_y: 6.0,
     dot_size: 8.0,
+    step_badge_size: 24.0,
     progress_h: 6.0,
     border_w: 1.0,
     radius_sm: 6.0,
@@ -76,6 +78,7 @@ pub(crate) const METRICS: Metrics = Metrics {
 pub(crate) struct Paint {
     pub(crate) k: &'static Kit,
     pub(crate) dark: bool,
+    accent_fg: Color,
     success: StateColors,
     warning: StateColors,
     danger: StateColors,
@@ -89,6 +92,7 @@ impl Paint {
         Self {
             k: &palette.kit,
             dark,
+            accent_fg: palette.accent_fg,
             success: palette.success,
             warning: palette.warning,
             danger: palette.danger,
@@ -138,7 +142,7 @@ impl Paint {
 
     #[must_use]
     pub(crate) const fn accent_fg(self) -> Color {
-        self.k.c.text_contrast
+        self.accent_fg
     }
 
     #[must_use]
@@ -210,6 +214,7 @@ impl Paint {
 
 struct ResolvedPalette {
     kit: Kit,
+    accent_fg: Color,
     success: StateColors,
     warning: StateColors,
     danger: StateColors,
@@ -242,12 +247,14 @@ fn build_palette(dark: bool) -> ResolvedPalette {
         k.c.bg_button_neutral = hex("#2c2c32").unwrap_or(k.c.bg_button_neutral);
         k.c.danger.fg = hex("#ff8a86").unwrap_or(k.c.danger.fg);
     }
+    let accent_fg = hex("#141416").unwrap_or(Color::BLACK);
     let success = normalize_status(dark, k.c.success);
     let warning = normalize_status(dark, k.c.warning);
     let danger = normalize_status(dark, k.c.danger);
     let info = normalize_status(dark, k.c.info);
     ResolvedPalette {
         kit: k,
+        accent_fg,
         success,
         warning,
         danger,

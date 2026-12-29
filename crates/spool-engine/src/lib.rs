@@ -12,6 +12,7 @@ pub mod hooks;
 pub mod process;
 pub mod seams;
 pub mod transcribe;
+pub mod wakelock;
 pub mod ytdlp;
 
 pub use cookies::{
@@ -35,6 +36,9 @@ pub use hooks::{
 pub use process::{CommandOutput, CommandSpec, run_command, run_command_streaming};
 pub use seams::{read_url_from_shelf, resolve_route_proxy, run_offload_grab, send_text_to_shelf};
 pub use transcribe::{resolve_transcriber_spec, run_external_transcriber};
+pub use wakelock::{
+    DefaultWakeLockBackend, IDLE_RELEASE_DURATION, TermuxWakeLock, WakeLockBackend,
+};
 pub use ytdlp::{
     FetchedSubtitles, GrabResult, InlineMediaMeta, META_PRINT_TEMPLATE, PROGRESS_TEMPLATE,
     SinglePassGrabOutcome, build_format_args, build_grab_args, build_grab_args_full,

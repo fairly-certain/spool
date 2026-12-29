@@ -1242,6 +1242,13 @@ pub struct ApiEventsResponse {
     pub events: Vec<SpoolEvent>,
 }
 
+/// Response for `POST /v1/shutdown`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiShutdownResponse {
+    pub ok: bool,
+    pub message: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

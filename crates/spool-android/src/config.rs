@@ -19,6 +19,31 @@ pub(crate) const TERMUX_START_ACTION_URL: &str = "https://spool-local.invalid/te
 /// Internal action URI intercepted by `SpoolActivity` to launch Termux (or its releases page).
 pub(crate) const TERMUX_OPEN_ACTION_URL: &str = "https://spool-local.invalid/termux/open";
 
+/// Internal action URI intercepted by `SpoolActivity` to open Termux GitHub / F-Droid install page.
+pub(crate) const TERMUX_INSTALL_ACTION_URL: &str = "https://spool-local.invalid/termux/install";
+
+/// Internal action URI intercepted by `SpoolActivity` to open Termux battery settings.
+pub(crate) const TERMUX_BATTERY_ACTION_URL: &str = "https://spool-local.invalid/termux/battery";
+
+/// Internal action URI intercepted by `SpoolActivity` to request `com.termux.permission.RUN_COMMAND`.
+pub(crate) const TERMUX_PERMISSION_ACTION_URL: &str =
+    "https://spool-local.invalid/termux/permission";
+
+/// Internal action URI intercepted by `SpoolActivity` to open Spool's Android app settings.
+pub(crate) const TERMUX_SETTINGS_ACTION_URL: &str = "https://spool-local.invalid/termux/settings";
+
+/// Internal action URI intercepted by `SpoolActivity` to refresh host facts without probing `RUN_COMMAND`.
+pub(crate) const TERMUX_REFRESH_ACTION_URL: &str = "https://spool-local.invalid/termux/refresh";
+
+/// Internal action URI intercepted by `SpoolActivity` to re-probe Termux and local tools.
+pub(crate) const TERMUX_PROBE_ACTION_URL: &str = "https://spool-local.invalid/termux/probe";
+
+/// Internal action URI intercepted by `SpoolActivity` to run resumable local sandbox bootstrap.
+pub(crate) const TERMUX_BOOTSTRAP_ACTION_URL: &str = "https://spool-local.invalid/termux/bootstrap";
+
+/// Minimal one-second Termux command enabling external-app triggers and returning to Spool.
+pub(crate) const TERMUX_UNLOCK_COMMAND: &str = "mkdir -p ~/.termux && (grep -qxF 'allow-external-apps=true' ~/.termux/termux.properties 2>/dev/null || echo 'allow-external-apps=true' >> ~/.termux/termux.properties) && termux-reload-settings && am start -n dev.fairlycertain.spool/.SpoolActivity";
+
 /// One-time Termux bootstrap command enabling external-app triggers, upgrading existing Termux
 /// libraries (`libc++` must match newly installed packages like `ffmpeg`) non-interactively with
 /// a bounded dpkg lock timeout, installing media tools, installing a downloaded `spool` binary if
@@ -37,7 +62,6 @@ pub(crate) const TERMUX_SETUP_COMMAND: &str = concat!(
     "(test -f /sdcard/Download/spool && cp /sdcard/Download/spool \"$PREFIX/bin/spool\" && chmod +x \"$PREFIX/bin/spool\" || true) && ",
     "(command -v spool >/dev/null 2>&1 || { echo 'spool binary not found in $PREFIX/bin; run termux-setup-storage if it is in /sdcard/Download/spool' >&2; exit 1; }) && ",
     "termux-reload-settings && ",
-    "(command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock >/dev/null 2>&1 || true) && ",
     "exec spool serve --bind 127.0.0.1:7780"
 );
 
@@ -77,6 +101,10 @@ pub(crate) struct SandboxConfig {
     pub(crate) bearer_token: Option<String>,
     #[serde(default)]
     pub(crate) appearance: AppearanceMode,
+    #[serde(default)]
+    pub(crate) local_setup_completed: bool,
+    #[serde(default)]
+    pub(crate) manual_termux_mode: bool,
 }
 
 impl fmt::Debug for SandboxConfig {
@@ -85,6 +113,8 @@ impl fmt::Debug for SandboxConfig {
             .field("endpoint_url", &self.endpoint_url)
             .field("has_bearer_token", &self.bearer_token.is_some())
             .field("appearance", &self.appearance)
+            .field("local_setup_completed", &self.local_setup_completed)
+            .field("manual_termux_mode", &self.manual_termux_mode)
             .finish()
     }
 }
@@ -95,6 +125,8 @@ impl Default for SandboxConfig {
             endpoint_url: DEFAULT_ENDPOINT.to_owned(),
             bearer_token: None,
             appearance: AppearanceMode::System,
+            local_setup_completed: false,
+            manual_termux_mode: false,
         }
     }
 }
@@ -291,6 +323,8 @@ pub(crate) fn load_config(path: &Path) -> SandboxConfig {
         endpoint_url,
         bearer_token,
         appearance: decoded.appearance,
+        local_setup_completed: decoded.local_setup_completed,
+        manual_termux_mode: decoded.manual_termux_mode,
     }
 }
 
