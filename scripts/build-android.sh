@@ -410,11 +410,14 @@ KT_CACHE_STATUS="cache miss"
 RUNE_KT_DIR="$(locate_rune_kotlin_dir)"
 
 KOTLINC_BIN="$(command -v kotlinc || true)"
+if [ -z "$KOTLINC_BIN" ] && [ -x "/Applications/Android Studio.app/Contents/plugins/Kotlin/kotlinc/bin/kotlinc" ]; then
+  KOTLINC_BIN="/Applications/Android Studio.app/Contents/plugins/Kotlin/kotlinc/bin/kotlinc"
+fi
 if [ -z "$KOTLINC_BIN" ]; then
   echo "error: kotlinc not found on PATH" >&2
   exit 1
 fi
-KOTLINC_VERSION="$(kotlinc -version 2>&1)"
+KOTLINC_VERSION="$("$KOTLINC_BIN" -version 2>&1)"
 KOTLINC_REAL="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$KOTLINC_BIN")"
 KOTLIN_HOME="$(cd "$(dirname "$KOTLINC_REAL")/.." && pwd)"
 KOTLIN_STDLIB=""
@@ -434,10 +437,10 @@ fi
 KOTLIN_STDLIB_HASH="$(sha256_file "$KOTLIN_STDLIB")"
 
 RUNE_KT_FILES=()
-while IFS= read -r kt_file; do
-  [ -n "$kt_file" ] || continue
-  RUNE_KT_FILES+=("$kt_file")
-done < <(find "$RUNE_KT_DIR" -type f -name '*.kt' ! -path '*/.*' | LC_ALL=C sort)
+while IFS= read -r rel_kt; do
+  [ -n "$rel_kt" ] || continue
+  RUNE_KT_FILES+=("$RUNE_KT_DIR/${rel_kt#./}")
+done < <(cd "$RUNE_KT_DIR" && find . -type f -name '*.kt' ! -path './.*' ! -path '*/.*' | LC_ALL=C sort)
 if [ "${#RUNE_KT_FILES[@]}" -eq 0 ]; then
   echo "error: no Rune Kotlin sources found in $RUNE_KT_DIR" >&2
   exit 1
@@ -453,10 +456,10 @@ RUNE_DEX_ZIP="$CACHE_DIR/rune-dex-$RUNE_HASH.zip"
 
 APP_KT_FILES=()
 if [ -d "$APP_KT_DIR" ]; then
-  while IFS= read -r kt_file; do
-    [ -n "$kt_file" ] || continue
-    APP_KT_FILES+=("$kt_file")
-  done < <(find "$APP_KT_DIR" -type f -name '*.kt' ! -path '*/.*' | LC_ALL=C sort)
+  while IFS= read -r rel_kt; do
+    [ -n "$rel_kt" ] || continue
+    APP_KT_FILES+=("$APP_KT_DIR/${rel_kt#./}")
+  done < <(cd "$APP_KT_DIR" && find . -type f -name '*.kt' ! -path './.*' ! -path '*/.*' | LC_ALL=C sort)
   APP_KT_HASH="$(hash_dir_files "$APP_KT_DIR" '*.kt')"
 else
   APP_KT_HASH="no-app-kt"
@@ -477,7 +480,7 @@ if [ -s "$MERGED_DEX_ZIP" ]; then
 else
   if [ ! -s "$RUNE_JAR" ]; then
     echo "Compiling Rune Kotlin sources (${#RUNE_KT_FILES[@]} files)..."
-    kotlinc -cp "$ANDROID_JAR" -jvm-target 11 -d "$WORK_TMP/rune.jar" "${RUNE_KT_FILES[@]}"
+    "$KOTLINC_BIN" -cp "$ANDROID_JAR" -jvm-target 11 -d "$WORK_TMP/rune.jar" "${RUNE_KT_FILES[@]}"
     mv "$WORK_TMP/rune.jar" "$RUNE_JAR"
   else
     echo "Using cached Rune JAR (${RUNE_HASH:0:12})."
@@ -495,7 +498,7 @@ else
   if [ "${#APP_KT_FILES[@]}" -gt 0 ]; then
     if [ ! -s "$APP_DEX_ZIP" ]; then
       echo "Compiling Spool Kotlin sources (${#APP_KT_FILES[@]} files)..."
-      kotlinc -cp "$ANDROID_JAR:$RUNE_JAR" -jvm-target 11 -d "$WORK_TMP/app.jar" "${APP_KT_FILES[@]}"
+      "$KOTLINC_BIN" -cp "$ANDROID_JAR:$RUNE_JAR" -jvm-target 11 -d "$WORK_TMP/app.jar" "${APP_KT_FILES[@]}"
       echo "Dexing Spool classes with d8..."
       "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --classpath "$RUNE_JAR" --classpath "$KOTLIN_STDLIB" \
         --min-api "$MIN_API" --intermediate --output "$WORK_TMP/app-dex.zip" "$WORK_TMP/app.jar"
