@@ -1,8 +1,8 @@
 //! Local/remote HTTP/1.1 JSON API server backing thin clients (`spool serve`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -17,14 +17,15 @@ use spool_engine::{
     EngineError, IDLE_RELEASE_DURATION, InlineMediaMeta, TermuxWakeLock, ToolDoctor,
 };
 use spool_protocol::{
-    ApiClearQueueResponse, ApiClipRequest, ApiClipResponse, ApiDeleteResponse, ApiDoctorResponse,
-    ApiDoctorUpdateResponse, ApiErrorBody, ApiEventsResponse, ApiGrabRequest, ApiHealthResponse,
-    ApiJobResponse, ApiLibraryResponse, ApiMediaDetailResponse, ApiPlaylistGrabRequest,
-    ApiPlaylistGrabResponse, ApiProbeRequest, ApiQueueResponse, ApiShutdownResponse,
-    ApiTranscriptHit, ApiTranscriptRequest, ApiTranscriptResponse, BrowserCookies, ClipId,
-    ClipRecord, HTTP_API_VERSION, JobId, JobRecord, JobState, MediaId, MediaProbe, MediaRecord,
-    OutputFormat, Preset, ProgressEvent, ToolKind, TranscriptRecord, TranscriptSegment,
-    VideoQuality,
+    ApiClearQueueResponse, ApiClipRequest, ApiClipResponse, ApiCookieImportRequest,
+    ApiCookieStatusResponse, ApiDeleteResponse, ApiDoctorResponse, ApiDoctorUpdateResponse,
+    ApiErrorBody, ApiEventsResponse, ApiGrabRequest, ApiHealthResponse, ApiJobResponse,
+    ApiLibraryResponse, ApiMediaDetailResponse, ApiPlaylistGrabRequest, ApiPlaylistGrabResponse,
+    ApiProbeRequest, ApiQueueResponse, ApiShutdownResponse, ApiTranscriptHit, ApiTranscriptRequest,
+    ApiTranscriptResponse, BrowserCookies, ClipId, ClipRecord, CookieAccessState,
+    CookieHealthReport, HTTP_API_VERSION, JobId, JobRecord, JobState, MediaId, MediaProbe,
+    MediaRecord, OutputFormat, Preset, ProgressEvent, ToolKind, TranscriptRecord,
+    TranscriptSegment, VideoQuality,
 };
 use spool_store::{EventFilter, SpoolStore, StoreError};
 use uuid::Uuid;
@@ -64,6 +65,7 @@ const WAKE_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 const DEFAULT_SOURCE_AGENT: &str = "http-api";
 static NEXT_INFO_DIR: AtomicU64 = AtomicU64::new(0);
+static NEXT_COOKIE_IMPORT_FILE: AtomicU64 = AtomicU64::new(0);
 
 /// Configuration for starting the HTTP/1.1 API server.
 #[derive(Debug, Clone)]
@@ -134,6 +136,7 @@ struct SharedState {
     in_flight: AtomicUsize,
     shutdown: Arc<AtomicBool>,
     queue: Arc<QueueCoordinator>,
+    cookies_lock: Mutex<()>,
 }
 
 #[derive(Debug)]
@@ -440,11 +443,67 @@ impl Drop for TempInfoDir {
     }
 }
 
+struct TempCookieImportFile {
+    path: PathBuf,
+}
+
+impl TempCookieImportFile {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(cookie-import): creates unique 0600 temp file inside data_dir for immediate validation and removal"
+    )]
+    fn create(data_dir: &Path, contents: &[u8]) -> io::Result<Self> {
+        fs::create_dir_all(data_dir)?;
+        let pid = std::process::id();
+        let mut last_err = None;
+        for _ in 0..8 {
+            let seq = NEXT_COOKIE_IMPORT_FILE.fetch_add(1, Ordering::Relaxed);
+            let path = data_dir.join(format!(".cookies-import-{pid}-{seq}.tmp"));
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&path) {
+                Ok(mut file) => {
+                    let guard = Self { path };
+                    file.write_all(contents)?;
+                    file.flush()?;
+                    return Ok(guard);
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "failed to allocate unique temp cookie import file",
+            )
+        }))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempCookieImportFile {
+    fn drop(&mut self) {
+        drop(fs::remove_file(&self.path));
+    }
+}
+
 struct ParsedRequest {
     method: String,
     path: String,
     query: String,
     if_none_match: Option<String>,
+    range: Option<String>,
     body: Vec<u8>,
 }
 
@@ -454,6 +513,7 @@ struct HttpError {
     code: &'static str,
     message: String,
     www_authenticate: bool,
+    content_range: Option<String>,
 }
 
 impl HttpError {
@@ -469,6 +529,7 @@ impl HttpError {
             code,
             message: message.into(),
             www_authenticate: false,
+            content_range: None,
         }
     }
 
@@ -509,6 +570,17 @@ impl HttpError {
 
     fn payload_too_large(message: impl Into<String>) -> Self {
         Self::new(413, "Payload Too Large", "payload_too_large", message)
+    }
+
+    fn range_not_satisfiable(total: u64) -> Self {
+        let mut err = Self::new(
+            416,
+            "Range Not Satisfiable",
+            "range_not_satisfiable",
+            format!("requested range is not satisfiable for resource length {total}"),
+        );
+        err.content_range = Some(format!("bytes */{total}"));
+        err
     }
 
     fn headers_too_large(message: impl Into<String>) -> Self {
@@ -621,6 +693,7 @@ pub(crate) fn start_server(
         in_flight: AtomicUsize::new(0),
         shutdown: Arc::clone(&shutdown),
         queue: Arc::clone(&queue),
+        cookies_lock: Mutex::new(()),
     });
 
     let mut worker_threads = Vec::with_capacity(max_workers);
@@ -937,12 +1010,17 @@ fn read_request(
         .iter()
         .find(|(name, _)| name == "if-none-match")
         .map(|(_, value)| value.clone());
+    let range = headers
+        .iter()
+        .find(|(name, _)| name == "range")
+        .map(|(_, value)| value.clone());
 
     Ok(ParsedRequest {
         method: method.to_owned(),
         path,
         query,
         if_none_match,
+        range,
         body,
     })
 }
@@ -996,6 +1074,9 @@ fn route_request(
         ("GET", "/v1/health") => handle_health(stream, state),
         ("GET", "/v1/doctor") => handle_doctor(stream, state),
         ("POST", "/v1/doctor/update") => handle_doctor_update(stream, state),
+        ("GET", "/v1/cookies") => handle_cookies_get(stream, state),
+        ("DELETE", "/v1/cookies") => handle_cookies_delete(stream, peer, state),
+        ("POST", "/v1/cookies/import") => handle_cookies_import(stream, req, peer, state),
         ("GET", "/v1/queue") => handle_queue_list(stream, req, state),
         ("POST", "/v1/queue/clear") => handle_queue_clear(stream, state),
         ("POST", "/v1/grab") => handle_grab(stream, req, state),
@@ -1067,7 +1148,13 @@ fn route_request(
                     if method != "GET" && method != "HEAD" {
                         return Err(HttpError::method_not_allowed());
                     }
-                    return handle_media_file(stream, media_id_raw, method == "HEAD", state);
+                    return handle_media_file(
+                        stream,
+                        media_id_raw,
+                        method == "HEAD",
+                        req.range.as_deref(),
+                        state,
+                    );
                 }
                 if let Some(media_id_raw) = rest.strip_suffix("/thumbnail")
                     && !media_id_raw.contains('/')
@@ -1090,7 +1177,13 @@ fn route_request(
                     if method != "GET" && method != "HEAD" {
                         return Err(HttpError::method_not_allowed());
                     }
-                    return handle_clip_file(stream, clip_id_raw, method == "HEAD", state);
+                    return handle_clip_file(
+                        stream,
+                        clip_id_raw,
+                        method == "HEAD",
+                        req.range.as_deref(),
+                        state,
+                    );
                 }
                 if !rest.is_empty() && !rest.contains('/') {
                     if method != "DELETE" {
@@ -1216,6 +1309,137 @@ fn handle_doctor_update(stream: &mut TcpStream, state: &SharedState) -> Result<(
         },
     };
     write_json_response(stream, 200, "OK", &payload)
+}
+
+fn cookie_report_to_response(report: &CookieHealthReport) -> ApiCookieStatusResponse {
+    let configured = report.source.is_configured();
+    let valid = configured && report.status.is_ready();
+    let summary = match &report.status {
+        CookieAccessState::Disabled => "No cookies configured.".to_owned(),
+        CookieAccessState::Ready { profiles, .. } => {
+            if profiles.is_empty() {
+                format!("{} cookies ready.", report.source.label())
+            } else {
+                format!(
+                    "{} cookies ready ({} profile{}).",
+                    report.source.label(),
+                    profiles.len(),
+                    if profiles.len() == 1 { "" } else { "s" }
+                )
+            }
+        }
+        CookieAccessState::FileReady {
+            cookie_count,
+            expired_count,
+            domains,
+            ..
+        } => {
+            let domain_suffix = if domains.len() == 1 { "" } else { "s" };
+            if *expired_count > 0 {
+                format!(
+                    "Imported cookies file ready ({cookie_count} entries, {expired_count} expired, {} domain{domain_suffix}).",
+                    domains.len()
+                )
+            } else {
+                format!(
+                    "Imported cookies file ready ({cookie_count} entries, {} domain{domain_suffix}).",
+                    domains.len()
+                )
+            }
+        }
+        CookieAccessState::PermissionDenied { .. } => {
+            format!(
+                "{} cookies configured, but permission is denied.",
+                report.source.label()
+            )
+        }
+        CookieAccessState::NotInstalled { .. } => {
+            format!(
+                "{} cookies configured, but the browser is not installed.",
+                report.source.label()
+            )
+        }
+        CookieAccessState::FileMissing { .. } => "Imported cookies file is missing.".to_owned(),
+        CookieAccessState::FileInvalid { detail, .. } => {
+            format!("Imported cookies file is invalid: {detail}")
+        }
+    };
+    ApiCookieStatusResponse {
+        configured,
+        valid,
+        summary,
+    }
+}
+
+fn handle_cookies_get(stream: &mut TcpStream, state: &SharedState) -> Result<(), HttpError> {
+    let report = {
+        let _guard = state
+            .cookies_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ops = open_ops(state)?;
+        ops.cookies_status()
+    };
+    write_json_response(stream, 200, "OK", &cookie_report_to_response(&report))
+}
+
+fn handle_cookies_import(
+    stream: &mut TcpStream,
+    req: &ParsedRequest,
+    peer: SocketAddr,
+    state: &SharedState,
+) -> Result<(), HttpError> {
+    if !is_shutdown_peer_allowed(peer.ip(), state.token.is_some()) {
+        return Err(HttpError::forbidden(
+            "POST /v1/cookies/import requires bearer authentication from non-loopback addresses",
+        ));
+    }
+    if req.body.len() > MAX_BODY_BYTES {
+        return Err(HttpError::payload_too_large(format!(
+            "request body exceeds {MAX_BODY_BYTES} byte limit"
+        )));
+    }
+    let payload: ApiCookieImportRequest = parse_json_body(req)?;
+    if payload.cookies_txt.trim().is_empty() {
+        return Err(HttpError::bad_request("cookies_txt must not be empty"));
+    }
+
+    let report = {
+        let _guard = state
+            .cookies_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let temp_file =
+            TempCookieImportFile::create(&state.paths.data_dir, payload.cookies_txt.as_bytes())
+                .map_err(|err| {
+                    HttpError::internal(format!("failed to stage cookie import file: {err}"))
+                })?;
+        let ops = open_ops(state)?;
+        ops.cookies_import(temp_file.path(), None)
+            .map_err(ops_err_to_http)?
+    };
+    write_json_response(stream, 200, "OK", &cookie_report_to_response(&report))
+}
+
+fn handle_cookies_delete(
+    stream: &mut TcpStream,
+    peer: SocketAddr,
+    state: &SharedState,
+) -> Result<(), HttpError> {
+    if !is_shutdown_peer_allowed(peer.ip(), state.token.is_some()) {
+        return Err(HttpError::forbidden(
+            "DELETE /v1/cookies requires bearer authentication from non-loopback addresses",
+        ));
+    }
+    let report = {
+        let _guard = state
+            .cookies_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ops = open_ops(state)?;
+        ops.cookies_clear().map_err(ops_err_to_http)?
+    };
+    write_json_response(stream, 200, "OK", &cookie_report_to_response(&report))
 }
 
 fn handle_queue_list(
@@ -2210,10 +2434,82 @@ fn sniff_image_mime(head: &[u8], path: &Path) -> &'static str {
     }
 }
 
+enum ByteRangeParse {
+    None,
+    Satisfied { start: u64, end: u64 },
+    Unsatisfiable,
+}
+
+fn parse_byte_range(header: Option<&str>, total: u64) -> ByteRangeParse {
+    let Some(raw) = header else {
+        return ByteRangeParse::None;
+    };
+    let Some((unit, spec)) = raw.trim().split_once('=') else {
+        return ByteRangeParse::None;
+    };
+    if !unit.trim().eq_ignore_ascii_case("bytes") {
+        return ByteRangeParse::None;
+    }
+    let spec = spec.trim();
+    if spec.is_empty() || spec.contains(',') {
+        return ByteRangeParse::None;
+    }
+    let Some((raw_start, raw_end)) = spec.split_once('-') else {
+        return ByteRangeParse::None;
+    };
+    let parse_digits = |s: &str| -> Option<u64> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<u64>().ok()
+    };
+
+    match (raw_start, raw_end) {
+        ("", "") => ByteRangeParse::None,
+        ("", end_s) => {
+            let Some(suffix) = parse_digits(end_s) else {
+                return ByteRangeParse::None;
+            };
+            if total == 0 || suffix == 0 {
+                return ByteRangeParse::Unsatisfiable;
+            }
+            ByteRangeParse::Satisfied {
+                start: total.saturating_sub(suffix),
+                end: total - 1,
+            }
+        }
+        (start_s, "") => {
+            let Some(start) = parse_digits(start_s) else {
+                return ByteRangeParse::None;
+            };
+            if total == 0 || start >= total {
+                return ByteRangeParse::Unsatisfiable;
+            }
+            ByteRangeParse::Satisfied {
+                start,
+                end: total - 1,
+            }
+        }
+        (start_s, end_s) => {
+            let (Some(start), Some(end)) = (parse_digits(start_s), parse_digits(end_s)) else {
+                return ByteRangeParse::None;
+            };
+            if total == 0 || start >= total || start > end {
+                return ByteRangeParse::Unsatisfiable;
+            }
+            ByteRangeParse::Satisfied {
+                start,
+                end: end.min(total - 1),
+            }
+        }
+    }
+}
+
 fn handle_media_file(
     stream: &mut TcpStream,
     raw_media_id: &str,
     head_only: bool,
+    range_header: Option<&str>,
     state: &SharedState,
 ) -> Result<(), HttpError> {
     let media_id = parse_media_id_param(raw_media_id)?;
@@ -2222,13 +2518,21 @@ fn handle_media_file(
         .get_media(media_id)
         .map_err(|err| store_err_to_http(&err))?
         .ok_or_else(|| HttpError::not_found(format!("media item not found: {media_id}")))?;
-    stream_library_file(stream, &media.file_path, "media", head_only, state)
+    stream_library_file(
+        stream,
+        &media.file_path,
+        "media",
+        head_only,
+        range_header,
+        state,
+    )
 }
 
 fn handle_clip_file(
     stream: &mut TcpStream,
     raw_clip_id: &str,
     head_only: bool,
+    range_header: Option<&str>,
     state: &SharedState,
 ) -> Result<(), HttpError> {
     let clip_id = parse_clip_id_param(raw_clip_id)?;
@@ -2237,7 +2541,14 @@ fn handle_clip_file(
         .get_clip(clip_id)
         .map_err(|err| store_err_to_http(&err))?
         .ok_or_else(|| HttpError::not_found(format!("clip not found: {clip_id}")))?;
-    stream_library_file(stream, &clip.file_path, "clip", head_only, state)
+    stream_library_file(
+        stream,
+        &clip.file_path,
+        "clip",
+        head_only,
+        range_header,
+        state,
+    )
 }
 
 fn stream_library_file(
@@ -2245,6 +2556,7 @@ fn stream_library_file(
     file_path: &str,
     label: &str,
     head_only: bool,
+    range_header: Option<&str>,
     state: &SharedState,
 ) -> Result<(), HttpError> {
     let canonical_library_dir = fs::canonicalize(&state.paths.library_dir)
@@ -2258,7 +2570,7 @@ fn stream_library_file(
         )));
     }
 
-    let file = File::open(&canonical_file)
+    let mut file = File::open(&canonical_file)
         .map_err(|_| HttpError::not_found(format!("{label} file is unavailable")))?;
     let metadata = file
         .metadata()
@@ -2270,17 +2582,38 @@ fn stream_library_file(
     }
 
     let content_type = mime_type_for_path(&canonical_file);
-    let content_length = metadata.len();
+    let total = metadata.len();
+
+    let (header, stream_len) = match parse_byte_range(range_header, total) {
+        ByteRangeParse::None => (
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            ),
+            total,
+        ),
+        ByteRangeParse::Unsatisfiable => {
+            return Err(HttpError::range_not_satisfiable(total));
+        }
+        ByteRangeParse::Satisfied { start, end } => {
+            file.seek(SeekFrom::Start(start)).map_err(|err| {
+                HttpError::internal(format!("failed to seek {label} file: {err}"))
+            })?;
+            let len = end - start + 1;
+            (
+                format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                ),
+                len,
+            )
+        }
+    };
 
     drop(stream.set_write_timeout(Some(FILE_WRITE_TIMEOUT)));
-    let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {content_length}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-    );
     if stream.write_all(header.as_bytes()).is_err() {
         return Ok(());
     }
     if !head_only {
-        let mut limited = file.take(content_length);
+        let mut limited = file.take(stream_len);
         let mut buf = vec![0_u8; FILE_CHUNK_BYTES];
         while let Ok(read) = limited.read(&mut buf) {
             if read == 0 {
@@ -2423,8 +2756,14 @@ fn write_error_response(
     } else {
         ""
     };
+    let range_line = err
+        .content_range
+        .as_deref()
+        .map_or_else(String::new, |val| {
+            format!("Accept-Ranges: bytes\r\nContent-Range: {val}\r\n")
+        });
     let header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{auth_line}Connection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{auth_line}{range_line}Connection: close\r\n\r\n",
         err.status,
         err.reason,
         encoded.len()
@@ -3845,6 +4184,317 @@ mod tests {
             spool_protocol::CookieSource::from_browser(BrowserCookies::Brave, None)
         );
         assert_eq!(policy, spool_protocol::CookiePolicy::Always);
+    }
+
+    #[test]
+    fn media_and_clip_byte_range_requests_work() {
+        let server = TestServer::start(None);
+        let store = SpoolStore::open(&server.paths.db_path).unwrap();
+
+        let media_id = MediaId::new();
+        let media_file = server.paths.library_dir.join("range.mp4");
+        let payload = b"0123456789";
+        spool_store::durable::write_atomic(&media_file, payload).unwrap();
+        store
+            .insert_media(&sample_media(media_id, "Range", &media_file))
+            .unwrap();
+
+        let clip_id = ClipId::new();
+        store
+            .insert_clip(&ClipRecord {
+                id: clip_id,
+                media_id,
+                start_seconds: 0,
+                end_seconds: 5,
+                file_path: media_file.display().to_string(),
+                created_at_ms: now_ms(),
+            })
+            .unwrap();
+
+        let header_val = |headers: &[(String, String)], key: &str| -> Option<String> {
+            headers
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+        };
+
+        // Normal 200 includes Accept-Ranges: bytes.
+        let req = format!("GET /v1/media/{media_id}/file HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let (status, headers, body) = server.send_raw(req.as_bytes());
+        assert_eq!(status, 200);
+        assert_eq!(body, payload);
+        assert_eq!(
+            header_val(&headers, "accept-ranges").as_deref(),
+            Some("bytes")
+        );
+
+        // Explicit start-end range.
+        let req = format!(
+            "GET /v1/media/{media_id}/file HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-3\r\n\r\n"
+        );
+        let (status, headers, body) = server.send_raw(req.as_bytes());
+        assert_eq!(status, 206);
+        assert_eq!(body, b"0123");
+        assert_eq!(
+            header_val(&headers, "accept-ranges").as_deref(),
+            Some("bytes")
+        );
+        assert_eq!(
+            header_val(&headers, "content-range").as_deref(),
+            Some("bytes 0-3/10")
+        );
+        assert_eq!(header_val(&headers, "content-length").as_deref(), Some("4"));
+
+        // Case-insensitive unit + clamped end.
+        let req = format!(
+            "GET /v1/clips/{clip_id}/file HTTP/1.1\r\nHost: localhost\r\nRange: BYTES=7-999\r\n\r\n"
+        );
+        let (status, headers, body) = server.send_raw(req.as_bytes());
+        assert_eq!(status, 206);
+        assert_eq!(body, b"789");
+        assert_eq!(
+            header_val(&headers, "content-range").as_deref(),
+            Some("bytes 7-9/10")
+        );
+
+        // Open-ended range bytes=5-.
+        let req = format!(
+            "GET /v1/media/{media_id}/file HTTP/1.1\r\nHost: localhost\r\nRange: bytes=5-\r\n\r\n"
+        );
+        let (status, headers, body) = server.send_raw(req.as_bytes());
+        assert_eq!(status, 206);
+        assert_eq!(body, b"56789");
+        assert_eq!(
+            header_val(&headers, "content-range").as_deref(),
+            Some("bytes 5-9/10")
+        );
+
+        // Suffix range bytes=-4.
+        let req = format!(
+            "GET /v1/media/{media_id}/file HTTP/1.1\r\nHost: localhost\r\nRange: bytes=-4\r\n\r\n"
+        );
+        let (status, headers, body) = server.send_raw(req.as_bytes());
+        assert_eq!(status, 206);
+        assert_eq!(body, b"6789");
+        assert_eq!(
+            header_val(&headers, "content-range").as_deref(),
+            Some("bytes 6-9/10")
+        );
+
+        // HEAD with Range returns 206 headers and empty body.
+        let req = format!(
+            "HEAD /v1/media/{media_id}/file HTTP/1.1\r\nHost: localhost\r\nRange: bytes=2-5\r\n\r\n"
+        );
+        let (status, headers, body) = server.send_raw(req.as_bytes());
+        assert_eq!(status, 206);
+        assert!(body.is_empty());
+        assert_eq!(
+            header_val(&headers, "content-range").as_deref(),
+            Some("bytes 2-5/10")
+        );
+        assert_eq!(header_val(&headers, "content-length").as_deref(), Some("4"));
+
+        // Unsatisfiable ranges return 416 with Accept-Ranges: bytes and Content-Range: bytes */10.
+        for bad_range in ["bytes=999-1000", "bytes=10-", "bytes=5-2", "bytes=-0"] {
+            let req = format!(
+                "GET /v1/media/{media_id}/file HTTP/1.1\r\nHost: localhost\r\nRange: {bad_range}\r\n\r\n"
+            );
+            let (status, headers, body) = server.send_raw(req.as_bytes());
+            assert_eq!(status, 416, "expected 416 for {bad_range}");
+            assert_eq!(
+                header_val(&headers, "accept-ranges").as_deref(),
+                Some("bytes")
+            );
+            assert_eq!(
+                header_val(&headers, "content-range").as_deref(),
+                Some("bytes */10")
+            );
+            let err: ApiErrorBody = serde_json::from_slice(&body).unwrap();
+            assert_eq!(err.code, "range_not_satisfiable");
+        }
+
+        // HEAD with unsatisfiable range returns bodyless 416.
+        let req = format!(
+            "HEAD /v1/media/{media_id}/file HTTP/1.1\r\nHost: localhost\r\nRange: bytes=999-1000\r\n\r\n"
+        );
+        let (status, headers, body) = server.send_raw(req.as_bytes());
+        assert_eq!(status, 416);
+        assert!(body.is_empty());
+        assert_eq!(
+            header_val(&headers, "accept-ranges").as_deref(),
+            Some("bytes")
+        );
+        assert_eq!(
+            header_val(&headers, "content-range").as_deref(),
+            Some("bytes */10")
+        );
+
+        // Multi-range and non-bytes unit fall back cleanly to 200 OK.
+        for fallback_range in ["bytes=0-1, 3-4", "items=0-3"] {
+            let req = format!(
+                "GET /v1/media/{media_id}/file HTTP/1.1\r\nHost: localhost\r\nRange: {fallback_range}\r\n\r\n"
+            );
+            let (status, headers, body) = server.send_raw(req.as_bytes());
+            assert_eq!(status, 200, "expected 200 fallback for {fallback_range}");
+            assert_eq!(body, payload);
+            assert_eq!(
+                header_val(&headers, "accept-ranges").as_deref(),
+                Some("bytes")
+            );
+        }
+
+        // Empty file returns 416 for any valid bytes range.
+        let empty_id = MediaId::new();
+        let empty_file = server.paths.library_dir.join("empty.mp4");
+        spool_store::durable::write_atomic(&empty_file, b"").unwrap();
+        store
+            .insert_media(&sample_media(empty_id, "Empty", &empty_file))
+            .unwrap();
+        let req = format!(
+            "GET /v1/media/{empty_id}/file HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-0\r\n\r\n"
+        );
+        let (status, headers, _body) = server.send_raw(req.as_bytes());
+        assert_eq!(status, 416);
+        assert_eq!(
+            header_val(&headers, "accept-ranges").as_deref(),
+            Some("bytes")
+        );
+        assert_eq!(
+            header_val(&headers, "content-range").as_deref(),
+            Some("bytes */0")
+        );
+    }
+
+    #[test]
+    fn cookies_endpoints_import_status_clear_and_reject_invalid_or_unauth_remote() {
+        let server = TestServer::start(None);
+
+        // Initial state is unconfigured.
+        let (status, body) = server.get("/v1/cookies", None);
+        assert_eq!(status, 200);
+        let resp: ApiCookieStatusResponse = serde_json::from_slice(&body).unwrap();
+        assert!(!resp.configured);
+        assert!(!resp.valid);
+
+        // Empty/whitespace cookies_txt returns 400.
+        let (status, body) =
+            server.post_json("/v1/cookies/import", r#"{"cookies_txt":"   \n\t "}"#, None);
+        assert_eq!(status, 400);
+        let err: ApiErrorBody = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err.code, "bad_request");
+
+        // Invalid Netscape format returns 400 and leaves no staged temp file.
+        let (status, _body) = server.post_json(
+            "/v1/cookies/import",
+            r#"{"cookies_txt":"not a netscape cookie file"}"#,
+            None,
+        );
+        assert_eq!(status, 400);
+        let staged_after_err: Vec<_> = fs::read_dir(&server.paths.data_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".cookies-import-")
+            })
+            .collect();
+        assert!(staged_after_err.is_empty());
+
+        // Valid Netscape cookies.txt imports cleanly without leaking secret values.
+        let secret_value = "super-secret-session-cookie-xyz-987";
+        let cookies_txt = format!(
+            "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1999999999\tSAPISID\t{secret_value}\n"
+        );
+        let req_json = serde_json::to_string(&ApiCookieImportRequest { cookies_txt }).unwrap();
+        let (status, body) = server.post_json("/v1/cookies/import", &req_json, None);
+        assert_eq!(status, 200);
+        let raw_body = std::str::from_utf8(&body).unwrap();
+        assert!(!raw_body.contains(secret_value));
+        assert!(!raw_body.contains("SAPISID"));
+        let imported: ApiCookieStatusResponse = serde_json::from_slice(&body).unwrap();
+        assert!(imported.configured);
+        assert!(imported.valid);
+
+        let staged_after_ok: Vec<_> = fs::read_dir(&server.paths.data_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".cookies-import-")
+            })
+            .collect();
+        assert!(staged_after_ok.is_empty());
+
+        // GET /v1/cookies reflects configured status without leaking cookie values.
+        let (status, body) = server.get("/v1/cookies", None);
+        assert_eq!(status, 200);
+        let raw_body = std::str::from_utf8(&body).unwrap();
+        assert!(!raw_body.contains(secret_value));
+        let fetched: ApiCookieStatusResponse = serde_json::from_slice(&body).unwrap();
+        assert!(fetched.configured);
+        assert!(fetched.valid);
+
+        // DELETE /v1/cookies clears configuration and managed file.
+        let (status, body) = server.delete("/v1/cookies", None);
+        assert_eq!(status, 200);
+        let cleared: ApiCookieStatusResponse = serde_json::from_slice(&body).unwrap();
+        assert!(!cleared.configured);
+        assert!(!cleared.valid);
+        assert!(!server.paths.data_dir.join("cookies.txt").exists());
+
+        // Oversized import body (> 1 MiB) is rejected with 413.
+        let oversized = format!(
+            "POST /v1/cookies/import HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY_BYTES + 1
+        );
+        let (status, _body) = server.send_raw(oversized.as_bytes()).pipe_status_body();
+        assert_eq!(status, 413);
+
+        // Non-loopback unauthenticated POST /v1/cookies/import and DELETE /v1/cookies return 403.
+        let remote_peer: SocketAddr = "192.168.1.42:54321".parse().unwrap();
+        let unauth_state = SharedState {
+            paths: server.paths.clone(),
+            local_addr: server.handle.local_addr(),
+            source_agent: "test-agent".to_owned(),
+            token: None,
+            tools_ready: Arc::new(AtomicBool::new(true)),
+            in_flight: AtomicUsize::new(0),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            queue: Arc::new(QueueCoordinator::new()),
+            cookies_lock: Mutex::new(()),
+        };
+        let sink = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(sink.local_addr().unwrap()).unwrap();
+        let (mut server_stream, _) = sink.accept().unwrap();
+
+        let import_req = ParsedRequest {
+            method: "POST".to_owned(),
+            path: "/v1/cookies/import".to_owned(),
+            query: String::new(),
+            if_none_match: None,
+            range: None,
+            body: br##"{"cookies_txt":"# Netscape HTTP Cookie File\n"}"##.to_vec(),
+        };
+        let err = route_request(&mut server_stream, &import_req, remote_peer, &unauth_state)
+            .expect_err("non-loopback unauthenticated import must fail");
+        assert_eq!(err.status, 403);
+        assert_eq!(err.code, "forbidden");
+
+        let delete_req = ParsedRequest {
+            method: "DELETE".to_owned(),
+            path: "/v1/cookies".to_owned(),
+            query: String::new(),
+            if_none_match: None,
+            range: None,
+            body: Vec::new(),
+        };
+        let err = route_request(&mut server_stream, &delete_req, remote_peer, &unauth_state)
+            .expect_err("non-loopback unauthenticated delete must fail");
+        assert_eq!(err.status, 403);
+        assert_eq!(err.code, "forbidden");
+        drop(client);
     }
 
     trait StatusBodyExt {

@@ -1326,6 +1326,30 @@ pub struct ApiDeleteResponse {
     pub message: String,
 }
 
+/// Response for `GET /v1/cookies`, `POST /v1/cookies/import`, and `DELETE /v1/cookies`.
+/// Never returns raw cookie values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiCookieStatusResponse {
+    pub configured: bool,
+    pub valid: bool,
+    pub summary: String,
+}
+
+/// Request body for `POST /v1/cookies/import`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiCookieImportRequest {
+    pub cookies_txt: String,
+}
+
+impl fmt::Debug for ApiCookieImportRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiCookieImportRequest")
+            .field("cookies_txt", &"<redacted>")
+            .field("bytes", &self.cookies_txt.len())
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2077,5 +2101,19 @@ mod tests {
         }
         assert_eq!(AppearanceMode::parse(" DARK "), Some(AppearanceMode::Dark));
         assert_eq!(AppearanceMode::parse("sepia"), None);
+    }
+
+    #[test]
+    fn api_cookie_import_request_debug_redacts_secret() {
+        let secret = "SUPER_SECRET_SESSION_COOKIE_VALUE";
+        let req = ApiCookieImportRequest {
+            cookies_txt: format!(
+                "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tTRUE\t0\tsid\t{secret}\n"
+            ),
+        };
+        let debug = format!("{req:?}");
+        assert!(!debug.contains(secret));
+        assert!(debug.contains("<redacted>"));
+        assert!(debug.contains(&format!("bytes: {}", req.cookies_txt.len())));
     }
 }
