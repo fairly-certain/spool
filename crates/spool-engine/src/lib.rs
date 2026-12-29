@@ -9,6 +9,7 @@ pub mod cookies;
 pub mod doctor;
 pub mod ffmpeg;
 pub mod hooks;
+pub mod platform;
 pub mod process;
 pub mod seams;
 pub mod transcribe;
@@ -33,6 +34,7 @@ pub use hooks::{
     DEFAULT_HOOK_TIMEOUT, HookContext, MAX_HOOK_OUTPUT_BYTES, expand_hook_argv, run_hook_command,
     validate_hook_command,
 };
+pub use platform::{OpenPathOutcome, open_or_reveal_path};
 pub use process::{CommandOutput, CommandSpec, run_command, run_command_streaming};
 pub use seams::{read_url_from_shelf, resolve_route_proxy, run_offload_grab, send_text_to_shelf};
 pub use transcribe::{resolve_transcriber_spec, run_external_transcriber};

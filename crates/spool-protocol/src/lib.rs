@@ -633,6 +633,39 @@ impl CookiePolicy {
     }
 }
 
+/// User-selected colour scheme preference persisted in settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AppearanceMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl AppearanceMode {
+    /// Returns the stable storage string for this appearance mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    /// Parses a storage string into an [`AppearanceMode`].
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "system" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+}
+
 /// Discovered local browser profile selectable for `--cookies-from-browser <browser>:<profile>`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BrowserProfile {
@@ -2025,5 +2058,24 @@ mod tests {
                 .and_then(|j| serde_json::from_str::<CookieHealthReport>(&j).ok()),
             Some(report)
         );
+    }
+
+    #[test]
+    fn appearance_mode_round_trips_strings_and_serde() {
+        assert_eq!(AppearanceMode::default(), AppearanceMode::System);
+        for mode in [
+            AppearanceMode::System,
+            AppearanceMode::Light,
+            AppearanceMode::Dark,
+        ] {
+            assert_eq!(AppearanceMode::parse(mode.as_str()), Some(mode));
+            let json = serde_json::to_string(&mode).ok();
+            assert_eq!(
+                json.and_then(|j| serde_json::from_str::<AppearanceMode>(&j).ok()),
+                Some(mode)
+            );
+        }
+        assert_eq!(AppearanceMode::parse(" DARK "), Some(AppearanceMode::Dark));
+        assert_eq!(AppearanceMode::parse("sepia"), None);
     }
 }
