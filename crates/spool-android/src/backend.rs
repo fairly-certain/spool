@@ -3,18 +3,19 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
-use rune::Waker;
+use rune::{Image, ImageCache, ImageLimits, SurfaceFit, Waker};
 use spool_protocol::{
-    ApiClearQueueResponse, ApiClipRequest, ApiClipResponse, ApiDoctorResponse,
+    ApiClearQueueResponse, ApiClipRequest, ApiClipResponse, ApiDeleteResponse, ApiDoctorResponse,
     ApiDoctorUpdateResponse, ApiGrabRequest, ApiHealthResponse, ApiLibraryResponse,
-    ApiMediaDetailResponse, ApiQueueResponse, ApiShutdownResponse, ApiTranscriptRequest,
-    ApiTranscriptResponse, ClipId, JobId, JobRecord, JobState, MediaId,
+    ApiMediaDetailResponse, ApiPlaylistGrabRequest, ApiPlaylistGrabResponse, ApiQueueResponse,
+    ApiShutdownResponse, ApiTranscriptRequest, ApiTranscriptResponse, ClipId, JobId, JobRecord,
+    JobState, MediaId, MediaProbe,
 };
 
 use crate::client::{ClientError, SpoolClient};
@@ -23,6 +24,7 @@ use crate::config::{
     prune_export_dir, save_config,
 };
 use crate::host::{HostStatus, host_status_stamp, load_host_status};
+use crate::theme::METRICS;
 
 const QUEUE_LIMIT: usize = 100;
 const LIBRARY_LIMIT: usize = 100;
@@ -30,8 +32,33 @@ const POLL_ACTIVE: Duration = Duration::from_secs(2);
 const POLL_OFFLINE: Duration = Duration::from_secs(5);
 const POLL_IDLE: Duration = Duration::from_secs(8);
 const POLL_HOST_STATUS: Duration = Duration::from_millis(500);
+const MAX_THUMB_DECODE_SIDE: u32 = 1_024;
+const MAX_THUMB_ENCODED_BYTES: u64 = 8 * 1024 * 1024;
 
 type SharedWaker = Arc<Mutex<Option<Waker>>>;
+
+/// Action to dispatch to Android once an exported media or clip file is ready locally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExportAction {
+    Share,
+    SaveToDevice,
+    OpenWith,
+}
+
+/// Identifies which library media item or clip an export transfer belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ExportTarget {
+    Media(MediaId),
+    Clip(ClipId),
+}
+
+/// Source used to fetch and decode a thumbnail image off the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ThumbnailSource {
+    Media(MediaId),
+    Job(JobId),
+    Remote(String),
+}
 
 /// Commands sent from the UI thread to the background HTTP worker.
 #[derive(Debug)]
@@ -47,11 +74,21 @@ pub(crate) enum BackendCommand {
     RefreshLibrary {
         query: Option<String>,
     },
+    ProbeUrl {
+        seq: u64,
+        url: String,
+    },
     Grab(ApiGrabRequest),
+    GrabPlaylist(ApiPlaylistGrabRequest),
     CancelJob(JobId),
     RetryJob(JobId),
     ClearQueue,
     LoadMediaDetail(MediaId),
+    DeleteMedia(MediaId),
+    DeleteClip {
+        media_id: MediaId,
+        clip_id: ClipId,
+    },
     FetchTranscript {
         id: MediaId,
         refresh: bool,
@@ -60,15 +97,23 @@ pub(crate) enum BackendCommand {
         id: MediaId,
         req: ApiClipRequest,
     },
+    FetchThumbnail {
+        key: String,
+        source: ThumbnailSource,
+    },
     ExportMedia {
         id: MediaId,
         title: String,
         file_path: String,
+        mime: String,
+        action: ExportAction,
     },
     ExportClip {
         id: ClipId,
         title: String,
         file_path: String,
+        mime: String,
+        action: ExportAction,
     },
     ShutdownSandbox,
     Shutdown,
@@ -89,7 +134,13 @@ pub(crate) enum BackendEvent {
     DoctorUpdateFinished(Result<ApiDoctorUpdateResponse, String>),
     QueueUpdated(Result<ApiQueueResponse, String>),
     LibraryUpdated(Result<ApiLibraryResponse, String>),
+    ProbeFinished {
+        seq: u64,
+        url: String,
+        result: Result<MediaProbe, String>,
+    },
     GrabFinished(Result<JobRecord, String>),
+    PlaylistGrabFinished(Result<ApiPlaylistGrabResponse, String>),
     CancelFinished {
         job_id: JobId,
         result: Result<JobRecord, String>,
@@ -103,6 +154,15 @@ pub(crate) enum BackendEvent {
         media_id: MediaId,
         result: Result<ApiMediaDetailResponse, String>,
     },
+    MediaDeleted {
+        media_id: MediaId,
+        result: Result<ApiDeleteResponse, String>,
+    },
+    ClipDeleted {
+        media_id: MediaId,
+        clip_id: ClipId,
+        result: Result<ApiDeleteResponse, String>,
+    },
     TranscriptFinished {
         media_id: MediaId,
         result: Result<ApiTranscriptResponse, String>,
@@ -111,8 +171,15 @@ pub(crate) enum BackendEvent {
         media_id: MediaId,
         result: Result<ApiClipResponse, String>,
     },
+    ThumbnailLoaded {
+        key: String,
+        image: Option<Image>,
+    },
     ExportFinished {
+        target: ExportTarget,
         title: String,
+        mime: String,
+        action: ExportAction,
         result: Result<PathBuf, String>,
     },
     SandboxShutdownFinished(Result<ApiShutdownResponse, String>),
@@ -120,28 +187,47 @@ pub(crate) enum BackendEvent {
     ConfigPersistError(String),
 }
 
-/// Handle owning the background worker thread and draining events into the UI state.
+/// Internal commands sent to the dedicated thumbnail worker thread.
+#[derive(Debug)]
+enum ThumbCommand {
+    Configure {
+        generation: u64,
+        config: SandboxConfig,
+    },
+    Fetch {
+        generation: u64,
+        key: String,
+        source: ThumbnailSource,
+    },
+    Shutdown,
+}
+
+/// Handle owning the background HTTP and thumbnail worker threads and draining events into UI state.
 pub(crate) struct BackendHandle {
     tx: Sender<BackendCommand>,
+    thumb_tx: Sender<ThumbCommand>,
     rx: Receiver<BackendMessage>,
     waker: SharedWaker,
     shutdown: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
     worker: Option<JoinHandle<()>>,
+    thumb_worker: Option<JoinHandle<()>>,
 }
 
 impl fmt::Debug for BackendHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BackendHandle")
             .field("running", &self.worker.is_some())
+            .field("thumb_running", &self.thumb_worker.is_some())
             .finish()
     }
 }
 
 impl BackendHandle {
-    /// Spawns the owned worker thread configured with `initial_config`.
+    /// Spawns the owned worker threads configured with `initial_config`.
     #[expect(
         clippy::disallowed_methods,
-        reason = "home(android-backend): BackendHandle owns this single background HTTP worker thread and signals shutdown via AtomicBool on Drop"
+        reason = "home(android-backend): BackendHandle owns background HTTP and thumbnail worker threads and signals shutdown via AtomicBool on Drop"
     )]
     pub(crate) fn spawn(
         initial_config: SandboxConfig,
@@ -151,11 +237,18 @@ impl BackendHandle {
         initial_generation: u64,
     ) -> Result<Self, String> {
         let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (thumb_tx, thumb_rx) = mpsc::channel();
         let (evt_tx, evt_rx) = mpsc::channel();
         let waker: SharedWaker = Arc::new(Mutex::new(None));
         let worker_waker = Arc::clone(&waker);
+        let thumb_waker = Arc::clone(&waker);
         let shutdown = Arc::new(AtomicBool::new(false));
         let worker_shutdown = Arc::clone(&shutdown);
+        let thumb_shutdown = Arc::clone(&shutdown);
+        let generation = Arc::new(AtomicU64::new(initial_generation));
+        let thumb_generation = Arc::clone(&generation);
+        let thumb_evt_tx = evt_tx.clone();
+        let thumb_initial_config = initial_config.clone();
 
         let worker = std::thread::Builder::new()
             .name("spool-android-net".to_owned())
@@ -177,12 +270,37 @@ impl BackendHandle {
             })
             .map_err(|err| format!("Failed to spawn background worker: {err}"))?;
 
+        let thumb_worker = match std::thread::Builder::new()
+            .name("spool-android-thumbs".to_owned())
+            .spawn(move || {
+                thumb_worker_loop(
+                    &thumb_initial_config,
+                    initial_generation,
+                    &thumb_generation,
+                    &thumb_shutdown,
+                    &thumb_rx,
+                    &thumb_evt_tx,
+                    &thumb_waker,
+                );
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                shutdown.store(true, Ordering::Release);
+                drop(cmd_tx.send(BackendCommand::Shutdown));
+                drop(worker);
+                return Err(format!("Failed to spawn thumbnail worker: {err}"));
+            }
+        };
+
         Ok(Self {
             tx: cmd_tx,
+            thumb_tx,
             rx: evt_rx,
             waker,
             shutdown,
+            generation,
             worker: Some(worker),
+            thumb_worker: Some(thumb_worker),
         })
     }
 
@@ -193,8 +311,54 @@ impl BackendHandle {
     }
 
     pub(crate) fn send(&self, cmd: BackendCommand) {
-        if self.tx.send(cmd).is_err() {
-            // Worker already stopped; shutdown path handles teardown.
+        match cmd {
+            BackendCommand::Configure {
+                generation,
+                config,
+                persist,
+            } => {
+                self.generation.store(generation, Ordering::Release);
+                drop(self.thumb_tx.send(ThumbCommand::Configure {
+                    generation,
+                    config: config.clone(),
+                }));
+                drop(self.tx.send(BackendCommand::Configure {
+                    generation,
+                    config,
+                    persist,
+                }));
+            }
+            BackendCommand::FetchThumbnail { key, source } => {
+                let generation = self.generation.load(Ordering::Acquire);
+                drop(self.thumb_tx.send(ThumbCommand::Fetch {
+                    generation,
+                    key,
+                    source,
+                }));
+            }
+            other @ (BackendCommand::SaveConfig(_)
+            | BackendCommand::CheckDoctor
+            | BackendCommand::UpdateDoctor
+            | BackendCommand::RefreshLibrary { .. }
+            | BackendCommand::ProbeUrl { .. }
+            | BackendCommand::Grab(_)
+            | BackendCommand::GrabPlaylist(_)
+            | BackendCommand::CancelJob(_)
+            | BackendCommand::RetryJob(_)
+            | BackendCommand::ClearQueue
+            | BackendCommand::LoadMediaDetail(_)
+            | BackendCommand::DeleteMedia(_)
+            | BackendCommand::DeleteClip { .. }
+            | BackendCommand::FetchTranscript { .. }
+            | BackendCommand::CreateClip { .. }
+            | BackendCommand::ExportMedia { .. }
+            | BackendCommand::ExportClip { .. }
+            | BackendCommand::ShutdownSandbox
+            | BackendCommand::Shutdown) => {
+                if self.tx.send(other).is_err() {
+                    // Worker already stopped; shutdown path handles teardown.
+                }
+            }
         }
     }
 
@@ -210,13 +374,15 @@ impl BackendHandle {
 impl Drop for BackendHandle {
     fn drop(&mut self) {
         // Never block Android's UI thread in Activity.onDestroy() waiting on an in-flight HTTP
-        // socket timeout; signal shutdown asynchronously so the worker exits at its next boundary.
+        // socket timeout; signal shutdown asynchronously so the workers exit at their next boundary.
         self.shutdown.store(true, Ordering::Release);
         drop(self.tx.send(BackendCommand::Shutdown));
+        drop(self.thumb_tx.send(ThumbCommand::Shutdown));
         if let Ok(mut guard) = self.waker.lock() {
             *guard = None;
         }
         drop(self.worker.take());
+        drop(self.thumb_worker.take());
     }
 }
 
@@ -254,6 +420,16 @@ impl WorkerState {
             last_host_stamp: None,
             has_active_jobs: false,
             connected: false,
+        }
+    }
+
+    fn run_scheduled_poll(&mut self, evt_tx: &Sender<BackendMessage>, waker: &SharedWaker) {
+        if self.connected {
+            if self.refresh_health(evt_tx, waker) {
+                self.refresh_queue(evt_tx, waker);
+            }
+        } else {
+            self.refresh_all(true, evt_tx, waker);
         }
     }
 
@@ -445,6 +621,80 @@ struct WorkerPaths<'a> {
     host_status_path: Option<&'a Path>,
 }
 
+fn thumb_worker_loop(
+    initial_config: &SandboxConfig,
+    initial_generation: u64,
+    shared_generation: &AtomicU64,
+    shutdown: &AtomicBool,
+    cmd_rx: &Receiver<ThumbCommand>,
+    evt_tx: &Sender<BackendMessage>,
+    waker: &SharedWaker,
+) {
+    let thumb_waker = Arc::clone(waker);
+    let image_cache = ImageCache::new(Arc::new(move || {
+        if let Ok(guard) = thumb_waker.lock()
+            && let Some(w) = guard.as_ref()
+        {
+            w();
+        }
+    }));
+    let mut generation = initial_generation;
+    let mut client = SpoolClient::new(initial_config);
+
+    while !shutdown.load(Ordering::Acquire) {
+        let Ok(cmd) = cmd_rx.recv() else {
+            break;
+        };
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        match cmd {
+            ThumbCommand::Shutdown => break,
+            ThumbCommand::Configure {
+                generation: next_gen,
+                config,
+            } => {
+                generation = next_gen;
+                client = SpoolClient::new(&config);
+            }
+            ThumbCommand::Fetch {
+                generation: req_gen,
+                key,
+                source,
+            } => {
+                if req_gen != generation || req_gen != shared_generation.load(Ordering::Acquire) {
+                    continue;
+                }
+                let bytes = client.as_ref().ok().and_then(|c| {
+                    match &source {
+                        ThumbnailSource::Media(id) => c.fetch_media_thumbnail(*id),
+                        ThumbnailSource::Job(id) => c.fetch_job_thumbnail(*id),
+                        ThumbnailSource::Remote(url) => c.fetch_remote_thumbnail(url),
+                    }
+                    .ok()
+                });
+                if shutdown.load(Ordering::Acquire)
+                    || req_gen != shared_generation.load(Ordering::Acquire)
+                {
+                    continue;
+                }
+                let image = bytes
+                    .filter(|b| !b.is_empty())
+                    .and_then(|raw| decode_thumbnail_off_ui(&image_cache, raw));
+                if req_gen != shared_generation.load(Ordering::Acquire) {
+                    continue;
+                }
+                emit(
+                    evt_tx,
+                    waker,
+                    req_gen,
+                    BackendEvent::ThumbnailLoaded { key, image },
+                );
+            }
+        }
+    }
+}
+
 fn worker_loop(
     initial_config: &SandboxConfig,
     paths: &WorkerPaths<'_>,
@@ -487,13 +737,7 @@ fn worker_loop(
                         next_host_poll_at = tick_now + POLL_HOST_STATUS;
                     }
                     if tick_now >= next_poll_at {
-                        if state.connected {
-                            if state.refresh_health(evt_tx, waker) {
-                                state.refresh_queue(evt_tx, waker);
-                            }
-                        } else {
-                            state.refresh_all(true, evt_tx, waker);
-                        }
+                        state.run_scheduled_poll(evt_tx, waker);
                         next_poll_at = monotonic_now() + state.poll_interval();
                     }
                     continue;
@@ -514,6 +758,8 @@ fn worker_loop(
                 && matches!(pending.back(), Some(BackendCommand::RefreshLibrary { .. }))
             {
                 let _: Option<BackendCommand> = pending.pop_back();
+            } else if matches!(extra, BackendCommand::ProbeUrl { .. }) {
+                pending.retain(|item| !matches!(item, BackendCommand::ProbeUrl { .. }));
             }
             pending.push_back(extra);
         }
@@ -524,14 +770,21 @@ fn worker_loop(
         if shutdown.load(Ordering::Acquire) || matches!(cmd, BackendCommand::Shutdown) {
             break;
         }
+        let resets_poll = matches!(
+            cmd,
+            BackendCommand::Configure { .. } | BackendCommand::ShutdownSandbox
+        );
         handle_command(&mut state, paths, cmd, evt_tx, waker);
         let after = monotonic_now();
         if paths.host_status_path.is_some() && after >= next_host_poll_at {
             state.poll_host_status(paths.host_status_path, evt_tx, waker);
             next_host_poll_at = after + POLL_HOST_STATUS;
         }
-        if after >= next_poll_at {
+        if resets_poll {
             next_poll_at = after + state.poll_interval();
+        } else if after >= next_poll_at {
+            state.run_scheduled_poll(evt_tx, waker);
+            next_poll_at = monotonic_now() + state.poll_interval();
         }
     }
 }
@@ -604,6 +857,22 @@ fn handle_command(
         BackendCommand::RefreshLibrary { query } => {
             state.refresh_library(query.as_deref(), evt_tx, waker);
         }
+        BackendCommand::ProbeUrl { seq, url } => {
+            let res = match &state.client {
+                Ok(client) => client.probe(&url).map_err(|e| e.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            emit(
+                evt_tx,
+                waker,
+                state.generation,
+                BackendEvent::ProbeFinished {
+                    seq,
+                    url,
+                    result: res,
+                },
+            );
+        }
         BackendCommand::Grab(req) => {
             let res = match &state.client {
                 Ok(client) => client.grab(&req).map(|r| r.job).map_err(|e| e.to_string()),
@@ -615,6 +884,23 @@ fn handle_command(
                 waker,
                 state.generation,
                 BackendEvent::GrabFinished(res),
+            );
+            if ok {
+                state.has_active_jobs = true;
+                state.refresh_queue(evt_tx, waker);
+            }
+        }
+        BackendCommand::GrabPlaylist(req) => {
+            let res = match &state.client {
+                Ok(client) => client.grab_playlist(&req).map_err(|e| e.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let ok = res.is_ok();
+            emit(
+                evt_tx,
+                waker,
+                state.generation,
+                BackendEvent::PlaylistGrabFinished(res),
             );
             if ok {
                 state.has_active_jobs = true;
@@ -697,6 +983,47 @@ fn handle_command(
                 },
             );
         }
+        BackendCommand::DeleteMedia(media_id) => {
+            let res = match &state.client {
+                Ok(client) => client.delete_media(media_id).map_err(|e| e.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let ok = res.is_ok();
+            emit(
+                evt_tx,
+                waker,
+                state.generation,
+                BackendEvent::MediaDeleted {
+                    media_id,
+                    result: res,
+                },
+            );
+            if ok {
+                let query = state.last_query.clone();
+                state.refresh_library(query.as_deref(), evt_tx, waker);
+            }
+        }
+        BackendCommand::DeleteClip { media_id, clip_id } => {
+            let res = match &state.client {
+                Ok(client) => client.delete_clip(clip_id).map_err(|e| e.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let ok = res.is_ok();
+            emit(
+                evt_tx,
+                waker,
+                state.generation,
+                BackendEvent::ClipDeleted {
+                    media_id,
+                    clip_id,
+                    result: res,
+                },
+            );
+            if ok {
+                let query = state.last_query.clone();
+                state.refresh_library(query.as_deref(), evt_tx, waker);
+            }
+        }
         BackendCommand::FetchTranscript { id, refresh } => {
             let req = ApiTranscriptRequest {
                 language: None,
@@ -741,10 +1068,15 @@ fn handle_command(
                 state.refresh_library(query.as_deref(), evt_tx, waker);
             }
         }
+        BackendCommand::FetchThumbnail { .. } | BackendCommand::Shutdown => {
+            // FetchThumbnail runs on spool-android-thumbs; Shutdown exits in worker_loop.
+        }
         BackendCommand::ExportMedia {
             id,
             title,
             file_path,
+            mime,
+            action,
         } => {
             let result = export_file(export_dir, &title, &file_path, |dest| match &state.client {
                 Ok(client) => client
@@ -756,13 +1088,21 @@ fn handle_command(
                 evt_tx,
                 waker,
                 state.generation,
-                BackendEvent::ExportFinished { title, result },
+                BackendEvent::ExportFinished {
+                    target: ExportTarget::Media(id),
+                    title,
+                    mime,
+                    action,
+                    result,
+                },
             );
         }
         BackendCommand::ExportClip {
             id,
             title,
             file_path,
+            mime,
+            action,
         } => {
             let result = export_file(export_dir, &title, &file_path, |dest| match &state.client {
                 Ok(client) => client
@@ -774,7 +1114,13 @@ fn handle_command(
                 evt_tx,
                 waker,
                 state.generation,
-                BackendEvent::ExportFinished { title, result },
+                BackendEvent::ExportFinished {
+                    target: ExportTarget::Clip(id),
+                    title,
+                    mime,
+                    action,
+                    result,
+                },
             );
         }
         BackendCommand::ShutdownSandbox => {
@@ -793,7 +1139,26 @@ fn handle_command(
                 BackendEvent::SandboxShutdownFinished(res),
             );
         }
-        BackendCommand::Shutdown => {}
+    }
+}
+
+fn decode_thumbnail_off_ui(image_cache: &ImageCache, bytes: Vec<u8>) -> Option<Image> {
+    let limits = ImageLimits::new()
+        .with_max_side(MAX_THUMB_DECODE_SIDE)
+        .with_max_encoded_bytes(MAX_THUMB_ENCODED_BYTES)
+        .with_first_frame_only(true);
+    let image = image_cache.load_resized_with_limits(
+        bytes,
+        [METRICS.thumb_decode_w, METRICS.thumb_decode_h],
+        METRICS.thumb_decode_scale,
+        SurfaceFit::Fill,
+        limits,
+    );
+    if image.wait().is_ok() {
+        Some(image)
+    } else {
+        let _: bool = image_cache.evict(image.id());
+        None
     }
 }
 

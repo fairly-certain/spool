@@ -17,6 +17,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 mod theme;
+mod thumbs;
 mod ui;
 
 use rune::{App, AppSpec, SharedContent, Tx};

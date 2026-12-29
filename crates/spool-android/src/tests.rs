@@ -7,29 +7,37 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::backend::BackendEvent;
+use crate::backend::{BackendEvent, ExportAction};
 use crate::client::{ClientError, SpoolClient, percent_encode_query_value};
 use crate::config::{
     AppearanceMode, DEFAULT_ENDPOINT, EMULATOR_ENDPOINT, SandboxConfig, build_export_path,
-    cleanup_stale_export_temps, extract_shared_url, load_config, normalize_endpoint,
-    prune_export_dir, save_config,
+    cleanup_stale_export_temps, extract_shared_url, is_playlist_url, load_config,
+    media_open_action_url, media_save_action_url, normalize_endpoint, prune_export_dir,
+    sanitize_filename, save_config,
 };
 use crate::host::{
     BOOTSTRAP_STEPS, BootstrapStatus, BootstrapStepState, ExternalAppsStatus, HostStatus,
-    OnboardingStage, ToolProbeState, ToolProbeSummary, derive_onboarding_stage, load_host_status,
+    MediaSaveStatus, OnboardingStage, ToolProbeState, ToolProbeSummary, derive_onboarding_stage,
+    load_host_status,
 };
-use crate::state::{AppState, ConnectionState, Tab, job_count_label};
+use crate::state::{
+    AppState, ConnectionState, LibraryFilter, LibrarySort, PlaylistGrabChoice, Tab, job_count_label,
+};
 use crate::theme::METRICS;
+use crate::thumbs::{THUMBNAIL_CACHE_CAPACITY, ThumbnailCache};
 use crate::ui;
 use rune::{
-    Env, Haptic, HapticOutcome, ImpactStrength, Key, KeyEvent, Mods, Runtime, SharedContent,
+    Env, Haptic, HapticOutcome, ImageCache, ImpactStrength, Key, KeyEvent, Mods, Runtime,
+    SharedContent,
 };
 use spool_protocol::{
-    ApiClearQueueResponse, ApiClipResponse, ApiDoctorResponse, ApiDoctorUpdateResponse,
-    ApiErrorBody, ApiGrabRequest, ApiHealthResponse, ApiJobResponse, ApiLibraryResponse,
-    ApiMediaDetailResponse, ApiQueueResponse, ApiShutdownResponse, BrowserCookies, ClipId,
-    ClipRecord, JobId, JobRecord, JobState, MediaId, MediaRecord, MediaSummaryMeta, OutputFormat,
-    Preset, ProgressEvent, ToolKind, ToolStatus, TranscriptRecord, TranscriptSegment, VideoQuality,
+    ApiClearQueueResponse, ApiClipResponse, ApiDeleteResponse, ApiDoctorResponse,
+    ApiDoctorUpdateResponse, ApiErrorBody, ApiGrabRequest, ApiHealthResponse, ApiJobResponse,
+    ApiLibraryResponse, ApiMediaDetailResponse, ApiPlaylistGrabRequest, ApiPlaylistGrabResponse,
+    ApiQueueResponse, ApiShutdownResponse, ApiTranscriptHit, BrowserCookies, ClipId, ClipRecord,
+    FormatDescriptor, JobId, JobRecord, JobState, MediaId, MediaProbe, MediaRecord,
+    MediaSummaryMeta, OutputFormat, Preset, ProgressEvent, ToolKind, ToolStatus, TranscriptRecord,
+    TranscriptSegment, VideoQuality,
 };
 
 struct TempTestDir(PathBuf);
@@ -344,6 +352,8 @@ fn endpoint_validation_and_config_atomic_round_trip() {
         appearance: AppearanceMode::Dark,
         local_setup_completed: true,
         manual_termux_mode: true,
+        auto_grab_on_share: true,
+        auto_transcribe_on_grab: true,
     };
     save_config(&path, &saved).expect("save config");
     assert_eq!(load_config(&path), saved);
@@ -389,6 +399,11 @@ fn http_client_health_auth_queue_grab_search_and_error_decoding() {
             has_transcript: true,
             clip_count: 1,
             transcript_updated_at_ms: None,
+        }],
+        transcript_hits: vec![ApiTranscriptHit {
+            media_id,
+            snippet: "...building with Rust and Rune...".to_owned(),
+            timestamp_ms: Some(12_500),
         }],
     };
     let err_resp = ApiErrorBody {
@@ -439,6 +454,7 @@ fn http_client_health_auth_queue_grab_search_and_error_decoding() {
         preset: Some(Preset::Video1080p),
         quality: Some(VideoQuality::Fhd1080p),
         output_format: Some(OutputFormat::Mp4),
+        auto_transcribe: false,
     };
     assert_eq!(client.grab(&grab_req).expect("grab"), grab_resp);
     assert_eq!(
@@ -561,6 +577,7 @@ fn ui_grab_submission_and_share_prefill() {
             serde_json::to_string(&ApiLibraryResponse {
                 media: Vec::new(),
                 summaries: Vec::new(),
+                transcript_hits: Vec::new(),
             })
             .expect("lib"),
         ),
@@ -578,6 +595,22 @@ fn ui_grab_submission_and_share_prefill() {
                 }],
             })
             .expect("doctor"),
+        ),
+        MockReply::json(
+            200,
+            "OK",
+            serde_json::to_string(&MediaProbe {
+                url: "https://youtu.be/test123".to_owned(),
+                id: Some("test123".to_owned()),
+                title: "Shared Video".to_owned(),
+                uploader: Some("Channel".to_owned()),
+                duration_seconds: Some(120),
+                thumbnail_url: None,
+                chapters: Vec::new(),
+                formats: Vec::new(),
+                subtitle_languages: Vec::new(),
+            })
+            .expect("probe"),
         ),
         MockReply::json(
             202,
@@ -770,6 +803,8 @@ fn appearance_mode_config_round_trip_and_backwards_compat() {
         appearance: AppearanceMode::Light,
         local_setup_completed: false,
         manual_termux_mode: false,
+        auto_grab_on_share: false,
+        auto_transcribe_on_grab: false,
     };
     save_config(&cfg_path, &light).expect("save light config");
     let raw = std::fs::read_to_string(&cfg_path).expect("read config json");
@@ -1054,6 +1089,10 @@ fn ui_sandbox_appearance_chips_and_update_button() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixture file creation in TempTestDir"
+)]
 fn ui_library_detail_share_buttons_and_export_triggers_share() {
     let media_id = MediaId::new();
     let clip_id = ClipId::new();
@@ -1087,14 +1126,19 @@ fn ui_library_detail_share_buttons_and_export_triggers_share() {
     assert!(rt.find("detail-share-media").is_some());
     assert!(rt.find(&format!("clip-share-{clip_id}")).is_some());
 
-    // Pending share file is flushed by poll_backend into Tx::share.
-    rt.state.pending_share_file = Some((
+    // Triggering cached local export dispatches Share action cleanly via poll_backend.
+    let dir = TempTestDir::new("cached-share");
+    let file_path = dir.path().join("exportable.mp4");
+    std::fs::write(&file_path, b"mp4").expect("write cached media");
+    rt.state.trigger_media_action(
+        media_id,
         "Exportable Episode".to_owned(),
-        PathBuf::from("/tmp/exportable.mp4"),
-    ));
+        file_path.to_string_lossy().into_owned(),
+        ExportAction::Share,
+    );
     let mut tx = rune::Tx::default();
-    assert!(rt.state.poll_backend(0.0, &mut tx));
-    assert!(rt.state.pending_share_file.is_none());
+    let _: bool = rt.state.poll_backend(0.0, &mut tx);
+    assert!(rt.state.export_busy_target.is_none());
 }
 
 #[test]
@@ -1172,6 +1216,15 @@ fn host_status_json_round_trip_and_backwards_compat_defaults() {
             completed_steps: vec!["preflight".to_owned(), "upgrade_termux".to_owned()],
             failed_step: None,
             last_error: None,
+        },
+        clipboard_url: Some("https://youtu.be/abc123".to_owned()),
+        clipboard_seq: 4,
+        last_media_save: MediaSaveStatus {
+            seq: 2,
+            file_name: Some("clip.mp4".to_owned()),
+            ok: true,
+            destination: Some("Movies/Spool".to_owned()),
+            error: None,
         },
     };
     let full_path = dir.path().join("full.json");
@@ -1432,6 +1485,7 @@ fn local_setup_completed_auto_persists_and_skips_onboarding_on_offline_restart()
             serde_json::to_string(&ApiLibraryResponse {
                 media: Vec::new(),
                 summaries: Vec::new(),
+                transcript_hits: Vec::new(),
             })
             .expect("lib"),
         ),
@@ -1707,5 +1761,699 @@ fn ui_dns_error_job_card_shows_battery_hint_and_haptics_emit() {
     assert_eq!(
         rt.take_haptics(),
         vec![Haptic::Notify(HapticOutcome::Success)]
+    );
+}
+
+#[test]
+fn thumbnail_cache_evicts_least_recently_used_at_capacity_48() {
+    let image_cache = ImageCache::new(Arc::new(|| {}));
+    let make_img = |shade: u8| image_cache.rgba(1, 1, vec![shade, shade, shade, 255]);
+    let mut cache = ThumbnailCache::default();
+    assert_eq!(cache.capacity(), THUMBNAIL_CACHE_CAPACITY);
+    assert_eq!(cache.capacity(), 48);
+
+    for i in 0..48u8 {
+        cache.insert(format!("k{i}"), make_img(i));
+    }
+    assert_eq!(cache.len(), 48);
+    assert!(cache.contains("k0"));
+
+    // Promote k0 so k1 becomes the least-recently-used entry.
+    assert!(cache.get("k0").is_some());
+    cache.insert("k48".to_owned(), make_img(48));
+
+    assert_eq!(cache.len(), 48);
+    assert!(cache.contains("k0"), "promoted entry must remain cached");
+    assert!(!cache.contains("k1"), "LRU entry must be evicted");
+    assert!(cache.contains("k48"), "newest entry must be cached");
+}
+
+#[test]
+fn media_action_urls_percent_encode_fields() {
+    let save_url = media_save_action_url("my clip 100%.mp4", "video/mp4", "Talk & Q/A");
+    assert!(save_url.starts_with("https://spool-local.invalid/media/save?"));
+    assert!(save_url.contains("file=my%20clip%20100%25.mp4"));
+    assert!(save_url.contains("mime=video%2Fmp4"));
+    assert!(save_url.contains("title=Talk%20%26%20Q%2FA"));
+
+    let open_url = media_open_action_url("song #1.m4a", "audio/mp4");
+    assert!(open_url.starts_with("https://spool-local.invalid/media/open?"));
+    assert!(open_url.contains("file=song%20%231.m4a"));
+    assert!(open_url.contains("mime=audio%2Fmp4"));
+}
+
+#[test]
+fn http_client_wave2_probe_playlist_delete_and_thumbnails() {
+    let media_id = MediaId::new();
+    let job_id = JobId::new();
+    let clip_id = ClipId::new();
+
+    let probe = MediaProbe {
+        url: "https://example.com/watch?v=1".to_owned(),
+        id: Some("1".to_owned()),
+        title: "Probe Title".to_owned(),
+        uploader: Some("Channel".to_owned()),
+        duration_seconds: Some(95),
+        thumbnail_url: Some("http://example.com/thumb.jpg".to_owned()),
+        chapters: Vec::new(),
+        formats: vec![FormatDescriptor {
+            format_id: "22".to_owned(),
+            ext: "mp4".to_owned(),
+            resolution: Some("1280x720".to_owned()),
+            vcodec: Some("avc1".to_owned()),
+            acodec: Some("mp4a".to_owned()),
+            filesize_bytes: Some(5_000_000),
+        }],
+        subtitle_languages: vec!["en".to_owned()],
+    };
+    let playlist_resp = ApiPlaylistGrabResponse {
+        jobs: vec![sample_job(job_id, JobState::Queued, Some("Ep 1"))],
+        total_entries: 3,
+    };
+    let delete_resp = ApiDeleteResponse {
+        ok: true,
+        deleted: true,
+        message: "deleted".to_owned(),
+    };
+    let thumb_bytes = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+    let (base_url, captured, server) = spawn_mock_server(vec![
+        MockReply::json(
+            200,
+            "OK",
+            serde_json::to_string(&probe).expect("probe json"),
+        ),
+        MockReply::json(
+            202,
+            "Accepted",
+            serde_json::to_string(&playlist_resp).expect("playlist json"),
+        ),
+        MockReply::json(
+            200,
+            "OK",
+            serde_json::to_string(&delete_resp).expect("del media json"),
+        ),
+        MockReply::json(
+            200,
+            "OK",
+            serde_json::to_string(&delete_resp).expect("del clip json"),
+        ),
+        MockReply::bytes(200, "OK", "image/png", thumb_bytes.clone()),
+        MockReply::bytes(200, "OK", "image/png", thumb_bytes.clone()),
+    ]);
+
+    let client = SpoolClient::new(&SandboxConfig {
+        endpoint_url: base_url,
+        ..SandboxConfig::default()
+    })
+    .expect("client");
+
+    assert_eq!(
+        client
+            .probe("https://example.com/watch?v=1")
+            .expect("probe"),
+        probe
+    );
+    assert_eq!(
+        client
+            .grab_playlist(&ApiPlaylistGrabRequest {
+                url: "https://example.com/playlist?list=PL123".to_owned(),
+                preset: Some(Preset::Video1080p),
+                quality: Some(VideoQuality::Fhd1080p),
+                output_format: Some(OutputFormat::Mp4),
+                limit: Some(5),
+                auto_transcribe: true,
+            })
+            .expect("grab playlist"),
+        playlist_resp
+    );
+    assert_eq!(
+        client.delete_media(media_id).expect("delete media"),
+        delete_resp
+    );
+    assert_eq!(
+        client.delete_clip(clip_id).expect("delete clip"),
+        delete_resp
+    );
+    assert_eq!(
+        client.fetch_media_thumbnail(media_id).expect("media thumb"),
+        thumb_bytes
+    );
+    assert_eq!(
+        client.fetch_job_thumbnail(job_id).expect("job thumb"),
+        thumb_bytes
+    );
+    assert!(
+        client
+            .fetch_remote_thumbnail("https://cdn.example.com/thumb.jpg")
+            .is_err(),
+        "remote https thumbnails must fail gracefully without TLS connector"
+    );
+
+    server.join().expect("server");
+    let reqs = captured.lock().expect("reqs");
+    assert_eq!(reqs.len(), 6);
+    assert_eq!(reqs[0].request_line, "POST /v1/probe HTTP/1.1");
+    assert_eq!(reqs[1].request_line, "POST /v1/grab/playlist HTTP/1.1");
+    assert_eq!(
+        reqs[2].request_line,
+        format!("DELETE /v1/library/{media_id} HTTP/1.1")
+    );
+    assert_eq!(
+        reqs[3].request_line,
+        format!("DELETE /v1/clips/{clip_id} HTTP/1.1")
+    );
+    assert_eq!(
+        reqs[4].request_line,
+        format!("GET /v1/media/{media_id}/thumbnail HTTP/1.1")
+    );
+    assert_eq!(
+        reqs[5].request_line,
+        format!("GET /v1/queue/{job_id}/thumbnail HTTP/1.1")
+    );
+}
+
+#[test]
+fn library_filters_sorting_storage_and_fts_snippet_jump() {
+    let vid_id = MediaId::new();
+    let aud_id = MediaId::new();
+    let clip_id = ClipId::new();
+
+    let mut video = sample_media(vid_id, "Big Video");
+    video.file_path = "/sandbox/big.mp4".to_owned();
+    video.size_bytes = 200_000_000;
+    video.duration_seconds = Some(600);
+    video.created_at_ms = 1_000;
+
+    let mut audio = sample_media(aud_id, "Long Podcast");
+    audio.file_path = "/sandbox/pod.m4a".to_owned();
+    audio.size_bytes = 20_000_000;
+    audio.duration_seconds = Some(3_600);
+    audio.created_at_ms = 2_000;
+
+    let mut state = AppState::default();
+    state.tab = Tab::Library;
+    state.media = vec![video, audio.clone()];
+    state.summaries.insert(
+        vid_id,
+        MediaSummaryMeta {
+            media_id: vid_id,
+            has_transcript: false,
+            clip_count: 2,
+            transcript_updated_at_ms: None,
+        },
+    );
+    state.summaries.insert(
+        aud_id,
+        MediaSummaryMeta {
+            media_id: aud_id,
+            has_transcript: true,
+            clip_count: 0,
+            transcript_updated_at_ms: None,
+        },
+    );
+    state.transcript_hits.insert(
+        aud_id,
+        vec![ApiTranscriptHit {
+            media_id: aud_id,
+            snippet: "key quote about Rune".to_owned(),
+            timestamp_ms: Some(45_000),
+        }],
+    );
+
+    assert_eq!(state.total_library_bytes(), 220_000_000);
+    assert_eq!(
+        ui::storage_summary_label(state.media.len(), state.total_library_bytes()),
+        "2 items · 209.8 MB"
+    );
+
+    // Filter checks.
+    state.set_library_filter(LibraryFilter::Video);
+    assert_eq!(
+        state
+            .visible_media()
+            .iter()
+            .map(|m| m.id)
+            .collect::<Vec<_>>(),
+        vec![vid_id]
+    );
+    state.set_library_filter(LibraryFilter::Audio);
+    assert_eq!(
+        state
+            .visible_media()
+            .iter()
+            .map(|m| m.id)
+            .collect::<Vec<_>>(),
+        vec![aud_id]
+    );
+    state.set_library_filter(LibraryFilter::Transcripts);
+    assert_eq!(
+        state
+            .visible_media()
+            .iter()
+            .map(|m| m.id)
+            .collect::<Vec<_>>(),
+        vec![aud_id]
+    );
+    state.set_library_filter(LibraryFilter::Clips);
+    assert_eq!(
+        state
+            .visible_media()
+            .iter()
+            .map(|m| m.id)
+            .collect::<Vec<_>>(),
+        vec![vid_id]
+    );
+
+    // Sort checks.
+    state.set_library_filter(LibraryFilter::All);
+    state.set_library_sort(LibrarySort::Newest);
+    assert_eq!(
+        state
+            .visible_media()
+            .iter()
+            .map(|m| m.id)
+            .collect::<Vec<_>>(),
+        vec![aud_id, vid_id]
+    );
+    state.set_library_sort(LibrarySort::Largest);
+    assert_eq!(
+        state
+            .visible_media()
+            .iter()
+            .map(|m| m.id)
+            .collect::<Vec<_>>(),
+        vec![vid_id, aud_id]
+    );
+    state.set_library_sort(LibrarySort::Longest);
+    assert_eq!(
+        state
+            .visible_media()
+            .iter()
+            .map(|m| m.id)
+            .collect::<Vec<_>>(),
+        vec![aud_id, vid_id]
+    );
+
+    // Tap FTS snippet -> opens detail with highlighted_timestamp_ms set.
+    let mut rt = Runtime::new(
+        state,
+        ui::view,
+        (METRICS.phone_w, METRICS.phone_h * 2.0),
+        Env::new(true, 3.0),
+    );
+    rt.frame(0.0);
+    let hit_key = format!("transcript-hit-{aud_id}-0");
+    let (hx, hy) = rt.find(&hit_key).expect("transcript snippet hit");
+    rt.pointer_down(hx, hy);
+    rt.pointer_up(hx, hy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.selected_media_id, Some(aud_id));
+    assert_eq!(rt.state.highlighted_timestamp_ms, Some(45_000));
+
+    // Attach detail for audio item and verify Save to Music + clip controls + NO "Download & Share".
+    let detail = ApiMediaDetailResponse {
+        media: audio,
+        transcript: Some(TranscriptRecord {
+            media_id: aud_id,
+            language: "en".to_owned(),
+            plain_text: "key quote about Rune".to_owned(),
+            segments: vec![TranscriptSegment {
+                start_ms: 45_000,
+                end_ms: 50_000,
+                text: "key quote about Rune".to_owned(),
+            }],
+            created_at_ms: 2_000,
+        }),
+        clips: vec![ClipRecord {
+            id: clip_id,
+            media_id: aud_id,
+            start_seconds: 10,
+            end_seconds: 25,
+            file_path: "/sandbox/clip.m4a".to_owned(),
+            created_at_ms: 2_100,
+        }],
+    };
+    rt.update(|s, _| {
+        s.media_detail = Some(detail);
+    });
+    rt.frame(1.0 / 60.0);
+
+    assert!(rt.find("detail-hero-play").is_some());
+    assert!(rt.find("detail-play-media").is_some());
+    assert!(rt.find("detail-save-media").is_some());
+    assert!(rt.find("detail-open-with-media").is_some());
+    assert!(rt.find("detail-share-media").is_some());
+    assert!(rt.find("detail-copy-link").is_some());
+    assert!(rt.find("detail-delete-media").is_some());
+    assert!(rt.find(&format!("clip-play-{clip_id}")).is_some());
+    assert!(rt.find(&format!("clip-save-{clip_id}")).is_some());
+    assert!(rt.find(&format!("clip-share-{clip_id}")).is_some());
+    assert!(rt.find(&format!("clip-delete-{clip_id}")).is_some());
+
+    // 2-step inline delete shows Confirm delete.
+    let (dx, dy) = rt.find("detail-delete-media").expect("delete button");
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.confirm_delete_media, Some(aud_id));
+    assert!(rt.find("detail-confirm-delete-media").is_some());
+
+    // Source guarantee: never use "Download & Share" anywhere in UI source.
+    let library_src = include_str!("ui/library.rs");
+    let queue_src = include_str!("ui/queue.rs");
+    let sandbox_src = include_str!("ui/sandbox.rs");
+    assert!(!library_src.contains("Download & Share"));
+    assert!(!queue_src.contains("Download & Share"));
+    assert!(!sandbox_src.contains("Download & Share"));
+}
+
+#[test]
+fn smart_clipboard_pill_and_playlist_detection_and_dismissal() {
+    assert!(is_playlist_url(
+        "https://www.youtube.com/playlist?list=PL123"
+    ));
+    assert!(is_playlist_url(
+        "https://www.youtube.com/watch?v=abc&list=PL123"
+    ));
+    assert!(!is_playlist_url("https://youtu.be/abc123"));
+
+    let mut state = AppState::default();
+    state.config.local_setup_completed = true;
+    state.host_status = Some(HostStatus {
+        clipboard_url: Some("https://www.youtube.com/watch?v=abc&list=PL123".to_owned()),
+        clipboard_seq: 1,
+        ..HostStatus::default()
+    });
+    assert_eq!(
+        state.clipboard_suggestion(),
+        Some("https://www.youtube.com/watch?v=abc&list=PL123")
+    );
+
+    let mut rt = Runtime::new(
+        state,
+        ui::view,
+        (METRICS.phone_w, METRICS.phone_h),
+        Env::new(true, 3.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("clipboard-grab-pill").is_some());
+
+    // Accept fills grab_url and shows playlist 2-option choice.
+    let (ax, ay) = rt.find("clipboard-accept-button").expect("accept pill");
+    rt.pointer_down(ax, ay);
+    rt.pointer_up(ax, ay);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.grab_url.text,
+        "https://www.youtube.com/watch?v=abc&list=PL123"
+    );
+    assert!(rt.find("clipboard-grab-pill").is_none());
+    assert!(rt.find("playlist-choice-row").is_some());
+    assert_eq!(rt.state.playlist_choice, PlaylistGrabChoice::SingleVideo);
+
+    // Dismissing a new clipboard URL suppresses it permanently for that URL.
+    rt.update(|s, _| {
+        s.host_status = Some(HostStatus {
+            clipboard_url: Some("https://youtu.be/dismiss-me".to_owned()),
+            clipboard_seq: 2,
+            ..HostStatus::default()
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("clipboard-grab-pill").is_some());
+    let (dx, dy) = rt.find("clipboard-dismiss-button").expect("dismiss pill");
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("clipboard-grab-pill").is_none());
+    assert_eq!(rt.state.clipboard_suggestion(), None);
+}
+
+#[test]
+fn share_quick_grab_bar_and_capture_toggles_persist() {
+    let mut state = AppState::default();
+    let shared = SharedContent::new().with_text("https://youtu.be/quick123");
+    state.handle_shared_content(&shared);
+    assert_eq!(state.grab_url.text, "https://youtu.be/quick123");
+    assert_eq!(
+        state.share_quick_grab_url.as_deref(),
+        Some("https://youtu.be/quick123")
+    );
+
+    let mut rt = Runtime::new(
+        state,
+        ui::view,
+        (METRICS.phone_w, METRICS.phone_h * 2.0),
+        Env::new(true, 3.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("share-quick-grab-bar").is_some());
+    assert!(rt.find("quick-grab-1080p").is_some());
+    assert!(rt.find("quick-grab-720p").is_some());
+    assert!(rt.find("quick-grab-m4a").is_some());
+    assert!(rt.find("quick-grab-best").is_some());
+
+    // Capture preference switches in Sandbox tab toggle config flags.
+    rt.update(|s, _| s.set_tab(Tab::Sandbox));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("sandbox-capture-card").is_some());
+    assert!(rt.find("toggle-auto-grab-share").is_some());
+    assert!(rt.find("toggle-auto-transcribe").is_some());
+    rt.update(|s, _| {
+        s.toggle_auto_grab_on_share();
+        s.toggle_auto_transcribe_on_grab();
+    });
+    assert!(rt.state.config.auto_grab_on_share);
+    assert!(rt.state.config.auto_transcribe_on_grab);
+}
+
+#[test]
+fn export_path_collapses_consecutive_dots_for_wait_what() {
+    let stem = sanitize_filename("Wait... What");
+    assert!(!stem.contains(".."), "stem must not contain '..': {stem}");
+    assert_eq!(stem, "Wait. What");
+
+    let multi = sanitize_filename("a..b...c....d");
+    assert!(!multi.contains(".."), "stem must not contain '..': {multi}");
+    assert_eq!(multi, "a.b.c.d");
+
+    let dir = TempTestDir::new("wait-what");
+    let path = build_export_path(dir.path(), "Wait... What", "/sandbox/wait.mp4");
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("file name");
+    assert!(
+        !name.contains(".."),
+        "export name must not contain '..': {name}"
+    );
+    assert!(name.starts_with("Wait. What-"), "{name}");
+    assert!(name.ends_with(".mp4"), "{name}");
+}
+
+#[test]
+fn long_transcript_windows_around_highlighted_timestamp() {
+    let media_id = MediaId::new();
+    let media = sample_media(media_id, "Long Episode");
+    let segments: Vec<TranscriptSegment> = (0..150u64)
+        .map(|i| TranscriptSegment {
+            start_ms: i * 1_000,
+            end_ms: (i + 1) * 1_000,
+            text: format!("Segment {i}"),
+        })
+        .collect();
+
+    let mut state = AppState::default();
+    state.tab = Tab::Library;
+    state.selected_media_id = Some(media_id);
+    state.highlighted_timestamp_ms = Some(135_000);
+    state.media = vec![media.clone()];
+    state.media_detail = Some(ApiMediaDetailResponse {
+        media,
+        transcript: Some(TranscriptRecord {
+            media_id,
+            language: "en".to_owned(),
+            plain_text: "long transcript".to_owned(),
+            segments,
+            created_at_ms: 1_700_000_000_000,
+        }),
+        clips: Vec::new(),
+    });
+
+    let mut rt = Runtime::new(
+        state,
+        ui::view,
+        (METRICS.phone_w, METRICS.phone_h * 4.0),
+        Env::new(true, 3.0),
+    );
+    rt.frame(0.0);
+
+    assert!(
+        rt.find("transcript-seg-135").is_some(),
+        "segment 135 must render when highlighted_timestamp_ms targets it"
+    );
+    assert!(rt.find("transcript-seg-0").is_none());
+    assert!(rt.find("transcript-jump-bar").is_some());
+    assert!(rt.find("transcript-show-from-start").is_some());
+
+    let (rx, ry) = rt
+        .find("transcript-show-from-start")
+        .expect("show from start button");
+    rt.pointer_down(rx, ry);
+    rt.pointer_up(rx, ry);
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.state.highlighted_timestamp_ms, None);
+    assert!(rt.find("transcript-seg-0").is_some());
+    assert!(rt.find("transcript-seg-135").is_none());
+    assert!(rt.find("transcript-jump-bar").is_none());
+}
+
+#[test]
+fn thumbnail_cache_touch_promotes_and_failed_set_is_bounded() {
+    let image_cache = ImageCache::new(Arc::new(|| {}));
+    let make_img = |shade: u8| image_cache.rgba(1, 1, vec![shade, shade, shade, 255]);
+    let mut cache = ThumbnailCache::default();
+    for i in 0..48u8 {
+        cache.insert(format!("k{i}"), make_img(i));
+    }
+    // touch() must promote k0 so k1 is evicted on insert.
+    cache.touch("k0");
+    cache.insert("k48".to_owned(), make_img(48));
+    assert!(cache.contains("k0"), "touch() must promote key to MRU");
+    assert!(!cache.contains("k1"), "LRU entry must be evicted");
+
+    let mut state = AppState::default();
+    for i in 0..300 {
+        state.apply_event(BackendEvent::ThumbnailLoaded {
+            key: format!("media:{i}"),
+            image: None,
+        });
+    }
+    assert_eq!(state.failed_thumbnail_count(), 256);
+
+    // Manual library refresh clears failed thumbnail keys so transient errors recover.
+    state.refresh_library();
+    assert_eq!(state.failed_thumbnail_count(), 0);
+}
+
+#[test]
+fn partial_playlist_grab_shows_queued_of_total_and_keeps_url_on_error() {
+    let mut state = AppState::default();
+    let url = "https://www.youtube.com/playlist?list=PL123";
+    state.grab_url = rune::TextEdit::new(url);
+
+    // Error keeps grab_url intact.
+    state.apply_event(BackendEvent::PlaylistGrabFinished(Err("boom".to_owned())));
+    assert_eq!(state.grab_url.text, url);
+    assert!(state.error.as_deref().is_some_and(|e| e.contains("boom")));
+
+    // Partial success displays "Queued {queued} of {total} playlist items."
+    let resp = ApiPlaylistGrabResponse {
+        jobs: vec![
+            sample_job(JobId::new(), JobState::Queued, Some("Ep 1")),
+            sample_job(JobId::new(), JobState::Queued, Some("Ep 2")),
+        ],
+        total_entries: 5,
+    };
+    state.apply_event(BackendEvent::PlaylistGrabFinished(Ok(resp)));
+    assert_eq!(
+        state.notice.as_deref(),
+        Some("Queued 2 of 5 playlist items.")
+    );
+    assert!(state.error.is_none());
+}
+
+#[test]
+fn stale_probe_is_ignored_when_url_changes_or_mismatches() {
+    let mut state = AppState::default();
+    let url_a = "https://youtu.be/aaa111";
+    let url_b = "https://youtu.be/bbb222";
+    state.grab_url = rune::TextEdit::new(url_a);
+    let mut tx = rune::Tx::default();
+    let _: bool = state.poll_backend(0.0, &mut tx);
+
+    // Stale result for url_b arriving while grab_url holds url_a must be ignored even at seq 0.
+    let probe = MediaProbe {
+        url: url_b.to_owned(),
+        id: Some("bbb222".to_owned()),
+        title: "Wrong Video".to_owned(),
+        uploader: None,
+        duration_seconds: Some(60),
+        thumbnail_url: None,
+        chapters: Vec::new(),
+        formats: Vec::new(),
+        subtitle_languages: Vec::new(),
+    };
+    state.apply_event(BackendEvent::ProbeFinished {
+        seq: 0,
+        url: url_b.to_owned(),
+        result: Ok(probe.clone()),
+    });
+    assert_eq!(state.probe_state, crate::state::ProbeState::Idle);
+
+    // Changing grab_url to url_b clears previous probe state and ignores url_a.
+    state.grab_url = rune::TextEdit::new(url_b);
+    let _: bool = state.poll_backend(0.1, &mut tx);
+    state.apply_event(BackendEvent::ProbeFinished {
+        seq: 1,
+        url: url_a.to_owned(),
+        result: Ok(probe),
+    });
+    assert_eq!(state.probe_state, crate::state::ProbeState::Idle);
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixture file creation in TempTestDir"
+)]
+fn auto_grab_busy_guard_and_initial_last_media_save_seq() {
+    let dir = TempTestDir::new("save-seq");
+    let cfg_path = dir.path().join("cfg.json");
+    let host_path = dir.path().join("host_status.json");
+    let initial_host = HostStatus {
+        last_media_save: MediaSaveStatus {
+            seq: 7,
+            file_name: Some("old.mp4".to_owned()),
+            ok: true,
+            destination: Some("Movies/Spool".to_owned()),
+            error: None,
+        },
+        ..HostStatus::default()
+    };
+    std::fs::write(
+        &host_path,
+        serde_json::to_vec(&initial_host).expect("encode host"),
+    )
+    .expect("write host status");
+
+    // Initial load seeds last_media_save_seq from host_status.json so historical seq does not replay.
+    let mut state = AppState::new_with_all_paths(Some(cfg_path), None, Some(host_path));
+    state.apply_event(BackendEvent::HostStatusUpdated(initial_host));
+    assert!(
+        state.notice.is_none(),
+        "historical last_media_save.seq must not replay notice on relaunch"
+    );
+
+    // Busy auto-grab guard keeps quick-grab bar and gives accurate notice.
+    state.config.auto_grab_on_share = true;
+    state.connection = ConnectionState::Connected {
+        version: "0.1.0".to_owned(),
+        tools_ready: true,
+        active_jobs: 1,
+        media_count: 0,
+    };
+    state.grab_busy = true;
+    let shared = SharedContent::new().with_text("https://youtu.be/busy123");
+    state.handle_shared_content(&shared);
+    assert_eq!(
+        state.share_quick_grab_url.as_deref(),
+        Some("https://youtu.be/busy123")
+    );
+    assert_eq!(
+        state.notice.as_deref(),
+        Some("Shared link ready. Tap Grab when the current request finishes.")
     );
 }

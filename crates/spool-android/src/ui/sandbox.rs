@@ -1,7 +1,7 @@
 //! Sandbox tab: endpoint URL, presets, bearer token, connection status, and tool health.
 
 use rune::{El, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, Divider, TextInput};
+use rune_kit::{Button, ButtonVariant, Divider, Switch, TextInput};
 use spool_protocol::ToolStatus;
 
 use crate::config::{
@@ -40,6 +40,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .child(status_banner(&state.connection, p))
         .child(connection_form(state, p))
         .child(appearance_card(state.config.appearance, p))
+        .child(capture_prefs_card(state, p))
         .child(Divider::horizontal().build(p.k))
         .child(tool_health_section(state, p))
         .child(setup_hint_card(p));
@@ -279,6 +280,65 @@ fn appearance_card(active: AppearanceMode, p: Paint) -> El {
         .border(METRICS.border_w, p.border())
         .child(text("Appearance").font(p.card_title()).color(p.text()))
         .child(chips)
+}
+
+fn capture_prefs_card(state: &AppState, p: Paint) -> El {
+    col()
+        .key("sandbox-capture-card")
+        .w_full()
+        .padding(METRICS.pad_card)
+        .gap(METRICS.gap_sm)
+        .radius(METRICS.radius_md)
+        .fill(p.bg_card())
+        .border(METRICS.border_w, p.border())
+        .child(text("Capture").font(p.card_title()).color(p.text()))
+        .child(preference_row(
+            "toggle-auto-grab-share",
+            "Auto-grab shared links",
+            "Queue incoming Android share links immediately when connected.",
+            state.config.auto_grab_on_share,
+            AppState::toggle_auto_grab_on_share,
+            p,
+        ))
+        .child(Divider::horizontal().build(p.k))
+        .child(preference_row(
+            "toggle-auto-transcribe",
+            "Auto-transcribe after grab",
+            "Ask the sandbox to fetch captions right after each download.",
+            state.config.auto_transcribe_on_grab,
+            AppState::toggle_auto_transcribe_on_grab,
+            p,
+        ))
+}
+
+fn preference_row(
+    key: &str,
+    label: &str,
+    description: &str,
+    checked: bool,
+    on_toggle: fn(&mut AppState),
+    p: Paint,
+) -> El {
+    row()
+        .w_full()
+        .items_center()
+        .gap(METRICS.gap_sm)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(METRICS.gap_xs)
+                .child(text(label).font(p.body()).color(p.text()))
+                .child(text(description).font(p.caption()).color(p.muted()).wrap()),
+        )
+        .child(
+            Switch::new(checked)
+                .label(label)
+                .hide_label()
+                .key(key)
+                .on_toggle(on_toggle)
+                .build(p.k),
+        )
 }
 
 fn tool_health_section(state: &AppState, p: Paint) -> El {

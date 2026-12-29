@@ -10,20 +10,27 @@ use rune_http::{BodyReader, Client, ClientConfig, Method, ProxyConfig, Request};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use spool_protocol::{
-    ApiClearQueueResponse, ApiClipRequest, ApiClipResponse, ApiDoctorResponse,
+    ApiClearQueueResponse, ApiClipRequest, ApiClipResponse, ApiDeleteResponse, ApiDoctorResponse,
     ApiDoctorUpdateResponse, ApiErrorBody, ApiGrabRequest, ApiHealthResponse, ApiJobResponse,
-    ApiLibraryResponse, ApiMediaDetailResponse, ApiQueueResponse, ApiShutdownResponse,
-    ApiTranscriptRequest, ApiTranscriptResponse, ClipId, JobId, MediaId,
+    ApiLibraryResponse, ApiMediaDetailResponse, ApiPlaylistGrabRequest, ApiPlaylistGrabResponse,
+    ApiProbeRequest, ApiQueueResponse, ApiShutdownResponse, ApiTranscriptRequest,
+    ApiTranscriptResponse, ClipId, JobId, MediaId, MediaProbe,
 };
 
+#[cfg(test)]
+pub(crate) use crate::config::percent_encode_query_value;
 use crate::config::{SandboxConfig, normalize_endpoint, normalize_token};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const FAST_TIMEOUT: Duration = Duration::from_secs(15);
+const THUMB_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(45);
 const SLOW_TIMEOUT: Duration = Duration::from_secs(180);
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(300);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_THUMBNAIL_BYTES: usize = 8 * 1024 * 1024;
+const MAX_REMOTE_THUMBNAIL_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 const USER_AGENT: &str = concat!("spool-android/", env!("CARGO_PKG_VERSION"));
@@ -67,6 +74,8 @@ pub(crate) struct SpoolClient {
     base_url: String,
     bearer_token: Option<String>,
     fast: Client,
+    thumb: Client,
+    probe: Client,
     slow: Client,
     update: Client,
     download: Client,
@@ -98,6 +107,22 @@ impl SpoolClient {
                 .proxy(ProxyConfig::None)
                 .user_agent(USER_AGENT),
         );
+        let thumb = Client::with_config(
+            ClientConfig::new()
+                .connect_timeout(Some(THUMB_TIMEOUT))
+                .header_timeout(Some(THUMB_TIMEOUT))
+                .timeout(Some(THUMB_TIMEOUT))
+                .proxy(ProxyConfig::None)
+                .user_agent(USER_AGENT),
+        );
+        let probe = Client::with_config(
+            ClientConfig::new()
+                .connect_timeout(Some(CONNECT_TIMEOUT))
+                .header_timeout(Some(PROBE_TIMEOUT))
+                .timeout(Some(PROBE_TIMEOUT))
+                .proxy(ProxyConfig::None)
+                .user_agent(USER_AGENT),
+        );
         let slow = Client::with_config(
             ClientConfig::new()
                 .connect_timeout(Some(CONNECT_TIMEOUT))
@@ -126,6 +151,8 @@ impl SpoolClient {
             base_url,
             bearer_token,
             fast,
+            thumb,
+            probe,
             slow,
             update,
             download,
@@ -160,9 +187,78 @@ impl SpoolClient {
         self.get_json(&path)
     }
 
+    /// Calls `POST /v1/probe`.
+    pub(crate) fn probe(&self, url: &str) -> Result<MediaProbe, ClientError> {
+        let req = ApiProbeRequest {
+            url: url.to_owned(),
+        };
+        self.post_json(&self.probe, "/v1/probe", &req)
+    }
+
     /// Calls `POST /v1/grab`.
     pub(crate) fn grab(&self, req: &ApiGrabRequest) -> Result<ApiJobResponse, ClientError> {
         self.post_json(&self.fast, "/v1/grab", req)
+    }
+
+    /// Calls `POST /v1/grab/playlist`.
+    pub(crate) fn grab_playlist(
+        &self,
+        req: &ApiPlaylistGrabRequest,
+    ) -> Result<ApiPlaylistGrabResponse, ClientError> {
+        self.post_json(&self.slow, "/v1/grab/playlist", req)
+    }
+
+    /// Calls `DELETE /v1/library/{id}`.
+    pub(crate) fn delete_media(&self, id: MediaId) -> Result<ApiDeleteResponse, ClientError> {
+        let path = format!("/v1/library/{id}");
+        let req = self.request(Method::Delete, &path);
+        Self::send_json(&self.fast, &req)
+    }
+
+    /// Calls `DELETE /v1/clips/{id}`.
+    pub(crate) fn delete_clip(&self, id: ClipId) -> Result<ApiDeleteResponse, ClientError> {
+        let path = format!("/v1/clips/{id}");
+        let req = self.request(Method::Delete, &path);
+        Self::send_json(&self.fast, &req)
+    }
+
+    /// Calls `GET /v1/media/{id}/thumbnail`, bounded to 8 MiB.
+    pub(crate) fn fetch_media_thumbnail(&self, id: MediaId) -> Result<Vec<u8>, ClientError> {
+        let path = format!("/v1/media/{id}/thumbnail");
+        let req = self.request_with_accept(Method::Get, &path, "image/*");
+        Self::send_bytes(&self.thumb, &req, MAX_THUMBNAIL_BYTES)
+    }
+
+    /// Calls `GET /v1/queue/{id}/thumbnail`, bounded to 8 MiB.
+    pub(crate) fn fetch_job_thumbnail(&self, id: JobId) -> Result<Vec<u8>, ClientError> {
+        let path = format!("/v1/queue/{id}/thumbnail");
+        let req = self.request_with_accept(Method::Get, &path, "image/*");
+        Self::send_bytes(&self.thumb, &req, MAX_THUMBNAIL_BYTES)
+    }
+
+    /// Fetches a remote probe preview thumbnail over plain `http://` (bounded to 4 MiB, 5s timeout).
+    ///
+    /// Returns a clean error for `https://` URLs because `rune-http` does not ship a built-in TLS
+    /// connector.
+    pub(crate) fn fetch_remote_thumbnail(&self, url: &str) -> Result<Vec<u8>, ClientError> {
+        let trimmed = url.trim();
+        let parsed = url::Url::parse(trimmed)
+            .map_err(|err| ClientError::InvalidConfig(format!("Invalid thumbnail URL: {err}")))?;
+        match parsed.scheme() {
+            "http" => {}
+            "https" => {
+                return Err(ClientError::InvalidConfig(
+                    "Remote HTTPS thumbnails are skipped without a TLS connector.".to_owned(),
+                ));
+            }
+            other => {
+                return Err(ClientError::InvalidConfig(format!(
+                    "Unsupported thumbnail URL scheme '{other}'."
+                )));
+            }
+        }
+        let req = Request::new(Method::Get, trimmed.to_owned()).header("Accept", "image/*");
+        Self::send_bytes(&self.thumb, &req, MAX_REMOTE_THUMBNAIL_BYTES)
     }
 
     /// Calls `POST /v1/queue/{id}/cancel`.
@@ -214,7 +310,7 @@ impl SpoolClient {
         let path = query.map(str::trim).filter(|q| !q.is_empty()).map_or_else(
             || format!("/v1/library?limit={limit}"),
             |q| {
-                let encoded = percent_encode_query_value(q);
+                let encoded = crate::config::percent_encode_query_value(q);
                 format!("/v1/library?q={encoded}&limit={limit}")
             },
         );
@@ -322,6 +418,32 @@ impl SpoolClient {
         serde_json::from_slice(&body)
             .map_err(|err| ClientError::Decode(format!("Invalid JSON from server: {err}")))
     }
+
+    fn send_bytes(
+        client: &Client,
+        req: &Request,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ClientError> {
+        let response = client
+            .send(req)
+            .map_err(|err| ClientError::Transport(err.to_string()))?;
+        let status = response.status();
+        let reason = response.reason().to_owned();
+        if let Some(len) = response.content_length()
+            && len > max_bytes as u64
+        {
+            return Err(ClientError::Transport(format!(
+                "Thumbnail exceeds {max_bytes} byte limit ({len} bytes)."
+            )));
+        }
+        let body = response
+            .read_to_end_limited(max_bytes)
+            .map_err(|err| ClientError::Transport(err.to_string()))?;
+        if !(200..300).contains(&status) {
+            return Err(decode_api_error(status, &reason, &body));
+        }
+        Ok(body)
+    }
 }
 
 fn decode_api_error(status: u16, reason: &str, body: &[u8]) -> ClientError {
@@ -413,23 +535,4 @@ fn stream_body_to_file(reader: &mut BodyReader, dest_path: &Path) -> Result<(), 
         drop(std::fs::remove_file(&tmp_path));
     }
     result
-}
-
-/// Percent-encodes a query-string parameter value per RFC 3986 unreserved characters.
-#[must_use]
-pub(crate) fn percent_encode_query_value(raw: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(raw.len());
-    for byte in raw.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            out.push('%');
-            let hi = usize::from(byte >> 4);
-            let lo = usize::from(byte & 0x0f);
-            out.push(char::from(HEX[hi]));
-            out.push(char::from(HEX[lo]));
-        }
-    }
-    out
 }

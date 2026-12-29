@@ -947,6 +947,34 @@ impl SpoolStore {
         }
     }
 
+    /// Deletes a single clip record by ID without deleting any files on disk.
+    ///
+    /// No event is emitted because [`EventKind`] has no `ClipDeleted` variant.
+    /// Returns `true` when a row was deleted.
+    pub fn delete_clip(&self, id: ClipId) -> Result<bool, StoreError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let affected = {
+            let mut stmt = tx.prepare_cached("DELETE FROM clips WHERE id = ?1")?;
+            stmt.execute([id.to_string()])?
+        };
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
+    /// Returns `true` when any `media_items` (`file_path` or `thumbnail_path`) or `clips`
+    /// (`file_path`) row still references `path`.
+    pub fn is_file_path_referenced(&self, path: &str) -> Result<bool, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT EXISTS(
+                 SELECT 1 FROM media_items WHERE file_path = ?1 OR thumbnail_path = ?1
+                 UNION ALL
+                 SELECT 1 FROM clips WHERE file_path = ?1
+             )",
+        )?;
+        let referenced: bool = stmt.query_row([path], |row| row.get(0))?;
+        Ok(referenced)
+    }
+
     /// Lists clips belonging to a media item ordered by start time.
     pub fn list_clips(&self, media_id: MediaId) -> Result<Vec<ClipRecord>, StoreError> {
         let mut stmt = self.conn.prepare_cached(
@@ -2341,6 +2369,98 @@ mod tests {
         assert!(store.list_clips(media.id).unwrap().is_empty());
         assert_eq!(store.get_transcript(media.id, None).unwrap(), None);
         assert!(store.search_transcripts("Cascade", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_clip_removes_only_target_row() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let media = sample_media("ClipOwner", 500);
+        store.insert_media(&media).unwrap();
+
+        let clip_a = ClipRecord {
+            id: ClipId::new(),
+            media_id: media.id,
+            start_seconds: 1,
+            end_seconds: 10,
+            file_path: "/tmp/clip-a.mp4".to_owned(),
+            created_at_ms: 510,
+        };
+        let clip_b = ClipRecord {
+            id: ClipId::new(),
+            media_id: media.id,
+            start_seconds: 11,
+            end_seconds: 20,
+            file_path: "/tmp/clip-b.mp4".to_owned(),
+            created_at_ms: 520,
+        };
+        store.insert_clip(&clip_a).unwrap();
+        store.insert_clip(&clip_b).unwrap();
+
+        assert!(store.delete_clip(clip_a.id).unwrap());
+        assert!(!store.delete_clip(clip_a.id).unwrap());
+        assert_eq!(store.get_clip(clip_a.id).unwrap(), None);
+        assert_eq!(store.get_clip(clip_b.id).unwrap(), Some(clip_b.clone()));
+        assert_eq!(store.list_clips(media.id).unwrap(), vec![clip_b]);
+        assert!(store.get_media(media.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn is_file_path_referenced_checks_media_thumbnails_and_clips() {
+        let store = SpoolStore::open_in_memory().unwrap();
+        let mut media = sample_media("RefOwner", 500);
+        media.file_path = "/tmp/shared-media.mp4".to_owned();
+        media.thumbnail_path = Some("/tmp/shared-thumb.jpg".to_owned());
+        store.insert_media(&media).unwrap();
+
+        let clip = ClipRecord {
+            id: ClipId::new(),
+            media_id: media.id,
+            start_seconds: 0,
+            end_seconds: 5,
+            file_path: "/tmp/shared-clip.mp4".to_owned(),
+            created_at_ms: 510,
+        };
+        store.insert_clip(&clip).unwrap();
+
+        assert!(
+            store
+                .is_file_path_referenced("/tmp/shared-media.mp4")
+                .unwrap()
+        );
+        assert!(
+            store
+                .is_file_path_referenced("/tmp/shared-thumb.jpg")
+                .unwrap()
+        );
+        assert!(
+            store
+                .is_file_path_referenced("/tmp/shared-clip.mp4")
+                .unwrap()
+        );
+        assert!(
+            !store
+                .is_file_path_referenced("/tmp/unreferenced.mp4")
+                .unwrap()
+        );
+
+        assert!(store.delete_clip(clip.id).unwrap());
+        assert!(
+            !store
+                .is_file_path_referenced("/tmp/shared-clip.mp4")
+                .unwrap()
+        );
+
+        assert!(store.delete_media(media.id).unwrap());
+        assert!(
+            !store
+                .is_file_path_referenced("/tmp/shared-media.mp4")
+                .unwrap()
+        );
+        assert!(
+            !store
+                .is_file_path_referenced("/tmp/shared-thumb.jpg")
+                .unwrap()
+        );
     }
 
     #[test]

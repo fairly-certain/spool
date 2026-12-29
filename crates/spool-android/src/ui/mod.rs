@@ -8,7 +8,9 @@ mod sandbox;
 
 use std::fmt::Write as _;
 
-use rune::{Cx, El, Icon, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
+use rune::{
+    Cx, El, Icon, Image, Key, KeyEvent, ScrollSpec, SurfaceFit, Tx, col, el, icon, row, text,
+};
 use rune_kit::{Divider, StateColors};
 
 use crate::state::{AppState, ConnectionState, Tab};
@@ -290,6 +292,88 @@ pub(crate) fn connection_pill(conn: &ConnectionState, p: Paint) -> El {
                 .fill(colors.icon),
         )
         .child(text(label).font(p.chip_text()).color(colors.fg))
+}
+
+/// Rounded 16:9 thumbnail preview with cover fit, audio/video fallback icon, and optional
+/// bottom-right duration pill overlay.
+pub(crate) fn thumbnail_box(
+    image: Option<&Image>,
+    width: f32,
+    height: f32,
+    is_audio: bool,
+    duration_secs: Option<u64>,
+    p: Paint,
+) -> El {
+    let mut box_el = col()
+        .w(width)
+        .h(height)
+        .shrink_by(0.0)
+        .radius(METRICS.radius_sm)
+        .fill(p.bg_elevated())
+        .border(METRICS.border_w, p.border());
+
+    if let Some(img) = image {
+        box_el = box_el
+            .clip_rounded(METRICS.radius_sm)
+            .pixels_fit(img.pixels(), SurfaceFit::Fill);
+        if let Some(dur) = duration_secs {
+            box_el = box_el
+                .justify_end()
+                .items_end()
+                .padding(METRICS.badge_overlay_pad)
+                .child(duration_badge(dur, p));
+        }
+        return box_el;
+    }
+
+    let fallback = if is_audio {
+        &icons::MUSIC
+    } else {
+        &icons::FILM
+    };
+    if let Some(dur) = duration_secs {
+        box_el
+            .justify_between()
+            .child(el().h(METRICS.badge_overlay_pad))
+            .child(
+                row()
+                    .w_full()
+                    .justify_center()
+                    .child(icon(fallback, METRICS.icon_md).color(p.muted())),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .justify_end()
+                    .pr(METRICS.badge_overlay_pad)
+                    .pb(METRICS.badge_overlay_pad)
+                    .child(duration_badge(dur, p)),
+            )
+    } else {
+        box_el
+            .items_center()
+            .justify_center()
+            .child(icon(fallback, METRICS.icon_md).color(p.muted()))
+    }
+}
+
+pub(crate) fn duration_badge(seconds: u64, p: Paint) -> El {
+    row()
+        .h_fit()
+        .px(METRICS.pad_pill_x)
+        .py(METRICS.pad_pill_y)
+        .radius(METRICS.radius_sm)
+        .fill(Paint::overlay_scrim())
+        .child(
+            text(format_duration(seconds))
+                .font(p.chip_text())
+                .color(Paint::overlay_fg()),
+        )
+}
+
+pub(crate) fn storage_summary_label(count: usize, total_bytes: u64) -> String {
+    let noun = if count == 1 { "item" } else { "items" };
+    format!("{count} {noun} · {}", format_bytes(total_bytes))
 }
 
 pub(crate) fn format_duration(seconds: u64) -> String {

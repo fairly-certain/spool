@@ -1,6 +1,8 @@
 package dev.fairlycertain.spool
 
 import android.content.ActivityNotFoundException
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -15,6 +17,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import dev.rune.RuneActivity
+import java.net.URI
+import java.util.Locale
 
 /**
  * Spool Android host Activity extending [RuneActivity].
@@ -55,6 +59,23 @@ class SpoolActivity : RuneActivity() {
             }, "spool-resume-check").start()
         } else {
             TermuxBootstrapManager.refreshLocalPortStatusAsync(this)
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        clearClipboardUrl()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        clearClipboardUrl()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            inspectClipboardForUrl()
         }
     }
 
@@ -169,6 +190,18 @@ class SpoolActivity : RuneActivity() {
             "/termux/probe" -> triggerProbe()
             "/termux/bootstrap" -> triggerBootstrap(uri.getQueryParameter("step"))
             "/termux/start" -> requestStartTermuxSandbox()
+            "/media/save" -> SpoolMediaActions.saveExportToMediaStore(
+                context = this,
+                fileParam = uri.getQueryParameter("file"),
+                titleParam = uri.getQueryParameter("title"),
+                mimeParam = uri.getQueryParameter("mime"),
+            )
+            "/media/open" -> SpoolMediaActions.openExportWithChooser(
+                context = this,
+                fileParam = uri.getQueryParameter("file"),
+                mimeParam = uri.getQueryParameter("mime"),
+                launch = { chooser -> super.startActivity(chooser) },
+            )
             else -> return false
         }
         return true
@@ -341,6 +374,62 @@ class SpoolActivity : RuneActivity() {
         }
     }
 
+    private fun clearClipboardUrl() {
+        if (TermuxHostStatusStore.snapshot().clipboardUrl == null) {
+            return
+        }
+        TermuxHostStatusStore.update(applicationContext) { prev ->
+            if (prev.clipboardUrl == null) prev else prev.copy(clipboardUrl = null)
+        }
+    }
+
+    private fun inspectClipboardForUrl() {
+        val extracted = try {
+            val clipboard = getSystemService(ClipboardManager::class.java)
+            val description = clipboard?.primaryClipDescription
+            if (description?.extras?.getBoolean(EXTRA_IS_SENSITIVE, false) == true) {
+                clearClipboardUrl()
+                return
+            }
+            val hasText = description != null && (
+                description.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN) ||
+                    description.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML)
+                )
+            if (!hasText) {
+                null
+            } else {
+                val clip = clipboard.primaryClip
+                val text = if (clip != null && clip.itemCount > 0) {
+                    clip.getItemAt(0)?.text?.toString()
+                } else {
+                    null
+                }
+                extractClipboardUrl(text)
+            }
+        } catch (_: SecurityException) {
+            null
+        } catch (_: Exception) {
+            null
+        }
+
+        val current = TermuxHostStatusStore.snapshot().clipboardUrl
+        if (extracted == current) {
+            return
+        }
+        TermuxHostStatusStore.update(applicationContext) { prev ->
+            if (extracted == prev.clipboardUrl) {
+                prev
+            } else if (extracted != null) {
+                prev.copy(
+                    clipboardUrl = extracted,
+                    clipboardSeq = prev.clipboardSeq + 1L,
+                )
+            } else {
+                prev.copy(clipboardUrl = null)
+            }
+        }
+    }
+
     private fun showToast(message: String) {
         Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     }
@@ -364,5 +453,70 @@ class SpoolActivity : RuneActivity() {
         private const val SPLASH_ICON_DP = 72f
         private const val SPLASH_LABEL_SP = 18f
         private const val SPLASH_LABEL_TOP_MARGIN_DP = 16f
+
+        // Matches ClipDescription.EXTRA_IS_SENSITIVE (API 33+) and AndroidX compat key.
+        private const val EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
+        private const val MAX_CLIPBOARD_SCAN_CHARS = 8192
+        private const val MAX_CLIPBOARD_URL_CHARS = 512
+        private val CLIPBOARD_URL_REGEX =
+            Regex("https?://[^\\s<>\"'\\u0000-\\u001f\\u007f]+", RegexOption.IGNORE_CASE)
+
+        internal fun extractClipboardUrl(raw: String?): String? {
+            if (raw.isNullOrBlank()) {
+                return null
+            }
+            val bounded = if (raw.length > MAX_CLIPBOARD_SCAN_CHARS) {
+                raw.substring(0, MAX_CLIPBOARD_SCAN_CHARS)
+            } else {
+                raw
+            }
+            val match = CLIPBOARD_URL_REGEX.find(bounded) ?: return null
+            var candidate = match.value
+            val fragmentIndex = candidate.indexOf('#')
+            if (fragmentIndex >= 0) {
+                candidate = candidate.substring(0, fragmentIndex)
+            }
+            while (candidate.isNotEmpty()) {
+                val last = candidate[candidate.length - 1]
+                val strip = when (last) {
+                    '.', ',', ';', '!', '?' -> true
+                    ')' -> candidate.count { it == ')' } > candidate.count { it == '(' }
+                    ']' -> candidate.count { it == ']' } > candidate.count { it == '[' }
+                    '}' -> candidate.count { it == '}' } > candidate.count { it == '{' }
+                    else -> false
+                }
+                if (!strip) break
+                candidate = candidate.substring(0, candidate.length - 1)
+            }
+            if (candidate.isEmpty() || candidate.length > MAX_CLIPBOARD_URL_CHARS) {
+                return null
+            }
+            if (candidate.contains('\\')) {
+                return null
+            }
+            return try {
+                val parsed = URI(candidate)
+                val scheme = parsed.scheme?.lowercase(Locale.ROOT) ?: return null
+                if (scheme != "http" && scheme != "https") {
+                    return null
+                }
+                if (!parsed.rawUserInfo.isNullOrEmpty() || parsed.rawAuthority?.contains('@') == true) {
+                    return null
+                }
+                val host = parsed.host?.trim() ?: return null
+                if (host.isEmpty() || host.startsWith('.') || host.endsWith('.')) {
+                    return null
+                }
+                val looksValidHost = host.contains('.') ||
+                    host.equals("localhost", ignoreCase = true) ||
+                    (host.startsWith('[') && host.endsWith(']'))
+                if (!looksValidHost) {
+                    return null
+                }
+                candidate
+            } catch (_: Exception) {
+                null
+            }
+        }
     }
 }

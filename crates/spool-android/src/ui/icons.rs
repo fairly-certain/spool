@@ -61,3 +61,51 @@ pub(crate) static CHECK: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M3.25 8.5L6.5 11.75L12.75 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
+
+pub(crate) static PLAY: Icon = Icon {
+    name: "spa-play",
+    view: 16.0,
+    body: r#"<path d="M4.5 3L12.75 8L4.5 13V3Z" fill="currentColor" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/>"#,
+};
+
+pub(crate) static SAVE: Icon = Icon {
+    name: "spa-save",
+    view: 16.0,
+    body: r#"<path d="M8 2.25V9.75M5 6.75L8 9.75L11 6.75M3 12.75H13" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub(crate) static OPEN_EXTERNAL: Icon = Icon {
+    name: "spa-open-external",
+    view: 16.0,
+    body: r#"<path d="M9.5 2.5H13.5V6.5M13.25 2.75L7 9M12.5 9.25V12.25C12.5 12.8 12.05 13.25 11.5 13.25H3.75C3.2 13.25 2.75 12.8 2.75 12.25V4.5C2.75 3.95 3.2 3.5 3.75 3.5H6.75" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub(crate) static TRASH: Icon = Icon {
+    name: "spa-trash",
+    view: 16.0,
+    body: r#"<path d="M2.75 4.25H13.25M6 4.25V2.75H10V4.25M4.5 4.25L5 13C5 13.3 5.25 13.5 5.5 13.5H10.5C10.75 13.5 11 13.3 11 13L11.5 4.25" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub(crate) static FILM: Icon = Icon {
+    name: "spa-film",
+    view: 16.0,
+    body: r#"<rect x="2" y="3" width="12" height="10" rx="1.4" stroke="currentColor" stroke-width="1.35" fill="none"/><path d="M5 3V13M11 3V13M2 6.5H5M2 9.5H5M11 6.5H14M11 9.5H14" stroke="currentColor" stroke-width="1.2" fill="none"/>"#,
+};
+
+pub(crate) static MUSIC: Icon = Icon {
+    name: "spa-music",
+    view: 16.0,
+    body: r#"<path d="M6.25 11.25V4L12.75 2.75V10" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="4.5" cy="11.25" r="1.75" stroke="currentColor" stroke-width="1.35" fill="none"/><circle cx="11" cy="10" r="1.75" stroke="currentColor" stroke-width="1.35" fill="none"/>"#,
+};
+
+pub(crate) static LINK: Icon = Icon {
+    name: "spa-link",
+    view: 16.0,
+    body: r#"<path d="M6.5 9.5L9.5 6.5M5.75 7.25L4.25 8.75C3.15 9.85 3.15 11.65 4.25 12.75C5.35 13.85 7.15 13.85 8.25 12.75L9.75 11.25M6.25 4.75L7.75 3.25C8.85 2.15 10.65 2.15 11.75 3.25C12.85 4.35 12.85 6.15 11.75 7.25L10.25 8.75" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub(crate) static LIST: Icon = Icon {
+    name: "spa-list",
+    view: 16.0,
+    body: r#"<path d="M2.5 4H13.5M2.5 8H10.5M2.5 12H8M11 10.5L13.5 12L11 13.5V10.5Z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};

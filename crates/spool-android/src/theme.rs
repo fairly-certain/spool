@@ -37,9 +37,25 @@ pub(crate) struct Metrics {
     pub(crate) radius_pill: f32,
     pub(crate) icon_sm: f32,
     pub(crate) icon_md: f32,
+    pub(crate) icon_lg: f32,
     pub(crate) icon_brand: f32,
+    pub(crate) icon_play: f32,
     pub(crate) timestamp_w: f32,
     pub(crate) tool_name_w: f32,
+    pub(crate) thumb_w: f32,
+    pub(crate) thumb_h: f32,
+    pub(crate) job_thumb_w: f32,
+    pub(crate) job_thumb_h: f32,
+    pub(crate) probe_thumb_w: f32,
+    pub(crate) probe_thumb_h: f32,
+    pub(crate) hero_h: f32,
+    pub(crate) hero_play_size: f32,
+    pub(crate) badge_overlay_pad: f32,
+    pub(crate) thumb_decode_w: f32,
+    pub(crate) thumb_decode_h: f32,
+    pub(crate) thumb_decode_scale: f32,
+    pub(crate) snippet_accent_w: f32,
+    pub(crate) detail_btn_h: f32,
 }
 
 pub(crate) const METRICS: Metrics = Metrics {
@@ -68,9 +84,25 @@ pub(crate) const METRICS: Metrics = Metrics {
     radius_pill: 999.0,
     icon_sm: 16.0,
     icon_md: 20.0,
+    icon_lg: 24.0,
     icon_brand: 22.0,
+    icon_play: 28.0,
     timestamp_w: 52.0,
     tool_name_w: 88.0,
+    thumb_w: 112.0,
+    thumb_h: 63.0,
+    job_thumb_w: 88.0,
+    job_thumb_h: 50.0,
+    probe_thumb_w: 96.0,
+    probe_thumb_h: 54.0,
+    hero_h: 200.0,
+    hero_play_size: 56.0,
+    badge_overlay_pad: 6.0,
+    thumb_decode_w: 320.0,
+    thumb_decode_h: 180.0,
+    thumb_decode_scale: 2.0,
+    snippet_accent_w: 3.0,
+    detail_btn_h: 40.0,
 };
 
 /// Resolved theme tokens for a single rendered frame.
@@ -163,6 +195,21 @@ impl Paint {
     #[must_use]
     pub(crate) const fn info_colors(self) -> StateColors {
         self.info
+    }
+
+    #[must_use]
+    pub(crate) fn overlay_scrim() -> Color {
+        Color::BLACK.alpha(0.72)
+    }
+
+    #[must_use]
+    pub(crate) const fn overlay_fg() -> Color {
+        Color::WHITE
+    }
+
+    #[must_use]
+    pub(crate) fn highlight_row_bg(self) -> Color {
+        self.accent().alpha(if self.dark { 0.16 } else { 0.14 })
     }
 
     #[must_use]

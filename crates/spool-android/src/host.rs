@@ -58,6 +58,17 @@ pub(crate) struct BootstrapStatus {
     pub(crate) last_error: Option<String>,
 }
 
+/// Result of the most recent device media-save request dispatched via `SpoolActivity`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct MediaSaveStatus {
+    pub(crate) seq: u64,
+    pub(crate) file_name: Option<String>,
+    pub(crate) ok: bool,
+    pub(crate) destination: Option<String>,
+    pub(crate) error: Option<String>,
+}
+
 /// Host environment snapshot written by `SpoolActivity` to `filesDir/host_status.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -75,6 +86,9 @@ pub(crate) struct HostStatus {
     pub(crate) bundled_spool_cli_available: bool,
     pub(crate) bundled_spool_cli_sha256: Option<String>,
     pub(crate) bootstrap: BootstrapStatus,
+    pub(crate) clipboard_url: Option<String>,
+    pub(crate) clipboard_seq: u64,
+    pub(crate) last_media_save: MediaSaveStatus,
 }
 
 /// Active stage of the gated local-sandbox onboarding wizard.

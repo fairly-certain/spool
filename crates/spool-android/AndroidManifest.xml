@@ -51,6 +51,11 @@
             android:name="dev.fairlycertain.spool.TermuxResultReceiver"
             android:exported="false" />
         <provider
+            android:name="dev.fairlycertain.spool.SpoolMediaProvider"
+            android:authorities="dev.fairlycertain.spool.media"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+        <provider
             android:name="dev.rune.RuneClipboardProvider"
             android:authorities="dev.fairlycertain.spool.rune.clipboard"
             android:exported="false"

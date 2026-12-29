@@ -1,6 +1,6 @@
 //! Local/remote HTTP/1.1 JSON API server backing thin clients (`spool serve`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
@@ -17,12 +17,14 @@ use spool_engine::{
     EngineError, IDLE_RELEASE_DURATION, InlineMediaMeta, TermuxWakeLock, ToolDoctor,
 };
 use spool_protocol::{
-    ApiClearQueueResponse, ApiClipRequest, ApiClipResponse, ApiDoctorResponse,
+    ApiClearQueueResponse, ApiClipRequest, ApiClipResponse, ApiDeleteResponse, ApiDoctorResponse,
     ApiDoctorUpdateResponse, ApiErrorBody, ApiEventsResponse, ApiGrabRequest, ApiHealthResponse,
-    ApiJobResponse, ApiLibraryResponse, ApiMediaDetailResponse, ApiProbeRequest, ApiQueueResponse,
-    ApiShutdownResponse, ApiTranscriptRequest, ApiTranscriptResponse, BrowserCookies, ClipId,
+    ApiJobResponse, ApiLibraryResponse, ApiMediaDetailResponse, ApiPlaylistGrabRequest,
+    ApiPlaylistGrabResponse, ApiProbeRequest, ApiQueueResponse, ApiShutdownResponse,
+    ApiTranscriptHit, ApiTranscriptRequest, ApiTranscriptResponse, BrowserCookies, ClipId,
     ClipRecord, HTTP_API_VERSION, JobId, JobRecord, JobState, MediaId, MediaProbe, MediaRecord,
-    Preset, ProgressEvent, ToolKind, TranscriptRecord,
+    OutputFormat, Preset, ProgressEvent, ToolKind, TranscriptRecord, TranscriptSegment,
+    VideoQuality,
 };
 use spool_store::{EventFilter, SpoolStore, StoreError};
 use uuid::Uuid;
@@ -45,8 +47,11 @@ pub(crate) const MAX_MAX_WORKERS: usize = 8;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+const MAX_THUMBNAIL_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_IN_FLIGHT_CONNS: usize = 32;
 const MAX_PENDING_GRABS: usize = 128;
+const DEFAULT_PLAYLIST_LIMIT: usize = 20;
+const MAX_PLAYLIST_LIMIT: usize = 50;
 const DEFAULT_LIST_LIMIT: usize = 50;
 const MAX_LIST_LIMIT: usize = 500;
 const FILE_CHUNK_BYTES: usize = 64 * 1024;
@@ -142,6 +147,7 @@ struct QueueCoordinator {
 struct QueueInner {
     pending: VecDeque<JobId>,
     active_cancels: HashMap<JobId, Arc<AtomicBool>>,
+    auto_transcribe: HashSet<JobId>,
     progress: HashMap<JobId, ProgressEvent>,
     wake_idle_deadline: Option<Instant>,
     closed: bool,
@@ -186,6 +192,7 @@ impl QueueCoordinator {
             inner: Mutex::new(QueueInner {
                 pending: VecDeque::new(),
                 active_cancels: HashMap::new(),
+                auto_transcribe: HashSet::new(),
                 progress: HashMap::new(),
                 wake_idle_deadline: None,
                 closed: false,
@@ -231,6 +238,14 @@ impl QueueCoordinator {
     }
 
     fn enqueue(&self, job_id: JobId) -> Result<(), &'static str> {
+        self.enqueue_with_options(job_id, false)
+    }
+
+    fn enqueue_with_options(
+        &self,
+        job_id: JobId,
+        auto_transcribe: bool,
+    ) -> Result<(), &'static str> {
         {
             let mut inner = lock_queue_inner(&self.inner);
             if inner.closed {
@@ -245,10 +260,28 @@ impl QueueCoordinator {
                 return Err("grab queue is full");
             }
             inner.pending.push_back(job_id);
+            if auto_transcribe {
+                inner.auto_transcribe.insert(job_id);
+            }
         }
         self.condvar.notify_one();
         self.sync_wake_lock(now_instant());
         Ok(())
+    }
+
+    fn take_auto_transcribe(&self, job_id: JobId) -> bool {
+        let mut inner = lock_queue_inner(&self.inner);
+        inner.auto_transcribe.remove(&job_id)
+    }
+
+    fn auto_transcribe_ids(&self) -> Vec<JobId> {
+        let inner = lock_queue_inner(&self.inner);
+        inner.auto_transcribe.iter().copied().collect()
+    }
+
+    fn remove_auto_transcribe(&self, job_id: JobId) {
+        let mut inner = lock_queue_inner(&self.inner);
+        inner.auto_transcribe.remove(&job_id);
     }
 
     fn has_capacity(&self) -> bool {
@@ -344,6 +377,7 @@ impl QueueCoordinator {
             inner.closed = true;
             inner.wake_idle_deadline = None;
             let drained: Vec<JobId> = inner.pending.drain(..).collect();
+            inner.auto_transcribe.clear();
             for flag in inner.active_cancels.values() {
                 flag.store(true, Ordering::SeqCst);
             }
@@ -410,6 +444,7 @@ struct ParsedRequest {
     method: String,
     path: String,
     query: String,
+    if_none_match: Option<String>,
     body: Vec<u8>,
 }
 
@@ -898,10 +933,16 @@ fn read_request(
         }
     }
 
+    let if_none_match = headers
+        .iter()
+        .find(|(name, _)| name == "if-none-match")
+        .map(|(_, value)| value.clone());
+
     Ok(ParsedRequest {
         method: method.to_owned(),
         path,
         query,
+        if_none_match,
         body,
     })
 }
@@ -958,6 +999,7 @@ fn route_request(
         ("GET", "/v1/queue") => handle_queue_list(stream, req, state),
         ("POST", "/v1/queue/clear") => handle_queue_clear(stream, state),
         ("POST", "/v1/grab") => handle_grab(stream, req, state),
+        ("POST", "/v1/grab/playlist") => handle_grab_playlist(stream, req, state),
         ("POST", "/v1/probe") => handle_probe(stream, req, state),
         ("GET", "/v1/library") => handle_library_list(stream, req, state),
         ("GET", "/v1/events") => handle_events(stream, req, state),
@@ -980,6 +1022,20 @@ fn route_request(
                     }
                     return handle_queue_retry(stream, job_id_raw, state);
                 }
+                if let Some(job_id_raw) = rest.strip_suffix("/thumbnail")
+                    && !job_id_raw.contains('/')
+                {
+                    if method != "GET" && method != "HEAD" {
+                        return Err(HttpError::method_not_allowed());
+                    }
+                    return handle_queue_thumbnail(
+                        stream,
+                        job_id_raw,
+                        method == "HEAD",
+                        req.if_none_match.as_deref(),
+                        state,
+                    );
+                }
             } else if let Some(rest) = path.strip_prefix("/v1/library/") {
                 if let Some(media_id_raw) = rest.strip_suffix("/transcript")
                     && !media_id_raw.contains('/')
@@ -998,27 +1054,50 @@ fn route_request(
                     return handle_library_clip(stream, media_id_raw, req, state);
                 }
                 if !rest.is_empty() && !rest.contains('/') {
-                    if method != "GET" {
+                    return match method {
+                        "GET" => handle_library_detail(stream, rest, state),
+                        "DELETE" => handle_library_delete(stream, rest, state),
+                        _ => Err(HttpError::method_not_allowed()),
+                    };
+                }
+            } else if let Some(rest) = path.strip_prefix("/v1/media/") {
+                if let Some(media_id_raw) = rest.strip_suffix("/file")
+                    && !media_id_raw.contains('/')
+                {
+                    if method != "GET" && method != "HEAD" {
                         return Err(HttpError::method_not_allowed());
                     }
-                    return handle_library_detail(stream, rest, state);
+                    return handle_media_file(stream, media_id_raw, method == "HEAD", state);
                 }
-            } else if let Some(rest) = path.strip_prefix("/v1/media/")
-                && let Some(media_id_raw) = rest.strip_suffix("/file")
-                && !media_id_raw.contains('/')
-            {
-                if method != "GET" && method != "HEAD" {
-                    return Err(HttpError::method_not_allowed());
+                if let Some(media_id_raw) = rest.strip_suffix("/thumbnail")
+                    && !media_id_raw.contains('/')
+                {
+                    if method != "GET" && method != "HEAD" {
+                        return Err(HttpError::method_not_allowed());
+                    }
+                    return handle_media_thumbnail(
+                        stream,
+                        media_id_raw,
+                        method == "HEAD",
+                        req.if_none_match.as_deref(),
+                        state,
+                    );
                 }
-                return handle_media_file(stream, media_id_raw, method == "HEAD", state);
-            } else if let Some(rest) = path.strip_prefix("/v1/clips/")
-                && let Some(clip_id_raw) = rest.strip_suffix("/file")
-                && !clip_id_raw.contains('/')
-            {
-                if method != "GET" && method != "HEAD" {
-                    return Err(HttpError::method_not_allowed());
+            } else if let Some(rest) = path.strip_prefix("/v1/clips/") {
+                if let Some(clip_id_raw) = rest.strip_suffix("/file")
+                    && !clip_id_raw.contains('/')
+                {
+                    if method != "GET" && method != "HEAD" {
+                        return Err(HttpError::method_not_allowed());
+                    }
+                    return handle_clip_file(stream, clip_id_raw, method == "HEAD", state);
                 }
-                return handle_clip_file(stream, clip_id_raw, method == "HEAD", state);
+                if !rest.is_empty() && !rest.contains('/') {
+                    if method != "DELETE" {
+                        return Err(HttpError::method_not_allowed());
+                    }
+                    return handle_clip_delete(stream, rest, state);
+                }
             }
 
             Err(HttpError::not_found(format!(
@@ -1153,29 +1232,32 @@ fn handle_queue_list(
     write_json_response(stream, 200, "OK", &ApiQueueResponse { jobs, progress })
 }
 
-fn handle_grab(
-    stream: &mut TcpStream,
-    req: &ParsedRequest,
-    state: &SharedState,
-) -> Result<(), HttpError> {
-    let payload: ApiGrabRequest = parse_json_body(req)?;
-    let url =
-        validate_media_url(&payload.url).map_err(|err| HttpError::bad_request(err.to_string()))?;
+struct EnqueueGrabSpec<'a> {
+    url: &'a str,
+    preset: Preset,
+    quality: Option<VideoQuality>,
+    output_format: Option<OutputFormat>,
+    auto_transcribe: bool,
+    cookies: BrowserCookies,
+}
 
+fn enqueue_grab_job(
+    state: &SharedState,
+    store: &SpoolStore,
+    spec: &EnqueueGrabSpec<'_>,
+) -> Result<JobRecord, HttpError> {
     if !state.queue.has_capacity() {
         return Err(HttpError::service_unavailable("grab queue is full"));
     }
 
-    let store = open_store(state)?;
-    let cookie_cfg = crate::ops::load_cookie_config(&store, &state.paths.data_dir);
     let created_at = now_ms();
     let job = JobRecord {
         id: JobId::new(),
-        url: url.as_str().to_owned(),
-        preset: payload.preset.unwrap_or(Preset::Best),
-        quality: payload.quality,
-        output_format: payload.output_format,
-        cookies: cookie_cfg.source.browser(),
+        url: spec.url.to_owned(),
+        preset: spec.preset,
+        quality: spec.quality,
+        output_format: spec.output_format,
+        cookies: spec.cookies,
         state: JobState::Queued,
         source_agent: Some(state.source_agent.clone()),
         media_id: None,
@@ -1192,15 +1274,163 @@ fn handle_grab(
         .insert_job(&job)
         .map_err(|err| store_err_to_http(&err))?;
 
-    if let Err(reason) = state.queue.enqueue(job.id) {
+    if let Err(reason) = state
+        .queue
+        .enqueue_with_options(job.id, spec.auto_transcribe)
+    {
         drop(store.transition_job(job.id, JobState::Failed, None, None, Some(reason), now_ms()));
         return Err(HttpError::service_unavailable(reason));
     }
+
+    Ok(job)
+}
+
+fn handle_grab(
+    stream: &mut TcpStream,
+    req: &ParsedRequest,
+    state: &SharedState,
+) -> Result<(), HttpError> {
+    let payload: ApiGrabRequest = parse_json_body(req)?;
+    let url =
+        validate_media_url(&payload.url).map_err(|err| HttpError::bad_request(err.to_string()))?;
+
+    if !state.queue.has_capacity() {
+        return Err(HttpError::service_unavailable("grab queue is full"));
+    }
+
+    let store = open_store(state)?;
+    let cookie_cfg = crate::ops::load_cookie_config(&store, &state.paths.data_dir);
+    let job = enqueue_grab_job(
+        state,
+        &store,
+        &EnqueueGrabSpec {
+            url: url.as_str(),
+            preset: payload.preset.unwrap_or(Preset::Best),
+            quality: payload.quality,
+            output_format: payload.output_format,
+            auto_transcribe: payload.auto_transcribe,
+            cookies: cookie_cfg.source.browser(),
+        },
+    )?;
 
     drop(store.record_agent_audit(&state.source_agent, "http.grab", url.as_str(), now_ms()));
     notify_desktop(&state.paths);
 
     write_json_response(stream, 202, "Accepted", &ApiJobResponse { job })
+}
+
+fn handle_grab_playlist(
+    stream: &mut TcpStream,
+    req: &ParsedRequest,
+    state: &SharedState,
+) -> Result<(), HttpError> {
+    let payload: ApiPlaylistGrabRequest = parse_json_body(req)?;
+    let url =
+        validate_media_url(&payload.url).map_err(|err| HttpError::bad_request(err.to_string()))?;
+    let limit = payload
+        .limit
+        .unwrap_or(DEFAULT_PLAYLIST_LIMIT)
+        .clamp(1, MAX_PLAYLIST_LIMIT);
+
+    if !state.queue.has_capacity() {
+        return Err(HttpError::service_unavailable("grab queue is full"));
+    }
+
+    let doctor = ToolDoctor::standard();
+    let Some(yt_dlp) = doctor.resolve_binary(ToolKind::YtDlp) else {
+        return Err(HttpError::service_unavailable(
+            "yt-dlp not found in search paths; run `spool doctor`",
+        ));
+    };
+
+    let store = open_store(state)?;
+    let cookie_cfg = crate::ops::load_cookie_config(&store, &state.paths.data_dir);
+    let entries = crate::ops::run_with_cookie_retry(
+        &store,
+        url.as_str(),
+        &cookie_cfg.source,
+        cookie_cfg.policy,
+        &cookie_cfg.auth_domains,
+        |cookies| {
+            spool_engine::list_playlist_entries_with_cookie_source(
+                &yt_dlp, &url, limit, None, cookies, None,
+            )
+        },
+    )
+    .map_err(|err| ops_err_to_http(OpsError::Engine(err)))?;
+
+    let total_entries = entries.len();
+    let preset = payload.preset.unwrap_or(Preset::Best);
+    let browser_cookies = cookie_cfg.source.browser();
+    let mut jobs = Vec::with_capacity(total_entries);
+    let mut hit_capacity = false;
+    let mut last_error: Option<HttpError> = None;
+
+    for entry in entries {
+        if !state.queue.has_capacity() {
+            hit_capacity = true;
+            break;
+        }
+        let Ok(entry_url) = validate_media_url(&entry.url) else {
+            continue;
+        };
+        match enqueue_grab_job(
+            state,
+            &store,
+            &EnqueueGrabSpec {
+                url: entry_url.as_str(),
+                preset,
+                quality: payload.quality,
+                output_format: payload.output_format,
+                auto_transcribe: payload.auto_transcribe,
+                cookies: browser_cookies,
+            },
+        ) {
+            Ok(job) => jobs.push(job),
+            Err(err) if err.status == 503 => {
+                hit_capacity = true;
+                last_error = Some(err);
+                break;
+            }
+            Err(err) => {
+                last_error = Some(err);
+            }
+        }
+    }
+
+    if jobs.is_empty() {
+        return if hit_capacity {
+            Err(last_error.unwrap_or_else(|| HttpError::service_unavailable("grab queue is full")))
+        } else if let Some(err) = last_error {
+            Err(err)
+        } else if total_entries == 0 {
+            Err(HttpError::bad_request(
+                "playlist contains no downloadable entries",
+            ))
+        } else {
+            Err(HttpError::bad_request(
+                "no valid playlist entry URLs could be queued",
+            ))
+        };
+    }
+
+    drop(store.record_agent_audit(
+        &state.source_agent,
+        "http.grab.playlist",
+        url.as_str(),
+        now_ms(),
+    ));
+    notify_desktop(&state.paths);
+
+    write_json_response(
+        stream,
+        202,
+        "Accepted",
+        &ApiPlaylistGrabResponse {
+            jobs,
+            total_entries,
+        },
+    )
 }
 
 fn handle_queue_cancel(
@@ -1308,6 +1538,13 @@ fn handle_queue_clear(stream: &mut TcpStream, state: &SharedState) -> Result<(),
     let cleared = store
         .clear_jobs(&[JobState::Completed, JobState::Failed, JobState::Cancelled])
         .map_err(|err| store_err_to_http(&err))?;
+    if cleared > 0 {
+        for job_id in state.queue.auto_transcribe_ids() {
+            if matches!(store.get_job(job_id), Ok(None)) {
+                state.queue.remove_auto_transcribe(job_id);
+            }
+        }
+    }
     notify_desktop(&state.paths);
     write_json_response(stream, 200, "OK", &ApiClearQueueResponse { cleared })
 }
@@ -1335,32 +1572,55 @@ fn handle_library_list(
     let trimmed_query = query.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
     let store = open_store(state)?;
-    let media = if let Some(q) = trimmed_query {
+    let (media, transcript_hits) = if let Some(q) = trimmed_query {
         search_media(&store, q, limit)?
     } else {
-        store
+        let items = store
             .list_media(limit)
-            .map_err(|err| store_err_to_http(&err))?
+            .map_err(|err| store_err_to_http(&err))?;
+        (items, Vec::new())
     };
     let ids: Vec<MediaId> = media.iter().map(|item| item.id).collect();
     let summaries = store
         .list_media_meta_for_ids(&ids)
         .map_err(|err| store_err_to_http(&err))?;
-    write_json_response(stream, 200, "OK", &ApiLibraryResponse { media, summaries })
+    write_json_response(
+        stream,
+        200,
+        "OK",
+        &ApiLibraryResponse {
+            media,
+            summaries,
+            transcript_hits,
+        },
+    )
 }
 
 fn search_media(
     store: &SpoolStore,
     query: &str,
     limit: usize,
-) -> Result<Vec<MediaRecord>, HttpError> {
+) -> Result<(Vec<MediaRecord>, Vec<ApiTranscriptHit>), HttpError> {
     let mut results = Vec::new();
     let mut seen = Vec::new();
+    let mut transcript_hits = Vec::new();
 
     let hits = store
         .search_transcripts(query, limit)
         .map_err(|err| store_err_to_http(&err))?;
     for hit in hits {
+        let timestamp_ms = store
+            .get_transcript(hit.media_id, Some(&hit.language))
+            .ok()
+            .flatten()
+            .or_else(|| store.get_transcript(hit.media_id, None).ok().flatten())
+            .and_then(|record| find_matching_timestamp_ms(&record.segments, query, &hit.snippet));
+        transcript_hits.push(ApiTranscriptHit {
+            media_id: hit.media_id,
+            snippet: hit.snippet,
+            timestamp_ms,
+        });
+
         if seen.contains(&hit.media_id) {
             continue;
         }
@@ -1371,7 +1631,7 @@ fn search_media(
             seen.push(hit.media_id);
             results.push(record);
             if results.len() >= limit {
-                return Ok(results);
+                return Ok((results, transcript_hits));
             }
         }
     }
@@ -1397,7 +1657,94 @@ fn search_media(
             }
         }
     }
-    Ok(results)
+    Ok((results, transcript_hits))
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn contains_word_boundary(haystack_lower: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return false;
+    }
+    haystack_lower
+        .match_indices(needle_lower)
+        .any(|(start, _)| {
+            let end = start + needle_lower.len();
+            let before_ok = haystack_lower[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_word_char(c));
+            let after_ok = haystack_lower[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !is_word_char(c));
+            before_ok && after_ok
+        })
+}
+
+fn extract_bracketed_terms(snippet: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut rest = snippet;
+    while let Some(open) = rest.find('[') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find(']') else {
+            break;
+        };
+        let term = after_open[..close].trim().to_lowercase();
+        if !term.is_empty() {
+            terms.push(term);
+        }
+        rest = &after_open[close + 1..];
+    }
+    terms
+}
+
+fn find_matching_timestamp_ms(
+    segments: &[TranscriptSegment],
+    query: &str,
+    snippet: &str,
+) -> Option<u64> {
+    let phrase = query.trim().to_lowercase();
+    if !phrase.is_empty()
+        && let Some(seg) = segments
+            .iter()
+            .find(|seg| contains_word_boundary(&seg.text.to_lowercase(), &phrase))
+    {
+        return Some(seg.start_ms);
+    }
+
+    let bracketed_terms = extract_bracketed_terms(snippet);
+    if !bracketed_terms.is_empty() {
+        return segments
+            .iter()
+            .find(|seg| {
+                let lower = seg.text.to_lowercase();
+                bracketed_terms
+                    .iter()
+                    .any(|tok| contains_word_boundary(&lower, tok))
+            })
+            .map(|seg| seg.start_ms);
+    }
+
+    let query_tokens: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_' && c != '+')
+        .filter(|t| !t.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    if !query_tokens.is_empty()
+        && let Some(seg) = segments.iter().find(|seg| {
+            let lower = seg.text.to_lowercase();
+            query_tokens
+                .iter()
+                .any(|tok| contains_word_boundary(&lower, tok))
+        })
+    {
+        return Some(seg.start_ms);
+    }
+
+    None
 }
 
 fn handle_library_detail(
@@ -1562,6 +1909,305 @@ fn handle_events(
             events,
         },
     )
+}
+
+fn handle_library_delete(
+    stream: &mut TcpStream,
+    raw_media_id: &str,
+    state: &SharedState,
+) -> Result<(), HttpError> {
+    let media_id = parse_media_id_param(raw_media_id)?;
+    let store = open_store(state)?;
+    let media = store
+        .get_media(media_id)
+        .map_err(|err| store_err_to_http(&err))?
+        .ok_or_else(|| HttpError::not_found(format!("media item not found: {media_id}")))?;
+    let clips = store
+        .list_clips(media_id)
+        .map_err(|err| store_err_to_http(&err))?;
+    let deleted = store
+        .delete_media(media_id)
+        .map_err(|err| store_err_to_http(&err))?;
+
+    if deleted {
+        let library_roots = canonical_allowed_roots(std::slice::from_ref(&state.paths.library_dir));
+        let thumb_roots = canonical_allowed_roots(&[
+            state.paths.data_dir.join("thumbnails"),
+            state.paths.data_dir.join("thumbs"),
+        ]);
+        remove_file_if_unreferenced(&store, &media.file_path, &library_roots);
+        for clip in &clips {
+            remove_file_if_unreferenced(&store, &clip.file_path, &library_roots);
+        }
+        if let Some(ref thumb_path) = media.thumbnail_path {
+            remove_file_if_unreferenced(&store, thumb_path, &thumb_roots);
+        }
+        notify_desktop(&state.paths);
+    }
+
+    let message = if deleted {
+        format!("Deleted media {media_id}.")
+    } else {
+        format!("Media {media_id} was already deleted.")
+    };
+    write_json_response(
+        stream,
+        200,
+        "OK",
+        &ApiDeleteResponse {
+            ok: true,
+            deleted,
+            message,
+        },
+    )
+}
+
+fn handle_clip_delete(
+    stream: &mut TcpStream,
+    raw_clip_id: &str,
+    state: &SharedState,
+) -> Result<(), HttpError> {
+    let clip_id = parse_clip_id_param(raw_clip_id)?;
+    let store = open_store(state)?;
+    let clip = store
+        .get_clip(clip_id)
+        .map_err(|err| store_err_to_http(&err))?
+        .ok_or_else(|| HttpError::not_found(format!("clip not found: {clip_id}")))?;
+    let deleted = store
+        .delete_clip(clip_id)
+        .map_err(|err| store_err_to_http(&err))?;
+
+    if deleted {
+        let library_roots = canonical_allowed_roots(std::slice::from_ref(&state.paths.library_dir));
+        remove_file_if_unreferenced(&store, &clip.file_path, &library_roots);
+        notify_desktop(&state.paths);
+    }
+
+    let message = if deleted {
+        format!("Deleted clip {clip_id}.")
+    } else {
+        format!("Clip {clip_id} was already deleted.")
+    };
+    write_json_response(
+        stream,
+        200,
+        "OK",
+        &ApiDeleteResponse {
+            ok: true,
+            deleted,
+            message,
+        },
+    )
+}
+
+fn handle_media_thumbnail(
+    stream: &mut TcpStream,
+    raw_media_id: &str,
+    head_only: bool,
+    if_none_match: Option<&str>,
+    state: &SharedState,
+) -> Result<(), HttpError> {
+    let media_id = parse_media_id_param(raw_media_id)?;
+    let store = open_store(state)?;
+    let media = store
+        .get_media(media_id)
+        .map_err(|err| store_err_to_http(&err))?
+        .ok_or_else(|| HttpError::not_found(format!("media item not found: {media_id}")))?;
+    let thumb_path = media
+        .thumbnail_path
+        .as_deref()
+        .ok_or_else(|| HttpError::not_found("media thumbnail is unavailable"))?;
+    serve_thumbnail_file(stream, thumb_path, head_only, if_none_match, state)
+}
+
+fn handle_queue_thumbnail(
+    stream: &mut TcpStream,
+    raw_job_id: &str,
+    head_only: bool,
+    if_none_match: Option<&str>,
+    state: &SharedState,
+) -> Result<(), HttpError> {
+    let job_id = parse_job_id_param(raw_job_id)?;
+    let store = open_store(state)?;
+    let job = store
+        .get_job(job_id)
+        .map_err(|err| store_err_to_http(&err))?
+        .ok_or_else(|| HttpError::not_found(format!("job not found: {job_id}")))?;
+    let thumb_path = job
+        .thumbnail_path
+        .as_deref()
+        .ok_or_else(|| HttpError::not_found("job thumbnail is unavailable"))?;
+    serve_thumbnail_file(stream, thumb_path, head_only, if_none_match, state)
+}
+
+fn canonical_allowed_roots(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    dirs.iter()
+        .filter_map(|dir| fs::canonicalize(dir).ok())
+        .collect()
+}
+
+fn remove_file_if_unreferenced(store: &SpoolStore, path_str: &str, allowed_roots: &[PathBuf]) {
+    match store.is_file_path_referenced(path_str) {
+        Ok(false) => remove_file_if_contained(path_str, allowed_roots),
+        Ok(true) => {}
+        Err(err) => {
+            eprintln!(
+                "spool serve: skipping unlink for '{path_str}'; failed to check references: {err}"
+            );
+        }
+    }
+}
+
+fn remove_file_if_contained(path_str: &str, allowed_roots: &[PathBuf]) {
+    let Ok(canonical_file) = fs::canonicalize(path_str) else {
+        return;
+    };
+    if !allowed_roots
+        .iter()
+        .any(|root| canonical_file.starts_with(root))
+    {
+        return;
+    }
+    if fs::metadata(&canonical_file).is_ok_and(|m| m.is_file())
+        && let Err(err) = fs::remove_file(&canonical_file)
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        eprintln!(
+            "spool serve: failed to remove '{}': {err}",
+            canonical_file.display()
+        );
+    }
+}
+
+fn serve_thumbnail_file(
+    stream: &mut TcpStream,
+    thumb_path: &str,
+    head_only: bool,
+    if_none_match: Option<&str>,
+    state: &SharedState,
+) -> Result<(), HttpError> {
+    let canonical_file = fs::canonicalize(thumb_path)
+        .map_err(|_| HttpError::not_found("thumbnail file is unavailable"))?;
+    let allowed_roots = canonical_allowed_roots(&[
+        state.paths.data_dir.join("thumbnails"),
+        state.paths.data_dir.join("thumbs"),
+        state.paths.library_dir.clone(),
+    ]);
+    if !allowed_roots
+        .iter()
+        .any(|root| canonical_file.starts_with(root))
+    {
+        return Err(HttpError::forbidden(
+            "thumbnail path is outside the allowed thumbnail and library directories",
+        ));
+    }
+
+    let mut file = File::open(&canonical_file)
+        .map_err(|_| HttpError::not_found("thumbnail file is unavailable"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| HttpError::not_found("thumbnail file metadata is unavailable"))?;
+    if !metadata.is_file() {
+        return Err(HttpError::forbidden("thumbnail path is not a regular file"));
+    }
+
+    let content_length = metadata.len();
+    if content_length > MAX_THUMBNAIL_BYTES {
+        return Err(HttpError::payload_too_large(format!(
+            "thumbnail exceeds {MAX_THUMBNAIL_BYTES} byte limit"
+        )));
+    }
+
+    let mtime_nanos = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let etag = format!("\"thumb-{content_length}-{mtime_nanos}\"");
+
+    if if_none_match_matches(if_none_match, &etag) {
+        let header = format!(
+            "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nCache-Control: private, max-age=3600\r\nConnection: close\r\n\r\n"
+        );
+        drop(stream.write_all(header.as_bytes()));
+        drop(stream.flush());
+        return Ok(());
+    }
+
+    let mut sniff_buf = [0_u8; 16];
+    let sniff_limit = usize::try_from(content_length).unwrap_or(16).min(16);
+    let mut sniff_len = 0;
+    while sniff_len < sniff_limit {
+        match file.read(&mut sniff_buf[sniff_len..sniff_limit]) {
+            Ok(0) => break,
+            Ok(n) => sniff_len += n,
+            Err(_) => {
+                return Err(HttpError::not_found("thumbnail file is unavailable"));
+            }
+        }
+    }
+    let content_type = sniff_image_mime(&sniff_buf[..sniff_len], &canonical_file);
+
+    drop(stream.set_write_timeout(Some(FILE_WRITE_TIMEOUT)));
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {content_length}\r\nETag: {etag}\r\nCache-Control: private, max-age=3600\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(header.as_bytes()).is_err() {
+        return Ok(());
+    }
+    if !head_only {
+        if stream.write_all(&sniff_buf[..sniff_len]).is_err() {
+            return Ok(());
+        }
+        let remaining = content_length.saturating_sub(sniff_len as u64);
+        if remaining > 0 {
+            let mut limited = file.take(remaining);
+            let mut buf = vec![0_u8; FILE_CHUNK_BYTES];
+            while let Ok(read) = limited.read(&mut buf) {
+                if read == 0 {
+                    break;
+                }
+                if stream.write_all(&buf[..read]).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    drop(stream.flush());
+    Ok(())
+}
+
+fn if_none_match_matches(header: Option<&str>, etag: &str) -> bool {
+    let Some(raw) = header else {
+        return false;
+    };
+    raw.split(',').any(|candidate| {
+        let trimmed = candidate.trim();
+        let unweakened = trimmed.strip_prefix("W/").unwrap_or(trimmed);
+        trimmed == "*" || unweakened == etag
+    })
+}
+
+fn sniff_image_mime(head: &[u8], path: &Path) -> &'static str {
+    if head.len() >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF {
+        "image/jpeg"
+    } else if head.len() >= 8 && head[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        "image/png"
+    } else if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        match path
+            .extension()
+            .and_then(std::ffi::OsStr::to_str)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("jpg" | "jpeg") => "image/jpeg",
+            Some("png") => "image/png",
+            Some("webp") => "image/webp",
+            _ => "application/octet-stream",
+        }
+    }
 }
 
 fn handle_media_file(
@@ -1875,6 +2521,7 @@ fn run_grab_job(state: &SharedState, job_id: JobId, cancel: &AtomicBool) {
         return;
     };
     let Ok(Some(job)) = store.get_job(job_id) else {
+        state.queue.remove_auto_transcribe(job_id);
         return;
     };
     if job.state != JobState::Queued {
@@ -2106,6 +2753,37 @@ fn run_grab_job(state: &SharedState, job_id: JobId, cancel: &AtomicBool) {
         now_ms(),
     ));
     notify_desktop(&state.paths);
+
+    let should_auto_transcribe = state.queue.take_auto_transcribe(job_id);
+    if let Some(id) = media_id
+        && should_auto_transcribe
+        && !cancel.load(Ordering::Acquire)
+        && let Ok(ops_store) = SpoolStore::open(&state.paths.db_path)
+    {
+        let ops = SpoolOps::new(
+            ops_store,
+            ToolDoctor::standard(),
+            state.paths.clone(),
+            Some(state.source_agent.clone()),
+        );
+        let target = id.to_string();
+        if ops
+            .transcript(&TranscriptRequest {
+                target: &target,
+                language: "en",
+                format: TranscriptFormat::Json,
+                max_chars: None,
+                range: None,
+                cookie_override: None,
+                refresh: false,
+                from_audio: false,
+                transcriber: None,
+            })
+            .is_ok()
+        {
+            notify_desktop(&state.paths);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2195,6 +2873,13 @@ mod tests {
                 "POST {target} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth}\r\n{json}",
                 json.len()
             );
+            let (status, _headers, body) = self.send_raw(req.as_bytes());
+            (status, body)
+        }
+
+        fn delete(&self, target: &str, token: Option<&str>) -> (u16, Vec<u8>) {
+            let auth = token.map_or_default(|t| format!("Authorization: Bearer {t}\r\n"));
+            let req = format!("DELETE {target} HTTP/1.1\r\nHost: localhost\r\n{auth}\r\n");
             let (status, _headers, body) = self.send_raw(req.as_bytes());
             (status, body)
         }
@@ -2447,6 +3132,9 @@ mod tests {
         assert_eq!(status, 200);
         let search_fts: ApiLibraryResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(search_fts.media.len(), 1);
+        assert_eq!(search_fts.transcript_hits.len(), 1);
+        assert_eq!(search_fts.transcript_hits[0].media_id, media_id);
+        assert!(search_fts.transcript_hits[0].snippet.contains("borrowing"));
 
         // Detail hit + miss
         let (status, body) = server.get(&format!("/v1/library/{media_id}"), None);
@@ -2741,6 +3429,385 @@ mod tests {
         let chunked = "POST /v1/probe HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
         let (status, _body) = server.send_raw(chunked.as_bytes()).pipe_status_body();
         assert_eq!(status, 400);
+    }
+
+    #[test]
+    fn media_thumbnail_streams_caches_and_rejects_traversal() {
+        let server = TestServer::start(None);
+        let store = SpoolStore::open(&server.paths.db_path).unwrap();
+
+        let thumbs_dir = server.paths.data_dir.join("thumbnails");
+        fs::create_dir_all(&thumbs_dir).unwrap();
+        let jpeg_path = thumbs_dir.join("thumb.img");
+        let jpeg_bytes = [
+            0xFF_u8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F',
+        ];
+        spool_store::durable::write_atomic(&jpeg_path, &jpeg_bytes).unwrap();
+
+        let media_file = server.paths.library_dir.join("video.mp4");
+        spool_store::durable::write_atomic(&media_file, b"video").unwrap();
+        let media_id = MediaId::new();
+        let mut media = sample_media(media_id, "ThumbVideo", &media_file);
+        media.thumbnail_path = Some(jpeg_path.display().to_string());
+        store.insert_media(&media).unwrap();
+
+        let req = format!("GET /v1/media/{media_id}/thumbnail HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let (status, headers, body) = server.send_raw(req.as_bytes());
+        assert_eq!(status, 200);
+        assert_eq!(body, jpeg_bytes);
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "content-type" && v == "image/jpeg")
+        );
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "cache-control" && v == "private, max-age=3600")
+        );
+        let etag = headers
+            .iter()
+            .find(|(k, _)| k == "etag")
+            .map(|(_, v)| v.clone())
+            .unwrap();
+
+        // Matching If-None-Match returns bodyless 304.
+        let cond_req = format!(
+            "GET /v1/media/{media_id}/thumbnail HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: {etag}\r\n\r\n"
+        );
+        let (status, _headers, body) = server.send_raw(cond_req.as_bytes());
+        assert_eq!(status, 304);
+        assert!(body.is_empty());
+
+        // HEAD returns headers with empty body.
+        let head_req =
+            format!("HEAD /v1/media/{media_id}/thumbnail HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let (status, headers, body) = server.send_raw(head_req.as_bytes());
+        assert_eq!(status, 200);
+        assert!(body.is_empty());
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "content-type" && v == "image/jpeg")
+        );
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "content-length" && v == &jpeg_bytes.len().to_string())
+        );
+
+        // Escape outside thumbnail/library dirs must return 403.
+        let outside_thumb = server.paths.data_dir.join("secret.jpg");
+        spool_store::durable::write_atomic(&outside_thumb, &jpeg_bytes).unwrap();
+        let bad_media_id = MediaId::new();
+        let mut bad_media = sample_media(bad_media_id, "BadThumb", &media_file);
+        bad_media.thumbnail_path = Some(outside_thumb.display().to_string());
+        store.insert_media(&bad_media).unwrap();
+
+        let (status, body) = server.get(&format!("/v1/media/{bad_media_id}/thumbnail"), None);
+        assert_eq!(status, 403);
+        let err: ApiErrorBody = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err.code, "forbidden");
+
+        // Queue thumbnail endpoint serves valid thumbnails from data_dir/thumbs too.
+        let real_thumbs_dir = server.paths.data_dir.join("thumbs");
+        fs::create_dir_all(&real_thumbs_dir).unwrap();
+        let job_thumb = real_thumbs_dir.join("job.img");
+        let png_bytes = [
+            0x89_u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00,
+        ];
+        spool_store::durable::write_atomic(&job_thumb, &png_bytes).unwrap();
+        let job_id = JobId::new();
+        let mut job = sample_job(job_id, "https://example.com/v", JobState::Completed, None);
+        job.thumbnail_path = Some(job_thumb.display().to_string());
+        store.insert_job(&job).unwrap();
+
+        let qreq = format!("GET /v1/queue/{job_id}/thumbnail HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let (status, headers, body) = server.send_raw(qreq.as_bytes());
+        assert_eq!(status, 200);
+        assert_eq!(body, png_bytes);
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "content-type" && v == "image/png")
+        );
+    }
+
+    #[test]
+    fn delete_library_and_clip_remove_contained_files_only() {
+        let server = TestServer::start(None);
+        let store = SpoolStore::open(&server.paths.db_path).unwrap();
+
+        // Missing IDs return 404.
+        let (status, _body) = server.delete(&format!("/v1/library/{}", MediaId::new()), None);
+        assert_eq!(status, 404);
+        let (status, _body) = server.delete(&format!("/v1/clips/{}", ClipId::new()), None);
+        assert_eq!(status, 404);
+
+        // Contained media + contained clip + outside clip + contained thumbnail.
+        let media_file = server.paths.library_dir.join("delete-me.mp4");
+        let contained_clip = server.paths.library_dir.join("delete-clip.mp4");
+        let outside_clip = server.paths.data_dir.join("keep-outside.mp4");
+        let thumbs_dir = server.paths.data_dir.join("thumbnails");
+        fs::create_dir_all(&thumbs_dir).unwrap();
+        let thumb_file = thumbs_dir.join("delete-thumb.jpg");
+
+        spool_store::durable::write_atomic(&media_file, b"media").unwrap();
+        spool_store::durable::write_atomic(&contained_clip, b"clip").unwrap();
+        spool_store::durable::write_atomic(&outside_clip, b"outside").unwrap();
+        spool_store::durable::write_atomic(&thumb_file, b"thumb").unwrap();
+
+        let media_id = MediaId::new();
+        let mut media = sample_media(media_id, "DeleteMe", &media_file);
+        media.thumbnail_path = Some(thumb_file.display().to_string());
+        store.insert_media(&media).unwrap();
+
+        let clip_in_id = ClipId::new();
+        store
+            .insert_clip(&ClipRecord {
+                id: clip_in_id,
+                media_id,
+                start_seconds: 0,
+                end_seconds: 5,
+                file_path: contained_clip.display().to_string(),
+                created_at_ms: now_ms(),
+            })
+            .unwrap();
+        let clip_out_id = ClipId::new();
+        store
+            .insert_clip(&ClipRecord {
+                id: clip_out_id,
+                media_id,
+                start_seconds: 6,
+                end_seconds: 10,
+                file_path: outside_clip.display().to_string(),
+                created_at_ms: now_ms(),
+            })
+            .unwrap();
+
+        // DELETE /v1/clips/{id} deletes DB row and contained file.
+        let (status, body) = server.delete(&format!("/v1/clips/{clip_in_id}"), None);
+        assert_eq!(status, 200);
+        let del_clip: ApiDeleteResponse = serde_json::from_slice(&body).unwrap();
+        assert!(del_clip.ok && del_clip.deleted);
+        assert!(store.get_clip(clip_in_id).unwrap().is_none());
+        assert!(!contained_clip.exists());
+
+        // DELETE /v1/library/{id} deletes DB row, contained media & thumb, preserves outside clip.
+        let (status, body) = server.delete(&format!("/v1/library/{media_id}"), None);
+        assert_eq!(status, 200);
+        let del_media: ApiDeleteResponse = serde_json::from_slice(&body).unwrap();
+        assert!(del_media.ok && del_media.deleted);
+        assert!(store.get_media(media_id).unwrap().is_none());
+        assert!(!media_file.exists());
+        assert!(!thumb_file.exists());
+        assert!(outside_clip.exists());
+    }
+
+    #[test]
+    fn delete_shared_clip_keeps_file_until_last_reference_is_removed() {
+        let server = TestServer::start(None);
+        let store = SpoolStore::open(&server.paths.db_path).unwrap();
+
+        let media_file = server.paths.library_dir.join("shared-owner.mp4");
+        let shared_clip = server.paths.library_dir.join("shared-clip.mp4");
+        spool_store::durable::write_atomic(&media_file, b"media").unwrap();
+        spool_store::durable::write_atomic(&shared_clip, b"clip").unwrap();
+
+        let media_id = MediaId::new();
+        store
+            .insert_media(&sample_media(media_id, "SharedOwner", &media_file))
+            .unwrap();
+
+        let clip_a_id = ClipId::new();
+        let clip_b_id = ClipId::new();
+        for (id, start, end) in [(clip_a_id, 0, 5), (clip_b_id, 6, 11)] {
+            store
+                .insert_clip(&ClipRecord {
+                    id,
+                    media_id,
+                    start_seconds: start,
+                    end_seconds: end,
+                    file_path: shared_clip.display().to_string(),
+                    created_at_ms: now_ms(),
+                })
+                .unwrap();
+        }
+
+        // Deleting the first clip must keep the shared on-disk file intact.
+        let (status, body) = server.delete(&format!("/v1/clips/{clip_a_id}"), None);
+        assert_eq!(status, 200);
+        let del_a: ApiDeleteResponse = serde_json::from_slice(&body).unwrap();
+        assert!(del_a.ok && del_a.deleted);
+        assert!(shared_clip.exists());
+
+        // Deleting the second clip removes the last reference and unlinks the file.
+        let (status, body) = server.delete(&format!("/v1/clips/{clip_b_id}"), None);
+        assert_eq!(status, 200);
+        let del_b: ApiDeleteResponse = serde_json::from_slice(&body).unwrap();
+        assert!(del_b.ok && del_b.deleted);
+        assert!(!shared_clip.exists());
+    }
+
+    #[test]
+    fn find_matching_timestamp_uses_word_boundaries_and_bracketed_snippet_terms() {
+        let segments = vec![
+            TranscriptSegment {
+                start_ms: 1_000,
+                end_ms: 2_000,
+                text: "Let us start with the basics".to_owned(),
+            },
+            TranscriptSegment {
+                start_ms: 12_500,
+                end_ms: 14_000,
+                text: "The art of memory layout".to_owned(),
+            },
+            TranscriptSegment {
+                start_ms: 25_000,
+                end_ms: 27_000,
+                text: "Arena allocators eliminate fragmentation".to_owned(),
+            },
+        ];
+
+        // "art" must NOT match "start", and must match standalone "art".
+        assert_eq!(
+            find_matching_timestamp_ms(&segments, "art", "...The [art] of memory..."),
+            Some(12_500)
+        );
+        assert_eq!(
+            find_matching_timestamp_ms(&segments[..1], "art", "Let us start with the basics"),
+            None
+        );
+
+        // Bracketed snippet terms extract cleanly even when query uses prefix syntax.
+        assert_eq!(
+            find_matching_timestamp_ms(&segments, "allocat*", "...Arena [allocators] eliminate..."),
+            Some(25_000)
+        );
+
+        // Unbracketed unrelated context words must not guess a segment.
+        assert_eq!(
+            find_matching_timestamp_ms(&segments, "nonexistent", "...basics of memory..."),
+            None
+        );
+    }
+
+    #[test]
+    fn queue_retry_preserves_auto_transcribe_flag() {
+        let queue = QueueCoordinator::new();
+        let failed_job = JobId::new();
+        queue.enqueue_with_options(failed_job, true).unwrap();
+
+        // Simulate popping the job and failing it (ActiveJobGuard drops -> finish_active).
+        let (popped, _cancel) = queue.pop_next().unwrap();
+        assert_eq!(popped, failed_job);
+        queue.finish_active(failed_job);
+
+        // Retrying preserves the auto_transcribe flag.
+        queue.enqueue(failed_job).unwrap();
+        let (retried, _cancel) = queue.pop_next().unwrap();
+        assert_eq!(retried, failed_job);
+        assert!(queue.take_auto_transcribe(failed_job));
+        assert!(!queue.take_auto_transcribe(failed_job));
+
+        // Cancelling a pending job also preserves the flag until retry completes.
+        let cancelled_job = JobId::new();
+        queue.enqueue_with_options(cancelled_job, true).unwrap();
+        assert!(matches!(
+            queue.request_cancel(cancelled_job),
+            CancelTarget::RemovedPending
+        ));
+        queue.enqueue(cancelled_job).unwrap();
+        let (retried_cancel, _cancel) = queue.pop_next().unwrap();
+        assert_eq!(retried_cancel, cancelled_job);
+        assert!(queue.take_auto_transcribe(cancelled_job));
+        queue.finish_active(cancelled_job);
+
+        // Shutdown clears remaining flags.
+        let shutdown_job = JobId::new();
+        queue.enqueue_with_options(shutdown_job, true).unwrap();
+        let drained = queue.cancel_all_and_wake();
+        assert_eq!(drained, vec![shutdown_job]);
+        assert!(!queue.take_auto_transcribe(shutdown_job));
+    }
+
+    #[test]
+    fn library_search_returns_transcript_hits_with_timestamps() {
+        let server = TestServer::start(None);
+        let store = SpoolStore::open(&server.paths.db_path).unwrap();
+
+        let media_id = MediaId::new();
+        let media_file = server.paths.library_dir.join("talk.mp4");
+        spool_store::durable::write_atomic(&media_file, b"talk").unwrap();
+        store
+            .insert_media(&sample_media(media_id, "Systems Talk", &media_file))
+            .unwrap();
+        store
+            .upsert_transcript(&TranscriptRecord {
+                media_id,
+                language: "en".to_owned(),
+                plain_text: "intro remarks then zero copy parsing".to_owned(),
+                segments: vec![
+                    TranscriptSegment {
+                        start_ms: 0,
+                        end_ms: 4_000,
+                        text: "intro remarks".to_owned(),
+                    },
+                    TranscriptSegment {
+                        start_ms: 42_500,
+                        end_ms: 47_000,
+                        text: "then zero copy parsing".to_owned(),
+                    },
+                ],
+                created_at_ms: now_ms(),
+            })
+            .unwrap();
+
+        let (status, body) = server.get("/v1/library?q=zero+copy", None);
+        assert_eq!(status, 200);
+        let resp: ApiLibraryResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(resp.transcript_hits.len(), 1);
+        assert_eq!(resp.transcript_hits[0].media_id, media_id);
+        assert_eq!(resp.transcript_hits[0].timestamp_ms, Some(42_500));
+        assert!(resp.transcript_hits[0].snippet.contains("zero"));
+
+        // Absent query yields empty transcript_hits.
+        let (status, body) = server.get("/v1/library", None);
+        assert_eq!(status, 200);
+        let resp: ApiLibraryResponse = serde_json::from_slice(&body).unwrap();
+        assert!(resp.transcript_hits.is_empty());
+    }
+
+    #[test]
+    fn grab_accepts_optional_auto_transcribe_field() {
+        let server = TestServer::start(None);
+        // Backwards compatible when omitted (still validates URL).
+        let (status, _body) = server.post_json("/v1/grab", r#"{"url":"file:///etc/passwd"}"#, None);
+        assert_eq!(status, 400);
+
+        // Parses cleanly with auto_transcribe: true.
+        let (status, body) = server.post_json(
+            "/v1/grab",
+            r#"{"url":"file:///etc/passwd","auto_transcribe":true}"#,
+            None,
+        );
+        assert_eq!(status, 400);
+        let err: ApiErrorBody = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err.code, "bad_request");
+
+        // Enqueuing a valid URL with auto_transcribe records the flag in QueueCoordinator.
+        let queue = QueueCoordinator::new();
+        let job_id = JobId::new();
+        queue.enqueue_with_options(job_id, true).unwrap();
+        assert!(queue.take_auto_transcribe(job_id));
+        assert!(!queue.take_auto_transcribe(job_id));
+
+        let playlist_req: ApiPlaylistGrabRequest = serde_json::from_str(
+            r#"{"url":"https://example.com/playlist","limit":15,"auto_transcribe":true}"#,
+        )
+        .unwrap();
+        assert_eq!(playlist_req.limit, Some(15));
+        assert!(playlist_req.auto_transcribe);
     }
 
     #[test]

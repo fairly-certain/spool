@@ -41,6 +41,98 @@ pub(crate) const TERMUX_PROBE_ACTION_URL: &str = "https://spool-local.invalid/te
 /// Internal action URI intercepted by `SpoolActivity` to run resumable local sandbox bootstrap.
 pub(crate) const TERMUX_BOOTSTRAP_ACTION_URL: &str = "https://spool-local.invalid/termux/bootstrap";
 
+/// Builds the internal action URI intercepted by `SpoolActivity` to save an exported file into
+/// the device gallery or music collection via `MediaStore`.
+#[must_use]
+pub(crate) fn media_save_action_url(file_name: &str, mime: &str, title: &str) -> String {
+    format!(
+        "https://spool-local.invalid/media/save?file={}&mime={}&title={}",
+        percent_encode_query_value(file_name),
+        percent_encode_query_value(mime),
+        percent_encode_query_value(title),
+    )
+}
+
+/// Builds the internal action URI intercepted by `SpoolActivity` to open an exported file in an
+/// external Android player or viewer.
+#[must_use]
+pub(crate) fn media_open_action_url(file_name: &str, mime: &str) -> String {
+    format!(
+        "https://spool-local.invalid/media/open?file={}&mime={}",
+        percent_encode_query_value(file_name),
+        percent_encode_query_value(mime),
+    )
+}
+
+/// Percent-encodes a query-string parameter value per RFC 3986 unreserved characters.
+#[must_use]
+pub(crate) fn percent_encode_query_value(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            let hi = usize::from(byte >> 4);
+            let lo = usize::from(byte & 0x0f);
+            out.push(char::from(HEX[hi]));
+            out.push(char::from(HEX[lo]));
+        }
+    }
+    out
+}
+
+/// Returns `true` when the file extension identifies an audio-only media file.
+#[must_use]
+pub(crate) fn is_audio_path(file_path: &str) -> bool {
+    let Some(ext) = Path::new(file_path).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.trim().to_ascii_lowercase().as_str(),
+        "mp3" | "m4a" | "wav" | "flac" | "ogg" | "opus" | "aac" | "weba"
+    )
+}
+
+/// Returns a best-effort MIME type for a media file path.
+#[must_use]
+pub(crate) fn mime_for_path(file_path: &str) -> &'static str {
+    let Some(ext) = Path::new(file_path).extension().and_then(|e| e.to_str()) else {
+        return "application/octet-stream";
+    };
+    match ext.trim().to_ascii_lowercase().as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "avi" => "video/x-msvideo",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "ogg" | "opus" => "audio/ogg",
+        "aac" => "audio/aac",
+        "weba" => "audio/webm",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Returns `true` when `raw_url` looks like a playlist URL (`list=` query param or `/playlist`).
+#[must_use]
+pub(crate) fn is_playlist_url(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    let path_lower = parsed.path().to_ascii_lowercase();
+    if path_lower.contains("/playlist") {
+        return true;
+    }
+    parsed
+        .query_pairs()
+        .any(|(k, v)| k.eq_ignore_ascii_case("list") && !v.trim().is_empty())
+}
+
 /// Minimal one-second Termux command enabling external-app triggers and returning to Spool.
 pub(crate) const TERMUX_UNLOCK_COMMAND: &str = "mkdir -p ~/.termux && (grep -qxF 'allow-external-apps=true' ~/.termux/termux.properties 2>/dev/null || echo 'allow-external-apps=true' >> ~/.termux/termux.properties) && termux-reload-settings && am start -n dev.fairlycertain.spool/.SpoolActivity";
 
@@ -105,6 +197,10 @@ pub(crate) struct SandboxConfig {
     pub(crate) local_setup_completed: bool,
     #[serde(default)]
     pub(crate) manual_termux_mode: bool,
+    #[serde(default)]
+    pub(crate) auto_grab_on_share: bool,
+    #[serde(default)]
+    pub(crate) auto_transcribe_on_grab: bool,
 }
 
 impl fmt::Debug for SandboxConfig {
@@ -115,6 +211,8 @@ impl fmt::Debug for SandboxConfig {
             .field("appearance", &self.appearance)
             .field("local_setup_completed", &self.local_setup_completed)
             .field("manual_termux_mode", &self.manual_termux_mode)
+            .field("auto_grab_on_share", &self.auto_grab_on_share)
+            .field("auto_transcribe_on_grab", &self.auto_transcribe_on_grab)
             .finish()
     }
 }
@@ -127,6 +225,8 @@ impl Default for SandboxConfig {
             appearance: AppearanceMode::System,
             local_setup_completed: false,
             manual_termux_mode: false,
+            auto_grab_on_share: false,
+            auto_transcribe_on_grab: false,
         }
     }
 }
@@ -173,12 +273,44 @@ fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> &str {
     &raw[..end]
 }
 
+/// Sanitises a media title into an export filename stem safe for Android's `SpoolMediaProvider`.
+///
+/// Delegates to [`spool_core::sanitize_filename`] and collapses consecutive `.` runs so stems like
+/// `"Wait... What"` never contain `..`.
+#[must_use]
+pub(crate) fn sanitize_filename(title: &str) -> String {
+    let raw = spool_core::sanitize_filename(title);
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_dot = false;
+    for ch in raw.chars() {
+        if ch == '.' {
+            if !prev_dot {
+                out.push('.');
+            }
+            prev_dot = true;
+        } else {
+            out.push(ch);
+            prev_dot = false;
+        }
+    }
+    let trimmed = out.trim_end_matches([' ', '.']);
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "media".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 /// Builds a unique, immutable export path inside `export_dir` bounded safely under `NAME_MAX`.
 #[must_use]
 pub(crate) fn build_export_path(export_dir: &Path, title: &str, file_path: &str) -> PathBuf {
-    let raw_stem = spool_core::sanitize_filename(title);
+    let raw_stem = sanitize_filename(title);
     let stem = truncate_utf8_bytes(&raw_stem, MAX_EXPORT_STEM_BYTES).trim_end_matches([' ', '.']);
-    let safe_stem = if stem.is_empty() { "media" } else { stem };
+    let safe_stem = if stem.is_empty() || stem == "." || stem == ".." {
+        "media"
+    } else {
+        stem
+    };
     let ext = Path::new(file_path)
         .extension()
         .and_then(|e| e.to_str())
@@ -325,6 +457,8 @@ pub(crate) fn load_config(path: &Path) -> SandboxConfig {
         appearance: decoded.appearance,
         local_setup_completed: decoded.local_setup_completed,
         manual_termux_mode: decoded.manual_termux_mode,
+        auto_grab_on_share: decoded.auto_grab_on_share,
+        auto_transcribe_on_grab: decoded.auto_transcribe_on_grab,
     }
 }
 

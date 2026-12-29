@@ -132,6 +132,23 @@ internal data class BundledSpoolCliInfo(
     val sha256: String?,
 )
 
+internal data class LastMediaSaveSnapshot(
+    val seq: Long = 0L,
+    val fileName: String? = null,
+    val ok: Boolean = false,
+    val destination: String? = null,
+    val error: String? = null,
+) {
+    fun toJson(): JSONObject {
+        return JSONObject()
+            .put("seq", seq)
+            .put("file_name", fileName ?: JSONObject.NULL)
+            .put("ok", ok)
+            .put("destination", destination ?: JSONObject.NULL)
+            .put("error", error ?: JSONObject.NULL)
+    }
+}
+
 internal data class TermuxHostStatus(
     val updatedAtMs: Long = 0L,
     val termuxInstalled: Boolean = false,
@@ -146,6 +163,9 @@ internal data class TermuxHostStatus(
     val bundledSpoolCliAvailable: Boolean = false,
     val bundledSpoolCliSha256: String? = null,
     val bootstrap: BootstrapSnapshot = BootstrapSnapshot(),
+    val clipboardUrl: String? = null,
+    val clipboardSeq: Long = 0L,
+    val lastMediaSave: LastMediaSaveSnapshot = LastMediaSaveSnapshot(),
 ) {
     fun toJson(): JSONObject {
         return JSONObject()
@@ -162,6 +182,9 @@ internal data class TermuxHostStatus(
             .put("bundled_spool_cli_available", bundledSpoolCliAvailable)
             .put("bundled_spool_cli_sha256", bundledSpoolCliSha256 ?: JSONObject.NULL)
             .put("bootstrap", bootstrap.toJson())
+            .put("clipboard_url", clipboardUrl ?: JSONObject.NULL)
+            .put("clipboard_seq", clipboardSeq)
+            .put("last_media_save", lastMediaSave.toJson())
     }
 }
 
@@ -239,10 +262,14 @@ internal object TermuxHostStatusStore {
             }
             val restoredTools = parseProbeTools(root.optJSONObject("probe_tools"))
             val restoredBootstrap = parseBootstrap(root.optJSONObject("bootstrap"))
+            val restoredClipboardSeq = root.optLong("clipboard_seq", 0L).coerceAtLeast(0L)
+            val restoredLastMediaSave = parseLastMediaSave(root.optJSONObject("last_media_save"))
             current = current.copy(
                 externalAppsStatus = restoredExternal,
                 probeTools = restoredTools,
                 bootstrap = restoredBootstrap,
+                clipboardSeq = restoredClipboardSeq,
+                lastMediaSave = restoredLastMediaSave,
             )
         } catch (err: Exception) {
             Log.w(TAG, "Failed to restore host_status.json: ${err.message}")
@@ -302,6 +329,19 @@ internal object TermuxHostStatusStore {
                 lastError = parsedError,
             )
         }
+    }
+
+    private fun parseLastMediaSave(obj: JSONObject?): LastMediaSaveSnapshot {
+        if (obj == null) {
+            return LastMediaSaveSnapshot()
+        }
+        return LastMediaSaveSnapshot(
+            seq = obj.optLong("seq", 0L).coerceAtLeast(0L),
+            fileName = optNullableString(obj, "file_name"),
+            ok = obj.optBoolean("ok", false),
+            destination = optNullableString(obj, "destination"),
+            error = optNullableString(obj, "error"),
+        )
     }
 
     private fun optNullableString(obj: JSONObject, key: String): String? {

@@ -1168,6 +1168,31 @@ pub struct ApiGrabRequest {
     pub quality: Option<VideoQuality>,
     #[serde(default)]
     pub output_format: Option<OutputFormat>,
+    #[serde(default)]
+    pub auto_transcribe: bool,
+}
+
+/// Request body for `POST /v1/grab/playlist`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiPlaylistGrabRequest {
+    pub url: String,
+    #[serde(default)]
+    pub preset: Option<Preset>,
+    #[serde(default)]
+    pub quality: Option<VideoQuality>,
+    #[serde(default)]
+    pub output_format: Option<OutputFormat>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub auto_transcribe: bool,
+}
+
+/// Response for `POST /v1/grab/playlist`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiPlaylistGrabResponse {
+    pub jobs: Vec<JobRecord>,
+    pub total_entries: usize,
 }
 
 /// Response for `POST /v1/grab` (202 Accepted) and `POST /v1/queue/{job_id}/cancel`.
@@ -1190,12 +1215,23 @@ pub struct ApiProbeRequest {
     pub url: String,
 }
 
+/// Highlighted FTS5 transcript snippet hit returned alongside `/v1/library?q=...`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiTranscriptHit {
+    pub media_id: MediaId,
+    pub snippet: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_ms: Option<u64>,
+}
+
 /// Response for `GET /v1/library`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiLibraryResponse {
     pub media: Vec<MediaRecord>,
     #[serde(default)]
     pub summaries: Vec<MediaSummaryMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transcript_hits: Vec<ApiTranscriptHit>,
 }
 
 /// Response for `GET /v1/library/{media_id}`.
@@ -1246,6 +1282,14 @@ pub struct ApiEventsResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiShutdownResponse {
     pub ok: bool,
+    pub message: String,
+}
+
+/// Response for `DELETE /v1/library/{media_id}` and `DELETE /v1/clips/{clip_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiDeleteResponse {
+    pub ok: bool,
+    pub deleted: bool,
     pub message: String,
 }
 

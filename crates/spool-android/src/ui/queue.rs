@@ -1,18 +1,22 @@
-//! Queue tab: compact header, Grab form with quality/format chips, and live job list.
+//! Queue tab: smart clipboard pill, Grab card with live pre-grab probe preview and playlist
+//! choice, fast share quick-grab presets, and live job list with thumbnails.
 
 use rune::{El, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, TextInput};
-use spool_protocol::{JobRecord, JobState, OutputFormat, ProgressEvent, VideoQuality};
+use rune_kit::{Button, ButtonVariant, IconButton, IconButtonVariant, TextInput};
+use spool_protocol::{JobRecord, JobState, MediaProbe, OutputFormat, ProgressEvent, VideoQuality};
 
-use crate::config::{DEFAULT_ENDPOINT, TERMUX_BATTERY_ACTION_URL, TERMUX_START_ACTION_URL};
+use crate::config::{
+    DEFAULT_ENDPOINT, TERMUX_BATTERY_ACTION_URL, TERMUX_START_ACTION_URL, is_audio_path,
+    is_playlist_url,
+};
 use crate::state::{
-    AppState, ConnectionState, Tab, is_active_job, is_dns_background_error, is_retryable_job,
-    job_count_label, job_display_title,
+    AppState, ConnectionState, PlaylistGrabChoice, ProbeState, Tab, is_active_job,
+    is_dns_background_error, is_retryable_job, job_count_label, job_display_title,
 };
 use crate::theme::{METRICS, Paint};
 use crate::ui::{
     chip_button, connection_pill, format_bytes, format_duration, format_speed, icons, scroll_pane,
-    status_pill,
+    status_pill, thumbnail_box,
 };
 
 const QUALITY_CHIPS: &[(VideoQuality, &str, &str)] = &[
@@ -27,6 +31,33 @@ const FORMAT_CHIPS: &[(OutputFormat, &str, &str)] = &[
     (OutputFormat::Mp4, "MP4", "format-mp4"),
     (OutputFormat::M4a, "M4A", "format-m4a"),
     (OutputFormat::Mp3, "MP3", "format-mp3"),
+];
+
+const QUICK_GRAB_PRESETS: &[(VideoQuality, OutputFormat, &str, &str)] = &[
+    (
+        VideoQuality::Fhd1080p,
+        OutputFormat::Mp4,
+        "Video 1080p",
+        "quick-grab-1080p",
+    ),
+    (
+        VideoQuality::Hd720p,
+        OutputFormat::Mp4,
+        "Video 720p",
+        "quick-grab-720p",
+    ),
+    (
+        VideoQuality::AudioOnly,
+        OutputFormat::M4a,
+        "Audio M4A",
+        "quick-grab-m4a",
+    ),
+    (
+        VideoQuality::Best,
+        OutputFormat::Auto,
+        "Best",
+        "quick-grab-best",
+    ),
 ];
 
 pub(crate) fn view(state: &AppState, p: Paint) -> El {
@@ -86,6 +117,11 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
     ) {
         content = content.child(tools_missing_card(state.doctor_update_busy, p));
     }
+
+    if let Some(clip_url) = state.clipboard_suggestion() {
+        content = content.child(clipboard_pill(clip_url, p));
+    }
+
     content = content.child(grab_card(state, p)).child(queue_header);
 
     if state.jobs.is_empty() {
@@ -113,6 +149,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .is_some_and(|h| !h.termux_battery_unrestricted);
         for job in &state.jobs {
             content = content.child(job_card(
+                state,
                 job,
                 state.progress.get(&job.id),
                 battery_restricted,
@@ -129,6 +166,71 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .min_h(0.0)
         .child(header)
         .child(scroll_pane("queue-scroll-area", "queue-scroll", content, p))
+}
+
+fn clipboard_pill(url: &str, p: Paint) -> El {
+    let display = compact_url_display(url);
+    row()
+        .key("clipboard-grab-pill")
+        .w_full()
+        .items_center()
+        .gap(METRICS.gap_sm)
+        .pl(METRICS.pad_card)
+        .pr(METRICS.pad_xs)
+        .py(METRICS.pad_sm)
+        .radius(METRICS.radius_md)
+        .fill(p.bg_elevated())
+        .border(METRICS.border_w, p.accent())
+        .child(
+            row()
+                .key("clipboard-accept-button")
+                .role("button")
+                .label("Grab copied link")
+                .focusable(true)
+                .grow(1.0)
+                .min_w(0.0)
+                .items_center()
+                .gap(METRICS.gap_sm)
+                .on_press(AppState::accept_clipboard_suggestion)
+                .child(icon(&icons::LINK, METRICS.icon_sm).color(p.accent()))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            text("Grab copied link")
+                                .font(p.card_title())
+                                .color(p.text()),
+                        )
+                        .child(
+                            text(display)
+                                .font(p.caption())
+                                .color(p.muted())
+                                .max_lines(1),
+                        ),
+                ),
+        )
+        .child(
+            IconButton::new(&icons::CLOSE)
+                .variant(IconButtonVariant::Ghost)
+                .help("Dismiss copied link")
+                .on_press(AppState::dismiss_clipboard_suggestion)
+                .build(p.k)
+                .key("clipboard-dismiss-button"),
+        )
+}
+
+fn compact_url_display(raw: &str) -> String {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return raw.to_owned();
+    };
+    let host = parsed.host_str().unwrap_or(raw);
+    let path = parsed.path();
+    if path.is_empty() || path == "/" {
+        host.to_owned()
+    } else {
+        format!("{host}{path}")
+    }
 }
 
 fn waking_local_sandbox_card(p: Paint) -> El {
@@ -246,7 +348,7 @@ fn grab_card(state: &AppState, p: Paint) -> El {
         ));
     }
 
-    col()
+    let mut card = col()
         .key("grab-card")
         .w_full()
         .padding(METRICS.pad_card)
@@ -265,15 +367,65 @@ fn grab_card(state: &AppState, p: Paint) -> El {
                 .on_submit(|s: &mut AppState, _tx: &mut Tx| s.submit_grab())
                 .build(p.k)
                 .key("grab-url-input"),
-        )
-        .child(quality_row)
-        .child(format_row)
-        .child(
-            Button::new(if state.grab_busy {
-                "Grabbing..."
-            } else {
-                "Grab"
-            })
+        );
+
+    if state.share_quick_grab_url.is_some() {
+        card = card.child(share_quick_grab_bar(p));
+    }
+
+    match &state.probe_state {
+        ProbeState::Idle => {}
+        ProbeState::Loading { .. } => {
+            card = card.child(
+                row()
+                    .key("probe-preview-loading")
+                    .w_full()
+                    .padding(METRICS.pad_sm)
+                    .radius(METRICS.radius_sm)
+                    .fill(p.bg_elevated())
+                    .child(
+                        text("Checking link preview...")
+                            .font(p.caption())
+                            .color(p.muted()),
+                    ),
+            );
+        }
+        ProbeState::Ready(probe) => {
+            card = card.child(probe_preview_card(state, probe, p));
+        }
+        ProbeState::Failed { message, .. } => {
+            card = card.child(
+                row()
+                    .key("probe-preview-error")
+                    .w_full()
+                    .padding(METRICS.pad_sm)
+                    .radius(METRICS.radius_sm)
+                    .fill(p.bg_elevated())
+                    .child(
+                        text(format!("Preview unavailable: {message}"))
+                            .font(p.caption())
+                            .color(p.muted())
+                            .wrap(),
+                    ),
+            );
+        }
+    }
+
+    let is_playlist = is_playlist_url(state.grab_url.text.trim());
+    if is_playlist {
+        card = card.child(playlist_choice_row(state.playlist_choice, p));
+    }
+
+    let submit_label = if state.grab_busy {
+        "Grabbing..."
+    } else if is_playlist && state.playlist_choice == PlaylistGrabChoice::Playlist {
+        "Grab playlist"
+    } else {
+        "Grab"
+    };
+
+    card.child(quality_row).child(format_row).child(
+        Button::new(submit_label)
             .variant(ButtonVariant::Contrast)
             .disabled(state.grab_busy)
             .on_press(AppState::submit_grab)
@@ -281,10 +433,114 @@ fn grab_card(state: &AppState, p: Paint) -> El {
             .key("grab-submit-button")
             .w_full()
             .h(METRICS.touch_h),
+    )
+}
+
+fn share_quick_grab_bar(p: Paint) -> El {
+    let mut presets = row().w_full().flex_wrap().gap(METRICS.gap_sm);
+    for &(quality, format, label, key) in QUICK_GRAB_PRESETS {
+        presets = presets.child(
+            Button::new(label)
+                .variant(ButtonVariant::Neutral)
+                .on_press(move |s: &mut AppState| s.quick_grab(quality, format))
+                .build(p.k)
+                .key(key),
+        );
+    }
+    col()
+        .key("share-quick-grab-bar")
+        .w_full()
+        .padding(METRICS.pad_sm)
+        .gap(METRICS.gap_sm)
+        .radius(METRICS.radius_sm)
+        .fill(p.bg_elevated())
+        .border(METRICS.border_w, p.border())
+        .child(
+            text("Quick grab shared link")
+                .font(p.chip_text())
+                .color(p.text()),
+        )
+        .child(presets)
+}
+
+fn probe_preview_card(state: &AppState, probe: &MediaProbe, p: Paint) -> El {
+    let thumb = probe
+        .thumbnail_url
+        .as_deref()
+        .and_then(|url| state.remote_thumbnail(url));
+    let mut meta_parts = Vec::new();
+    if let Some(uploader) = probe.uploader.as_deref().filter(|u| !u.trim().is_empty()) {
+        meta_parts.push(uploader.to_owned());
+    }
+    if let Some(dur) = probe.duration_seconds {
+        meta_parts.push(format_duration(dur));
+    }
+    if let Some(est) = state.estimated_probe_size(probe) {
+        meta_parts.push(format!("~{}", format_bytes(est)));
+    }
+    row()
+        .key("probe-preview-card")
+        .w_full()
+        .padding(METRICS.pad_sm)
+        .gap(METRICS.gap_sm)
+        .radius(METRICS.radius_sm)
+        .fill(p.bg_elevated())
+        .border(METRICS.border_w, p.border())
+        .child(thumbnail_box(
+            thumb,
+            METRICS.probe_thumb_w,
+            METRICS.probe_thumb_h,
+            false,
+            probe.duration_seconds,
+            p,
+        ))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(METRICS.gap_xs)
+                .child(
+                    text(&probe.title)
+                        .font(p.card_title())
+                        .color(p.text())
+                        .max_lines(2)
+                        .wrap(),
+                )
+                .child(
+                    text(meta_parts.join(" · "))
+                        .font(p.caption())
+                        .color(p.muted())
+                        .wrap(),
+                ),
         )
 }
 
+fn playlist_choice_row(choice: PlaylistGrabChoice, p: Paint) -> El {
+    row()
+        .key("playlist-choice-row")
+        .w_full()
+        .items_center()
+        .flex_wrap()
+        .gap(METRICS.gap_sm)
+        .child(icon(&icons::LIST, METRICS.icon_sm).color(p.accent()))
+        .child(chip_button(
+            "playlist-choice-single",
+            "This video only",
+            choice == PlaylistGrabChoice::SingleVideo,
+            |s: &mut AppState| s.set_playlist_choice(PlaylistGrabChoice::SingleVideo),
+            p,
+        ))
+        .child(chip_button(
+            "playlist-choice-all",
+            "Grab playlist",
+            choice == PlaylistGrabChoice::Playlist,
+            |s: &mut AppState| s.set_playlist_choice(PlaylistGrabChoice::Playlist),
+            p,
+        ))
+}
+
 fn job_card(
+    state: &AppState,
     job: &JobRecord,
     progress: Option<&ProgressEvent>,
     battery_restricted: bool,
@@ -297,6 +553,39 @@ fn job_card(
         JobState::Queued | JobState::Paused => p.warning_colors(),
     };
     let job_id = job.id;
+    let thumb = job
+        .thumbnail_path
+        .is_some()
+        .then(|| state.job_thumbnail(job_id))
+        .flatten();
+    let is_audio = job.output_format.is_some_and(OutputFormat::is_audio)
+        || job.output_path.as_deref().is_some_and(is_audio_path);
+
+    let mut header = row().w_full().items_start().gap(METRICS.gap_sm);
+    if thumb.is_some() {
+        header = header.child(thumbnail_box(
+            thumb,
+            METRICS.job_thumb_w,
+            METRICS.job_thumb_h,
+            is_audio,
+            job.duration_seconds,
+            p,
+        ));
+    }
+    header = header.child(
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(METRICS.gap_xs)
+            .child(
+                text(job_display_title(job))
+                    .font(p.card_title())
+                    .color(p.text())
+                    .max_lines(2)
+                    .wrap(),
+            )
+            .child(status_pill(job.state.as_str(), state_colors, p)),
+    );
 
     let mut card = col()
         .key(format!("job-card-{}", job.id))
@@ -306,22 +595,7 @@ fn job_card(
         .radius(METRICS.radius_md)
         .fill(p.bg_card())
         .border(METRICS.border_w, p.border())
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(METRICS.gap_sm)
-                .child(
-                    text(job_display_title(job))
-                        .font(p.card_title())
-                        .color(p.text())
-                        .max_lines(2)
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(status_pill(job.state.as_str(), state_colors, p)),
-        );
+        .child(header);
 
     if let Some(ev) = progress
         && is_active_job(job.state)
