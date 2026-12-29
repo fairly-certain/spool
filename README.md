@@ -46,7 +46,7 @@ Spool owns the download queue, SQLite WAL + FTS5 library, cleaned transcripts, t
 
 - **Concurrent download queue**: 3-worker download pool with live byte, speed, and ETA progress, pause/resume, and queue clear/remove controls.
 - **Format & quality controls**: pick quality ceilings (`Best`, `4K`, `1080p`, `720p`, `480p`, `Audio`) and target containers or audio formats (`Auto`, `MP4`, `MKV`, `WebM`, `MP3`, `M4A`, `WAV`, `FLAC`).
-- **Library, transcripts, and clips**: GPU-resized video thumbnails, off-thread SQLite FTS5 search across titles and transcripts, in-app transcript copy/refresh and local audio transcription (`Hex` / `WhisperKit`), zero-watcher missing-file detection with graceful folder reveal and one-click re-download, and direct clip creation.
+- **Library, transcripts, and clips**: GPU-resized video thumbnails, off-thread SQLite FTS5 search across titles, uploaders, IDs, and transcripts, persisted video chapters in the media inspector (click a chapter to fill clip bounds), in-app transcript copy/refresh and local audio transcription (`Hex` / `WhisperKit`), zero-watcher missing-file detection with graceful folder reveal and one-click re-download, and direct clip creation.
 - **Subscriptions, Events & sessions**: Subscriptions tab with 4-worker parallel polling, an **Events** tab to configure shell-free event hooks, emit triggers, and inspect recent events, plus optional Browser Session Cookies for Chrome, Brave, Firefox, Safari, and Edge (no credentials are stored in Spool).
 - **Light and dark themes**: built with `rune-kit` and `rune-theme-opencode`, receiving live CLI updates over a local `0600` Unix socket (`spool.sock`).
 
@@ -76,14 +76,14 @@ spool trigger --source custom-worker --media <media-id> --detail "transcribed"
 Every CLI command accepts `--json` for machine-readable output, `--data-dir` / `--library-dir` overrides, and `--agent <name>` for audit logging in `agent_audit`.
 
 ```sh
-spool doctor --update                                  # check tools and update managed yt-dlp nightly
-spool probe https://example.com/watch?v=123 --json     # inspect metadata, formats, and subtitle languages
-spool grab URL1 URL2 --concurrency 3 --quality 1080p   # concurrent multi-URL grab
-spool transcript <media-id-or-url> --format timestamped
+spool doctor --update                                  # check tools (including bun & cookies) and update managed yt-dlp
+spool probe https://example.com/watch?v=123 --json     # compact metadata, chapters, codec summary (--full for raw formats)
+spool grab URL1 URL2 --concurrency 3 --with-transcript # concurrent multi-URL grab with idempotent reuse & subtitles
+spool transcript <id-prefix-or-url> --format chapters --max-chars 6000
 spool audio <media-id-or-path> --mono-16k
 spool clip <media-id-or-path> --from 01:15 --to 02:30
-spool frames <media-id-or-path> --every 20 --max-frames 8
-spool library search "sqlite wal" --json
+spool frames <media-id-or-path> --chapters --contact-sheet
+spool library search "sqlite wal" --json               # searches transcripts, titles, uploaders, and IDs
 spool subs poll --limit 10 --grab
 spool events --limit 20 --json
 spool wait --kind transcript_missing --timeout-sec 45 --json
