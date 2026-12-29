@@ -252,17 +252,28 @@ fn manifest_declares_required_android_entries() {
         !app_tag.contains("android:hardwareAccelerated"),
         "keep <application> hardware-accelerated"
     );
+    assert!(
+        manifest
+            .contains(r#"<uses-permission android:name="com.termux.permission.RUN_COMMAND" />"#)
+            && manifest.contains(r#"<package android:name="com.termux" />"#),
+        "manifest must declare Termux RUN_COMMAND permission and package query"
+    );
+    assert!(
+        manifest.contains(r#"android:icon="@mipmap/ic_launcher""#)
+            && manifest.contains(r#"android:roundIcon="@mipmap/ic_launcher_round""#),
+        "manifest must declare Spool launcher icons"
+    );
     let activity_tag = manifest
         .split_once("<activity")
         .and_then(|(_, rest)| rest.split_once('>'))
         .expect("<activity> tag present")
         .0;
     assert!(
-        activity_tag.contains(r#"android:name="dev.rune.RuneActivity""#)
+        activity_tag.contains(r#"android:name="dev.fairlycertain.spool.SpoolActivity""#)
             && activity_tag.contains(r#"android:hardwareAccelerated="false""#)
             && activity_tag.contains(r#"android:launchMode="singleTask""#)
             && activity_tag.contains(r#"android:windowSoftInputMode="adjustNothing""#),
-        "RuneActivity flags must match Rune Android requirements"
+        "SpoolActivity flags must match Rune Android requirements"
     );
     assert!(
         manifest.contains(r#"android:name="dev.rune.lib_name""#)

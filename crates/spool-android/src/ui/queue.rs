@@ -4,6 +4,9 @@ use rune::{El, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, TextInput};
 use spool_protocol::{JobRecord, JobState, OutputFormat, ProgressEvent, VideoQuality};
 
+use crate::config::{
+    DEFAULT_ENDPOINT, TERMUX_OPEN_ACTION_URL, TERMUX_SETUP_COMMAND, TERMUX_START_ACTION_URL,
+};
 use crate::state::{
     AppState, ConnectionState, Tab, is_active_job, is_retryable_job, job_count_label,
     job_display_title,
@@ -72,7 +75,11 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
     }
 
     let mut content = col().w_full().px(METRICS.pad_outer).gap(METRICS.gap_md);
-    if matches!(
+    if matches!(state.connection, ConnectionState::Offline { .. })
+        && state.config.endpoint_url == DEFAULT_ENDPOINT
+    {
+        content = content.child(local_sandbox_onboarding_card(p));
+    } else if matches!(
         state.connection,
         ConnectionState::Connected {
             tools_ready: false,
@@ -114,6 +121,72 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .min_h(0.0)
         .child(header)
         .child(scroll_pane("queue-scroll-area", "queue-scroll", content, p))
+}
+
+fn local_sandbox_onboarding_card(p: Paint) -> El {
+    let info = p.info_colors();
+    col()
+        .key("queue-termux-onboarding")
+        .w_full()
+        .padding(METRICS.pad_card)
+        .gap(METRICS.gap_sm)
+        .radius(METRICS.radius_md)
+        .fill(info.bg)
+        .border(METRICS.border_w, info.border)
+        .child(
+            text("Run Spool on this phone")
+                .font(p.card_title())
+                .color(info.fg),
+        )
+        .child(
+            text("Tap Start Local Sandbox to launch Spool in Termux. First time? Copy the one-time setup command, open Termux, and paste it once.")
+                .font(p.caption())
+                .color(info.fg)
+                .wrap(),
+        )
+        .child(
+            Button::new("Start Local Sandbox")
+                .variant(ButtonVariant::Contrast)
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    drop(tx.open_url(TERMUX_START_ACTION_URL));
+                    s.error = None;
+                    s.notice = Some("Starting local Spool sandbox in Termux...".to_owned());
+                })
+                .build(p.k)
+                .w_full()
+                .key("queue-start-termux"),
+        )
+        .child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .gap(METRICS.gap_sm)
+                .child(
+                    Button::new("Copy Setup Command")
+                        .variant(ButtonVariant::Neutral)
+                        .icon(&icons::COPY)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            tx.copy(TERMUX_SETUP_COMMAND.to_owned());
+                            s.error = None;
+                            s.notice = Some(
+                                "Setup command copied. Open Termux, paste, and press Enter once."
+                                    .to_owned(),
+                            );
+                        })
+                        .build(p.k)
+                        .key("queue-copy-termux-setup"),
+                )
+                .child(
+                    Button::new("Open Termux")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            drop(tx.open_url(TERMUX_OPEN_ACTION_URL));
+                            s.notice = Some("Opening Termux...".to_owned());
+                        })
+                        .build(p.k)
+                        .key("queue-open-termux"),
+                ),
+        )
 }
 
 fn tools_missing_card(update_busy: bool, p: Paint) -> El {

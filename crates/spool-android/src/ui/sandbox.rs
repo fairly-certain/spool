@@ -4,10 +4,12 @@ use rune::{El, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Divider, TextInput};
 use spool_protocol::ToolStatus;
 
-use crate::config::AppearanceMode;
+use crate::config::{
+    AppearanceMode, TERMUX_OPEN_ACTION_URL, TERMUX_SETUP_COMMAND, TERMUX_START_ACTION_URL,
+};
 use crate::state::{AppState, ConnectionState};
 use crate::theme::{METRICS, Paint};
-use crate::ui::{chip_button, scroll_pane, status_pill};
+use crate::ui::{chip_button, icons, scroll_pane, status_pill};
 
 const APPEARANCE_CHIPS: &[(AppearanceMode, &str, &str)] = &[
     (AppearanceMode::System, "System", "appearance-system"),
@@ -340,22 +342,71 @@ fn tool_row(tool: &ToolStatus, p: Paint) -> El {
 
 fn setup_hint_card(p: Paint) -> El {
     col()
+        .key("sandbox-termux-card")
         .w_full()
         .padding(METRICS.pad_card)
-        .gap(METRICS.gap_xs)
+        .gap(METRICS.gap_sm)
         .radius(METRICS.radius_md)
         .fill(p.bg_card())
         .border(METRICS.border_w, p.border())
         .child(
-            text("Run inside Android Linux Terminal, Termux, or a remote host:")
+            text("On-device Termux sandbox")
+                .font(p.card_title())
+                .color(p.text()),
+        )
+        .child(
+            text("After running the one-time setup command in Termux, Spool starts its local server automatically whenever you open the app.")
                 .font(p.caption())
                 .color(p.muted())
                 .wrap(),
         )
         .child(
-            text("spool serve --bind 127.0.0.1:7780")
+            Button::new("Start Local Sandbox")
+                .variant(ButtonVariant::Contrast)
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    drop(tx.open_url(TERMUX_START_ACTION_URL));
+                    s.error = None;
+                    s.notice = Some("Starting local Spool sandbox in Termux...".to_owned());
+                })
+                .build(p.k)
+                .w_full()
+                .key("sandbox-start-termux"),
+        )
+        .child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .gap(METRICS.gap_sm)
+                .child(
+                    Button::new("Copy Setup Command")
+                        .variant(ButtonVariant::Neutral)
+                        .icon(&icons::COPY)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            tx.copy(TERMUX_SETUP_COMMAND.to_owned());
+                            s.error = None;
+                            s.notice = Some(
+                                "Setup command copied. Open Termux, paste, and press Enter once."
+                                    .to_owned(),
+                            );
+                        })
+                        .build(p.k)
+                        .key("sandbox-copy-termux-setup"),
+                )
+                .child(
+                    Button::new("Open Termux")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            drop(tx.open_url(TERMUX_OPEN_ACTION_URL));
+                            s.notice = Some("Opening Termux...".to_owned());
+                        })
+                        .build(p.k)
+                        .key("sandbox-open-termux"),
+                ),
+        )
+        .child(
+            text("Or run manually on any Linux/macOS host: spool serve --bind 127.0.0.1:7780")
                 .font(p.k.ty.mono)
-                .color(p.text())
+                .color(p.muted())
                 .wrap(),
         )
 }

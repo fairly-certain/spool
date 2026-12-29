@@ -258,8 +258,16 @@ AAPT2_LINK_ARGS+=(-o "$OUT/unaligned.apk")
 echo "Linking Android manifest and resources..."
 "$BUILD_TOOLS/aapt2" "${AAPT2_LINK_ARGS[@]}"
 
-echo "Compiling Rune Kotlin host from $RUNE_KT_DIR..."
-kotlinc -cp "$ANDROID_JAR" -jvm-target 11 -d "$OUT/classes.jar" "$RUNE_KT_DIR"/*.kt
+KT_SOURCES=("$RUNE_KT_DIR"/*.kt)
+APP_KT_DIR="$CRATE_DIR/android/src/main/java"
+if [ -d "$APP_KT_DIR" ]; then
+  while IFS= read -r kt_file; do
+    KT_SOURCES+=("$kt_file")
+  done < <(find "$APP_KT_DIR" -type f -name '*.kt' | sort)
+fi
+
+echo "Compiling Rune and Spool Kotlin sources (${#KT_SOURCES[@]} files)..."
+kotlinc -cp "$ANDROID_JAR" -jvm-target 11 -d "$OUT/classes.jar" "${KT_SOURCES[@]}"
 
 KOTLIN_STDLIB=""
 KOTLINC_BIN="$(command -v kotlinc)"

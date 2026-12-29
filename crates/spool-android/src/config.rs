@@ -13,6 +13,25 @@ pub(crate) const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:7780";
 /// Android emulator loopback alias reaching the host machine's `spool serve`.
 pub(crate) const EMULATOR_ENDPOINT: &str = "http://10.0.2.2:7780";
 
+/// Internal action URI intercepted by `SpoolActivity` to start `spool serve` in Termux.
+pub(crate) const TERMUX_START_ACTION_URL: &str = "https://spool-local.invalid/termux/start";
+
+/// Internal action URI intercepted by `SpoolActivity` to launch Termux (or its releases page).
+pub(crate) const TERMUX_OPEN_ACTION_URL: &str = "https://spool-local.invalid/termux/open";
+
+/// One-time Termux bootstrap command enabling external-app triggers, installing media tools,
+/// installing a downloaded `spool` binary if present, and launching `spool serve`.
+pub(crate) const TERMUX_SETUP_COMMAND: &str = concat!(
+    "mkdir -p ~/.termux && ",
+    "(grep -qxF 'allow-external-apps=true' ~/.termux/termux.properties 2>/dev/null || ",
+    "echo 'allow-external-apps=true' >> ~/.termux/termux.properties) && ",
+    "pkg update -y && pkg install -y python ffmpeg deno && ",
+    "pip install -U yt-dlp && ",
+    "(test -f /sdcard/Download/spool && cp /sdcard/Download/spool \"$PREFIX/bin/spool\" && chmod +x \"$PREFIX/bin/spool\" || true) && ",
+    "termux-reload-settings && ",
+    "nohup spool serve --bind 127.0.0.1:7780 >> ~/.spool-serve.log 2>&1 </dev/null &"
+);
+
 /// JSON file stored under `rune::android::files_dir()` when running on Android.
 pub(crate) const CONFIG_FILE_NAME: &str = "spool_android_config.json";
 
