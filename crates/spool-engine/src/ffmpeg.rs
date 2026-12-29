@@ -19,6 +19,13 @@ const FAST_SEEK_INTERVAL_THRESHOLD_SECONDS: u64 = 15;
 const FAST_SEEK_MIN_DURATION_SECONDS: f64 = 60.0;
 const FAST_SEEK_MIN_EXPECTED_FRAMES: usize = 3;
 
+/// A single extracted frame image paired with its media timestamp (when known).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedFrame {
+    pub path: PathBuf,
+    pub timestamp_seconds: Option<u64>,
+}
+
 /// Options controlling bounded frame extraction with `ffmpeg`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameExtractOptions {
@@ -341,6 +348,185 @@ pub fn extract_frames_with_duration(
         max_stderr_bytes: DEFAULT_MAX_STDERR_BYTES,
     };
     run_command(&spec, cancel)
+}
+
+/// Extracts bounded frames and returns each produced file paired with its timestamp (in seconds)
+/// when deterministic timestamps are available (`timestamps_seconds` or `every_seconds`).
+pub fn extract_frames_detailed(
+    ffmpeg: &Path,
+    input: &Path,
+    output_pattern: &Path,
+    opts: &FrameExtractOptions,
+    known_duration_seconds: Option<u64>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<ExtractedFrame>, EngineError> {
+    let planned_timestamps: Option<Vec<u64>> = if !opts.timestamps_seconds.is_empty() {
+        let mut ts = opts.timestamps_seconds.clone();
+        ts.sort_unstable();
+        ts.dedup();
+        Some(ts)
+    } else if let Some(every) = opts.every_seconds {
+        let duration = known_duration_seconds.map(u64_to_f64);
+        Some(build_interval_timestamps(every, opts.max_frames, duration))
+    } else {
+        None
+    };
+
+    drop(extract_frames_with_duration(
+        ffmpeg,
+        input,
+        output_pattern,
+        opts,
+        known_duration_seconds,
+        timeout,
+        cancel,
+    )?);
+
+    let out_dir = output_pattern
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(out_dir)
+        .map_err(|err| EngineError::Io {
+            context: format!("reading frame directory '{}'", out_dir.display()),
+            detail: err.to_string(),
+        })?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .is_some_and(|e| {
+                        e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg")
+                    })
+                && !path
+                    .file_name()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .is_some_and(|n| n.eq_ignore_ascii_case("contact-sheet.jpg"))
+        })
+        .collect();
+    paths.sort();
+
+    let mut out = Vec::with_capacity(paths.len());
+    for (idx, path) in paths.into_iter().enumerate() {
+        let timestamp_seconds = planned_timestamps
+            .as_ref()
+            .and_then(|ts| ts.get(idx).copied());
+        out.push(ExtractedFrame {
+            path,
+            timestamp_seconds,
+        });
+    }
+    Ok(out)
+}
+
+/// Builds `ffmpeg` arguments to stitch extracted frames into a compact tiled JPEG contact sheet.
+pub fn build_contact_sheet_args(
+    frame_paths: &[PathBuf],
+    output: &Path,
+    tile_width: u32,
+) -> Result<Vec<String>, EngineError> {
+    if frame_paths.is_empty() {
+        return Err(EngineError::InvalidArgument(
+            "cannot build contact sheet from zero frames".to_owned(),
+        ));
+    }
+    if tile_width == 0 {
+        return Err(EngineError::InvalidArgument(
+            "tile_width must be at least 1".to_owned(),
+        ));
+    }
+    let output_str = validate_ffmpeg_path(output, "contact sheet output path")?;
+    let count = frame_paths.len();
+    let cols = if count <= 2 {
+        count
+    } else if count <= 4 {
+        2
+    } else if count <= 9 {
+        3
+    } else {
+        4
+    };
+    let rows = count.div_ceil(cols);
+
+    let mut args = vec![
+        "-hide_banner".to_owned(),
+        "-loglevel".to_owned(),
+        "error".to_owned(),
+        "-y".to_owned(),
+        "-protocol_whitelist".to_owned(),
+        "file".to_owned(),
+    ];
+
+    for (idx, path) in frame_paths.iter().enumerate() {
+        let p = validate_ffmpeg_path(path, &format!("frame input {idx}"))?;
+        args.push("-i".to_owned());
+        args.push(p);
+    }
+
+    let mut filter = String::new();
+    let tile_h = (tile_width * 9 / 16).max(64);
+    for idx in 0..count {
+        if !filter.is_empty() {
+            filter.push(';');
+        }
+        filter.push_str(&format!(
+            "[{idx}:v]scale={tile_width}:{tile_h}:force_original_aspect_ratio=decrease,pad={tile_width}:{tile_h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1[v{idx}]"
+        ));
+    }
+    filter.push(';');
+    for idx in 0..count {
+        filter.push_str(&format!("[v{idx}]"));
+    }
+    filter.push_str(&format!(
+        "concat=n={count}:v=1:a=0,tile={cols}x{rows}:padding=6:margin=6:color=black[sheet]"
+    ));
+
+    args.push("-filter_complex".to_owned());
+    args.push(filter);
+    args.push("-map".to_owned());
+    args.push("[sheet]".to_owned());
+    args.push("-frames:v".to_owned());
+    args.push("1".to_owned());
+    args.push("-q:v".to_owned());
+    args.push("3".to_owned());
+    args.push(output_str);
+    Ok(args)
+}
+
+/// Stitches extracted frame images into a single tiled JPEG contact sheet for vision agents.
+pub fn create_contact_sheet(
+    ffmpeg: &Path,
+    frame_paths: &[PathBuf],
+    output: &Path,
+    tile_width: u32,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<PathBuf, EngineError> {
+    let args = build_contact_sheet_args(frame_paths, output, tile_width)?;
+    let spec = CommandSpec {
+        program: ffmpeg.to_path_buf(),
+        args,
+        cwd: None,
+        timeout,
+        max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
+        max_stderr_bytes: DEFAULT_MAX_STDERR_BYTES,
+    };
+    run_command(&spec, cancel)?;
+    let meta = std::fs::metadata(output).map_err(|err| EngineError::Io {
+        context: format!("verifying contact sheet '{}'", output.display()),
+        detail: err.to_string(),
+    })?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(EngineError::Io {
+            context: format!("verifying contact sheet '{}'", output.display()),
+            detail: "contact sheet file is empty".to_owned(),
+        });
+    }
+    Ok(output.to_path_buf())
 }
 
 #[expect(
@@ -1076,6 +1262,29 @@ mod tests {
             args.iter()
                 .any(|a| a.contains("eq(n\\,0)+lt(prev_t\\,5)*gte(t\\,5)"))
         );
+    }
+
+    #[test]
+    fn contact_sheet_args_build_grid_and_reject_empty() {
+        let err = build_contact_sheet_args(&[], Path::new("sheet.jpg"), 320)
+            .expect_err("empty frames must fail");
+        assert!(matches!(err, EngineError::InvalidArgument(_)));
+
+        let frames = vec![
+            PathBuf::from("frame-001.jpg"),
+            PathBuf::from("frame-002.jpg"),
+            PathBuf::from("frame-003.jpg"),
+            PathBuf::from("frame-004.jpg"),
+        ];
+        let args = build_contact_sheet_args(&frames, Path::new("contact-sheet.jpg"), 320)
+            .expect("contact sheet args build");
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["-protocol_whitelist", "file"])
+        );
+        assert!(args.iter().any(|a| a.contains("tile=2x2")));
+        assert!(args.iter().any(|a| a.contains("concat=n=4:v=1:a=0")));
+        assert_eq!(args.last().map(String::as_str), Some("contact-sheet.jpg"));
     }
 
     #[test]

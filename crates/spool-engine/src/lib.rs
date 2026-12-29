@@ -27,8 +27,10 @@ pub use doctor::{
     parse_tool_version,
 };
 pub use ffmpeg::{
-    AudioExtractFormat, FrameExtractOptions, build_extract_audio_args, build_single_frame_args,
-    clip_media, extract_audio, extract_frames, extract_frames_with_duration, probe_media_codec,
+    AudioExtractFormat, ExtractedFrame, FrameExtractOptions, build_contact_sheet_args,
+    build_extract_audio_args, build_single_frame_args, clip_media, create_contact_sheet,
+    extract_audio, extract_frames, extract_frames_detailed, extract_frames_with_duration,
+    probe_media_codec,
 };
 pub use hooks::{
     DEFAULT_HOOK_TIMEOUT, HookContext, MAX_HOOK_OUTPUT_BYTES, expand_hook_argv, run_hook_command,
@@ -42,15 +44,16 @@ pub use wakelock::{
     DefaultWakeLockBackend, IDLE_RELEASE_DURATION, TermuxWakeLock, WakeLockBackend,
 };
 pub use ytdlp::{
-    FetchedSubtitles, GrabResult, InlineMediaMeta, META_PRINT_TEMPLATE, PROGRESS_TEMPLATE,
-    SinglePassGrabOutcome, build_format_args, build_grab_args, build_grab_args_full,
-    build_grab_args_with_js_runtime, build_playlist_args, build_single_pass_grab_args,
-    build_single_pass_grab_args_with_cookie_source, build_subtitle_args,
-    build_subtitle_args_with_js_runtime, fetch_subtitles, fetch_subtitles_with_cookie_source,
-    fetch_subtitles_with_cookies, fetch_subtitles_with_js_runtime, fetch_thumbnail, grab_url,
-    grab_url_full, grab_url_routed, grab_url_routed_with_js_runtime, grab_url_single_pass,
-    grab_url_single_pass_with_cookie_source, grab_url_with_cookies, grab_url_with_output,
-    list_playlist_entries, list_playlist_entries_with_cookie_source, parse_filepath_from_stdout,
+    CHAPTERS_PRINT_TEMPLATE, FetchedSubtitles, GrabResult, InlineMediaMeta, META_PRINT_TEMPLATE,
+    PROGRESS_TEMPLATE, SinglePassGrabOutcome, build_format_args, build_grab_args,
+    build_grab_args_full, build_grab_args_with_js_runtime, build_playlist_args,
+    build_single_pass_grab_args, build_single_pass_grab_args_with_cookie_source,
+    build_subtitle_args, build_subtitle_args_with_js_runtime, fetch_subtitles,
+    fetch_subtitles_with_cookie_source, fetch_subtitles_with_cookies,
+    fetch_subtitles_with_js_runtime, fetch_thumbnail, grab_url, grab_url_full, grab_url_routed,
+    grab_url_routed_with_js_runtime, grab_url_single_pass, grab_url_single_pass_with_cookie_source,
+    grab_url_with_cookies, grab_url_with_output, list_playlist_entries,
+    list_playlist_entries_with_cookie_source, parse_chapters_line, parse_filepath_from_stdout,
     parse_inline_meta_line, parse_playlist_ndjson, parse_probe_json, parse_progress_line,
     pick_matching_subtitle_lang, probe_url, probe_url_routed, probe_url_with_cookie_source,
     probe_url_with_options, with_cookie_source, with_cookies_from_browser, with_ffmpeg_location,

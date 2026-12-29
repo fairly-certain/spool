@@ -21,6 +21,7 @@ use crate::process::{
 
 const PROGRESS_PREFIX: &str = "spool-progress:";
 const META_PREFIX: &str = "spool-meta:";
+const CHAPTERS_PREFIX: &str = "spool-chapters:";
 const FILEPATH_PREFIX: &str = "spool-filepath:";
 const FILEPATH_PRINT_TEMPLATE: &str = "after_move:spool-filepath:%(filepath)j";
 const CONCURRENT_FRAGMENTS: &str = "4";
@@ -55,14 +56,16 @@ pub struct InlineMediaMeta {
     pub uploader: Option<String>,
     pub duration_seconds: Option<u64>,
     pub thumbnail_url: Option<String>,
+    pub external_id: Option<String>,
 }
 
 /// Outcome returned by [`grab_url_single_pass`] combining the download result,
-/// inline pre-download metadata, and optional full [`MediaProbe`] from `.info.json`.
+/// inline pre-download metadata, chapters, and optional full [`MediaProbe`] from `.info.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SinglePassGrabOutcome {
     pub grab: GrabResult,
     pub meta: Option<InlineMediaMeta>,
+    pub chapters: Vec<Chapter>,
     pub probe: Option<MediaProbe>,
 }
 
@@ -71,7 +74,10 @@ pub const PROGRESS_TEMPLATE: &str = "spool-progress:%(progress.status)s|%(progre
 
 /// Deterministic `yt-dlp --print before_dl:...` format parsed by [`parse_inline_meta_line`].
 /// Uses ASCII Unit Separator (`\x1f`) so titles containing colons, pipes, or brackets survive intact.
-pub const META_PRINT_TEMPLATE: &str = "before_dl:spool-meta:%(title)s\x1f%(uploader)s\x1f%(channel)s\x1f%(duration)s\x1f%(thumbnail)s";
+pub const META_PRINT_TEMPLATE: &str = "before_dl:spool-meta:%(title)s\x1f%(uploader)s\x1f%(channel)s\x1f%(duration)s\x1f%(thumbnail)s\x1f%(id)s";
+
+/// Deterministic `yt-dlp --print before_dl:...` format parsed by [`parse_chapters_line`].
+pub const CHAPTERS_PRINT_TEMPLATE: &str = "before_dl:spool-chapters:%(chapters)j";
 
 fn validate_option_value<'a>(raw: &'a str, label: &str) -> Result<&'a str, EngineError> {
     let trimmed = raw.trim();
@@ -602,6 +608,8 @@ pub fn build_single_pass_grab_args_with_cookie_source(
         "--print".to_owned(),
         META_PRINT_TEMPLATE.to_owned(),
         "--print".to_owned(),
+        CHAPTERS_PRINT_TEMPLATE.to_owned(),
+        "--print".to_owned(),
         FILEPATH_PRINT_TEMPLATE.to_owned(),
     ];
 
@@ -777,6 +785,7 @@ pub fn parse_inline_meta_line(line: &str) -> Option<InlineMediaMeta> {
     let channel_fallback = clean_meta_field(parts.next()?);
     let duration_raw = parts.next()?.trim();
     let thumbnail_url = clean_meta_field(parts.next()?);
+    let external_id = parts.next().and_then(clean_meta_field);
 
     let uploader = uploader_primary.or(channel_fallback);
     let duration_seconds = if duration_raw.is_empty()
@@ -796,7 +805,43 @@ pub fn parse_inline_meta_line(line: &str) -> Option<InlineMediaMeta> {
         uploader,
         duration_seconds,
         thumbnail_url,
+        external_id,
     })
+}
+
+/// Parses a single line emitted by `yt-dlp` using [`CHAPTERS_PRINT_TEMPLATE`].
+///
+/// Returns `Some(vec)` when the line carries the `spool-chapters:` prefix (empty vector when
+/// `yt-dlp` emits `null`/`NA`), and `None` for unrelated stdout lines.
+#[must_use]
+pub fn parse_chapters_line(line: &str) -> Option<Vec<Chapter>> {
+    let payload = line
+        .trim_end_matches(['\r', '\n'])
+        .strip_prefix(CHAPTERS_PREFIX)?
+        .trim();
+    if payload.is_empty()
+        || payload.eq_ignore_ascii_case("null")
+        || payload.eq_ignore_ascii_case("na")
+        || payload.eq_ignore_ascii_case("none")
+    {
+        return Some(Vec::new());
+    }
+    let parsed: Value = serde_json::from_str(payload).ok()?;
+    let items = parsed.as_array()?;
+    let chapters = items
+        .iter()
+        .filter_map(|item| {
+            let start_seconds = item.get("start_time").and_then(json_u64)?;
+            let end_seconds = item.get("end_time").and_then(json_u64);
+            let title = str_field(item, "title").unwrap_or_default();
+            Some(Chapter {
+                title,
+                start_seconds,
+                end_seconds,
+            })
+        })
+        .collect();
+    Some(chapters)
 }
 
 fn clean_meta_field(raw: &str) -> Option<String> {
@@ -1326,20 +1371,29 @@ where
     };
 
     let mut meta = None;
+    let mut inline_chapters: Vec<Chapter> = Vec::new();
     let output = run_command_streaming(&spec, cancel, |line| {
         if let Some(event) = parse_progress_line(job_id, line) {
             on_progress(event);
         } else if let Some(parsed_meta) = parse_inline_meta_line(line) {
             meta = Some(parsed_meta.clone());
             on_meta(parsed_meta);
+        } else if let Some(parsed_chapters) = parse_chapters_line(line) {
+            inline_chapters = parsed_chapters;
         }
     })
     .map_err(|err| enrich_ytdlp_error(err, cookies))?;
     let file_path = parse_filepath_from_stdout(&output.stdout);
     let probe = write_info_json_dir.and_then(read_info_json_probe);
+    let chapters = if inline_chapters.is_empty() {
+        probe.as_ref().map_or_else(Vec::new, |p| p.chapters.clone())
+    } else {
+        inline_chapters
+    };
     Ok(SinglePassGrabOutcome {
         grab: GrabResult { output, file_path },
         meta,
+        chapters,
         probe,
     })
 }
@@ -1390,6 +1444,7 @@ pub fn parse_filepath_from_stdout(stdout: &str) -> Option<PathBuf> {
             !line.is_empty()
                 && !line.starts_with(PROGRESS_PREFIX)
                 && !line.starts_with(META_PREFIX)
+                && !line.starts_with(CHAPTERS_PREFIX)
                 && !line.starts_with('[')
         })
         .map(PathBuf::from)
@@ -2590,7 +2645,7 @@ not json at all
 
     #[test]
     fn parse_inline_meta_line_handles_special_chars_na_and_float_duration() {
-        let full = "spool-meta:Demo: Part 1 | [HD] (2026)\x1fAlice\x1fAlice Channel\x1f123.6\x1fhttps://example.com/t.jpg\r\n";
+        let full = "spool-meta:Demo: Part 1 | [HD] (2026)\x1fAlice\x1fAlice Channel\x1f123.6\x1fhttps://example.com/t.jpg\x1fvid99\r\n";
         assert_eq!(
             parse_inline_meta_line(full),
             Some(InlineMediaMeta {
@@ -2598,6 +2653,7 @@ not json at all
                 uploader: Some("Alice".to_owned()),
                 duration_seconds: Some(124),
                 thumbnail_url: Some("https://example.com/t.jpg".to_owned()),
+                external_id: Some("vid99".to_owned()),
             })
         );
 
@@ -2609,10 +2665,11 @@ not json at all
                 uploader: Some("Fallback Channel".to_owned()),
                 duration_seconds: Some(45),
                 thumbnail_url: None,
+                external_id: None,
             })
         );
 
-        let all_missing = "spool-meta:\x1fNA\x1f\x1fNA\x1f";
+        let all_missing = "spool-meta:\x1fNA\x1f\x1fNA\x1f\x1fNA";
         assert_eq!(
             parse_inline_meta_line(all_missing),
             Some(InlineMediaMeta {
@@ -2620,11 +2677,27 @@ not json at all
                 uploader: None,
                 duration_seconds: None,
                 thumbnail_url: None,
+                external_id: None,
             })
         );
 
         assert!(parse_inline_meta_line("[download] 12.3%").is_none());
         assert!(parse_inline_meta_line("spool-meta:only-one-field").is_none());
+    }
+
+    #[test]
+    fn parse_chapters_line_handles_chapters_and_null() {
+        let raw = r#"spool-chapters:[{"start_time":0,"end_time":90,"title":"Intro"},{"start_time":90,"title":"Body"}]"#;
+        let chapters = parse_chapters_line(raw).expect("chapters parsed");
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0].title, "Intro");
+        assert_eq!(chapters[0].end_seconds, Some(90));
+        assert_eq!(chapters[1].start_seconds, 90);
+        assert_eq!(chapters[1].end_seconds, None);
+
+        assert_eq!(parse_chapters_line("spool-chapters:null"), Some(Vec::new()));
+        assert_eq!(parse_chapters_line("spool-chapters:NA"), Some(Vec::new()));
+        assert_eq!(parse_chapters_line("[download] 50%"), None);
     }
 
     #[cfg(unix)]
