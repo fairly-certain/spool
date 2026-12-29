@@ -1100,4 +1100,8 @@ fn termux_setup_command_upgrades_before_installing_packages() {
     assert!(cmd.contains("DPkg::Lock::Timeout=15"));
     assert!(cmd.contains("--force-confold"));
     assert!(cmd.contains("command -v spool"));
+    assert!(
+        cmd.contains("{ nohup spool serve "),
+        "backgrounding nohup must be grouped in braces so `&` does not background the entire && chain"
+    );
 }

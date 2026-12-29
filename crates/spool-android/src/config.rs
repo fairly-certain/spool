@@ -35,7 +35,7 @@ pub(crate) const TERMUX_SETUP_COMMAND: &str = concat!(
     "(test -f /sdcard/Download/spool && cp /sdcard/Download/spool \"$PREFIX/bin/spool\" && chmod +x \"$PREFIX/bin/spool\" || true) && ",
     "(command -v spool >/dev/null 2>&1 || { echo 'spool binary not found in $PREFIX/bin; run termux-setup-storage if it is in /sdcard/Download/spool' >&2; exit 1; }) && ",
     "termux-reload-settings && ",
-    "nohup spool serve --bind 127.0.0.1:7780 >> ~/.spool-serve.log 2>&1 </dev/null &"
+    "{ nohup spool serve --bind 127.0.0.1:7780 >> ~/.spool-serve.log 2>&1 </dev/null & }"
 );
 
 /// JSON file stored under `rune::android::files_dir()` when running on Android.
