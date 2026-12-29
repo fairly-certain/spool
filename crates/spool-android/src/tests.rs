@@ -1101,7 +1101,11 @@ fn termux_setup_command_upgrades_before_installing_packages() {
     assert!(cmd.contains("--force-confold"));
     assert!(cmd.contains("command -v spool"));
     assert!(
-        cmd.contains("{ nohup spool serve "),
-        "backgrounding nohup must be grouped in braces so `&` does not background the entire && chain"
+        cmd.contains("exec spool serve --bind 127.0.0.1:7780"),
+        "Termux setup should exec spool serve in the active session (no nohup) so closing Termux stops it cleanly and Android preserves outbound networking"
+    );
+    assert!(
+        !cmd.contains("nohup "),
+        "nohup orphans spool serve after Termux closes, causing Android 15/16 APP_BACKGROUND network blocks"
     );
 }

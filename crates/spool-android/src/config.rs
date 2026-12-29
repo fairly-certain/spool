@@ -22,7 +22,9 @@ pub(crate) const TERMUX_OPEN_ACTION_URL: &str = "https://spool-local.invalid/ter
 /// One-time Termux bootstrap command enabling external-app triggers, upgrading existing Termux
 /// libraries (`libc++` must match newly installed packages like `ffmpeg`) non-interactively with
 /// a bounded dpkg lock timeout, installing media tools, installing a downloaded `spool` binary if
-/// present, verifying `spool` is on PATH, and launching `spool serve`.
+/// present, verifying `spool` is on PATH, and running `spool serve` in the foreground of the
+/// Termux session (no `nohup`, so closing Termux stops `spool serve` cleanly and Android keeps
+/// Termux's foreground service and outbound networking active while Spool is running).
 pub(crate) const TERMUX_SETUP_COMMAND: &str = concat!(
     "mkdir -p ~/.termux && ",
     "(grep -qxF 'allow-external-apps=true' ~/.termux/termux.properties 2>/dev/null || ",
@@ -35,7 +37,8 @@ pub(crate) const TERMUX_SETUP_COMMAND: &str = concat!(
     "(test -f /sdcard/Download/spool && cp /sdcard/Download/spool \"$PREFIX/bin/spool\" && chmod +x \"$PREFIX/bin/spool\" || true) && ",
     "(command -v spool >/dev/null 2>&1 || { echo 'spool binary not found in $PREFIX/bin; run termux-setup-storage if it is in /sdcard/Download/spool' >&2; exit 1; }) && ",
     "termux-reload-settings && ",
-    "{ nohup spool serve --bind 127.0.0.1:7780 >> ~/.spool-serve.log 2>&1 </dev/null & }"
+    "(command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock >/dev/null 2>&1 || true) && ",
+    "exec spool serve --bind 127.0.0.1:7780"
 );
 
 /// JSON file stored under `rune::android::files_dir()` when running on Android.

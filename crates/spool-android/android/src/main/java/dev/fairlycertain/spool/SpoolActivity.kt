@@ -7,6 +7,8 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import android.util.Log
 import android.widget.Toast
 import dev.rune.RuneActivity
@@ -61,7 +63,8 @@ class SpoolActivity : RuneActivity() {
             if (granted && shouldStart) {
                 dispatchTermuxStart(userInitiated = true)
             } else if (!granted) {
-                showToast("Allow Termux Run Command permission to auto-start Spool.")
+                showToast("Enable Permissions -> Additional permissions -> Run commands in Termux.")
+                openAppSettings(packageName)
             }
         }
     }
@@ -99,12 +102,36 @@ class SpoolActivity : RuneActivity() {
         }
     }
 
+    private fun hasTermuxRunCommandService(): Boolean {
+        val probe = Intent(TERMUX_RUN_ACTION).apply {
+            component = ComponentName(TERMUX_PACKAGE, TERMUX_RUN_SERVICE)
+        }
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.resolveService(
+                    probe,
+                    PackageManager.ResolveInfoFlags.of(0),
+                ) != null
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.resolveService(probe, 0) != null
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isTermuxBatteryUnrestricted(): Boolean {
+        val pm = getSystemService(PowerManager::class.java) ?: return false
+        return pm.isIgnoringBatteryOptimizations(TERMUX_PACKAGE)
+    }
+
     private fun hasTermuxPermission(): Boolean {
         return checkSelfPermission(TERMUX_RUN_PERMISSION) == PackageManager.PERMISSION_GRANTED
     }
 
     private fun maybeAutoStartTermuxSandbox() {
-        if (!isTermuxInstalled() || !hasTermuxPermission()) {
+        if (!isTermuxInstalled() || !hasTermuxRunCommandService() || !hasTermuxPermission()) {
             return
         }
         if (!autoStartInFlight.compareAndSet(false, true)) {
@@ -142,10 +169,20 @@ class SpoolActivity : RuneActivity() {
             openExternalUrl(TERMUX_RELEASES_URL)
             return
         }
+        if (!hasTermuxRunCommandService()) {
+            showToast(
+                "Google Play Termux removes RUN_COMMAND auto-start. Use GitHub/F-Droid Termux for 1-tap start, or run 'spool serve' inside Termux.",
+            )
+            openTermuxApp()
+            return
+        }
         if (!hasTermuxPermission()) {
             pendingStartAfterPermission = true
             requestPermissions(arrayOf(TERMUX_RUN_PERMISSION), REQUEST_TERMUX_PERMISSION)
             return
+        }
+        if (!isTermuxBatteryUnrestricted()) {
+            showToast("Tip: set Termux Battery to Unrestricted so Android does not block background downloads.")
         }
         dispatchTermuxStart(userInitiated = true)
     }
@@ -202,6 +239,19 @@ class SpoolActivity : RuneActivity() {
         }
     }
 
+    private fun openAppSettings(targetPackage: String) {
+        try {
+            super.startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", targetPackage, null),
+                ),
+            )
+        } catch (_: Exception) {
+            showToast("Open Android Settings -> Apps -> $targetPackage")
+        }
+    }
+
     private fun showToast(message: String) {
         Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     }
@@ -223,11 +273,14 @@ class SpoolActivity : RuneActivity() {
         private const val TERMUX_HOME = "/data/data/com.termux/files/home"
         private const val TERMUX_RELEASES_URL = "https://github.com/termux/termux-app/releases"
 
+        // Keep `spool serve` attached to TermuxService's background task (`exec`, never `nohup &`)
+        // so Android 15/16 keeps Termux's foreground service and outbound networking active and
+        // stops `spool serve` cleanly when Termux exits.
         private const val START_SERVER_SCRIPT =
             "export PATH=\"/data/data/com.termux/files/usr/bin:\$HOME/.local/bin:\$PATH\"; " +
                 "command -v spool >/dev/null 2>&1 || exit 127; " +
                 "pgrep -f \"spool.*serve\" >/dev/null 2>&1 && exit 0; " +
                 "command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock >/dev/null 2>&1 || true; " +
-                "nohup spool serve --bind 127.0.0.1:7780 >> \"\$HOME/.spool-serve.log\" 2>&1 </dev/null &"
+                "exec spool serve --bind 127.0.0.1:7780 >> \"\$HOME/.spool-serve.log\" 2>&1 </dev/null"
     }
 }
