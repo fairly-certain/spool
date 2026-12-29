@@ -1096,5 +1096,8 @@ fn termux_setup_command_upgrades_before_installing_packages() {
         "pkg upgrade must precede pkg install to prevent libc++ ABI mismatches on Termux"
     );
     assert!(cmd.contains("allow-external-apps=true"));
+    assert!(cmd.contains("DEBIAN_FRONTEND=noninteractive"));
+    assert!(cmd.contains("DPkg::Lock::Timeout=15"));
     assert!(cmd.contains("--force-confold"));
+    assert!(cmd.contains("command -v spool"));
 }
