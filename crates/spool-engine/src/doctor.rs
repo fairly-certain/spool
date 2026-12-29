@@ -631,12 +631,20 @@ pub fn default_spool_bin_dir() -> Option<PathBuf> {
 
 #[cfg(not(target_os = "macos"))]
 fn yt_dlp_release_asset() -> Result<&'static str, EngineError> {
-    if cfg!(target_os = "linux") {
-        Ok("yt-dlp_linux")
+    if cfg!(target_os = "android") {
+        // Pure-Python zipapp (`#!/usr/bin/env python3`) runs natively in Termux on ARM64 Bionic.
+        Ok("yt-dlp")
+    } else if cfg!(target_os = "linux") {
+        if cfg!(target_arch = "aarch64") {
+            Ok("yt-dlp_linux_aarch64")
+        } else {
+            Ok("yt-dlp_linux")
+        }
     } else {
         Err(EngineError::ToolUnavailable {
             tool: ToolKind::YtDlp,
-            detail: "automatic yt-dlp installation is only supported on macOS and Linux".to_owned(),
+            detail: "automatic yt-dlp installation is only supported on macOS, Linux, and Android"
+                .to_owned(),
         })
     }
 }
@@ -697,6 +705,10 @@ fn default_search_dirs() -> Vec<PathBuf> {
         push_unique(&mut dirs, home.join(".local/bin"));
     }
 
+    if let Some(prefix) = std::env::var_os("PREFIX") {
+        push_unique(&mut dirs, PathBuf::from(prefix).join("bin"));
+    }
+
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             if !dir.as_os_str().is_empty() {
@@ -704,6 +716,12 @@ fn default_search_dirs() -> Vec<PathBuf> {
             }
         }
     }
+
+    #[cfg(target_os = "android")]
+    push_unique(
+        &mut dirs,
+        PathBuf::from("/data/data/com.termux/files/usr/bin"),
+    );
 
     push_unique(&mut dirs, PathBuf::from("/opt/homebrew/bin"));
     push_unique(&mut dirs, PathBuf::from("/usr/local/bin"));
