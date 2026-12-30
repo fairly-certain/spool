@@ -26,6 +26,7 @@ All workspace crates inherit `[lints] workspace = true`, which enforces `unsafe_
 
 ## Guardrails (`Cargo.toml`, `clippy.toml`, `ast-grep`, & Scripts)
 - `[workspace.lints.clippy]` denies strict correctness, cleanliness, and style lints across all crates (including `expect_used`, `print_stderr`, `exit`, `allow_attributes`, `allow_attributes_without_reason`, `disallowed_methods`, and `disallowed_types`). Only binary entry points (`spool-cli`, `spool-desktop`) opt in to `print_stderr`; all four library crates stay stderr-free.
+- Path-scoped invariants and canonical owners (`spool-store::durable`, `spool-engine`, `spool-desktop-backend`) are also indexed in `.offcut/contracts.toml` (`offcut lint .offcut/contracts.toml`).
 - `std::thread::sleep`, `Instant::now`, `SystemTime::now`, raw `std::fs::{write,rename,copy,File::create,OpenOptions::open}`, raw `rusqlite::Connection::open*`, `std::process::Command::new`, and `std::thread::{spawn,Builder::spawn,yield_now}` are disallowed outside explicit `#[expect(clippy::disallowed_methods, reason = "home(<class>): <why>")]` owners.
 - `ast-grep` rules (`sgconfig.yml`, `lint/ast-grep/`) enforce no raw `Command::new` outside `spool-engine` and no bare `std::thread` spawns in `spool-desktop/src/`.
 - Always execute subprocesses with explicit argv arrays (never `sh -c`), check every exit code, capture bounded stderr, and never cache empty output as success.

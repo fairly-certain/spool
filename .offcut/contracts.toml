@@ -1,0 +1,50 @@
+# Verified repo invariants for `spool`, consumed locally by Offcut.
+
+[[artifacts]]
+ecosystem = "repo"
+name = "spool"
+version = "local"
+knowledge_class = "private-org"
+
+[[notes]]
+target = "repo:spool@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "All spool crates enforce unsafe_code = \"forbid\" and strict DAG boundaries: spool-protocol and spool-core stay OS/SQLite/GUI-free; spool-desktop-backend has zero Rune deps; spool-android stays HTTP-only."
+fix = "Keep cross-crate deps within the DAG checked by scripts/check-crate-boundaries.py."
+error_needle = "check-crate-boundaries"
+path_globs = ["Cargo.toml", "crates/*/Cargo.toml", "scripts/check-crate-boundaries.py"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:spool@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "clippy.toml enforces 4-class boundary bans (time, files, sqlite, process, spawn, yield_now) with allow-unwrap/expect-in-tests = true; make planted (lint/planted/check.sh) proves every entry fires."
+fix = "Route durable writes and SQLite opens through spool_store::durable/spool_store, subprocesses through spool-engine with explicit argv arrays, and annotate owning homes with #[expect(clippy::disallowed_methods, reason = \"home(<class>): ...\")]."
+error_regex = "clippy::disallowed[_-]methods"
+path_globs = ["clippy.toml", "lint/planted/**", "crates/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:spool@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "ast-grep rules enforce no raw Command::new outside spool-engine and no bare std::thread spawns in spool-desktop/src/; never execute subprocesses via sh -c."
+fix = "Keep subprocess execution in spool-engine with explicit argv arrays and verify with make ast-grep."
+path_globs = ["sgconfig.yml", "lint/ast-grep/**", "crates/spool-engine/**", "crates/spool-desktop/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:spool@local"
+kind = "repo_override"
+severity = 2
+knowledge_class = "private-org"
+fact = "Pin one exact 40-char fairly-certain/rune SHA across all Rune crates and keep library crates stderr-free (only spool-cli and spool-desktop opt in to print_stderr)."
+fix = "Update Rune pins together (verified by make pins) and return typed errors from library crates."
+error_needle = "check-rune-pins"
+path_globs = ["Cargo.toml", "Cargo.lock", "crates/**"]
+trust = "human-authored"
